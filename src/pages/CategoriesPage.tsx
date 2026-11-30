@@ -1,5 +1,7 @@
+'use client';
+
 import { useMemo } from 'react';
-import { Link } from 'react-router-dom';
+import Link from 'next/link';
 import { ArrowRight } from 'lucide-react';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
@@ -32,7 +34,7 @@ export function CategoriesPage() {
 
       <div className="mk-container pt-3 sm:pt-4 space-y-3.5 sm:space-y-5">
         <nav aria-label="Breadcrumb" className="text-xs text-[#2E352D] flex items-center gap-2">
-          <Link to="/" className="hover:text-[#173F32]">Home</Link>
+          <Link href="/" className="hover:text-[#173F32]">Home</Link>
           <span aria-hidden="true">/</span>
           <span className="font-semibold text-[#141914]">All Categories</span>
         </nav>
@@ -78,7 +80,7 @@ export function CategoriesPage() {
                 className="bg-white rounded-lg border border-[#E2DACB] overflow-hidden flex flex-col min-w-0"
               >
                 <Link
-                  to={`/category/${category.slug}`}
+                  href={`/category/${category.slug}`}
                   className={`block ${theme.tileBgClass} p-2 pb-0`}
                 >
                   <div className="aspect-[4/3.1] rounded-md overflow-hidden bg-white">
@@ -94,7 +96,7 @@ export function CategoriesPage() {
                 <div className="p-2.5 flex-1 flex flex-col justify-between gap-2 min-w-0">
                   <div>
                     <h2 className="text-[12.5px] font-bold text-[#141914] leading-snug line-clamp-2">
-                      <Link to={`/category/${category.slug}`} className="hover:text-[#173F32]">
+                      <Link href={`/category/${category.slug}`} className="hover:text-[#173F32]">
                         {category.name}
                       </Link>
                     </h2>
@@ -109,7 +111,7 @@ export function CategoriesPage() {
                   </p>
 
                   <Link
-                    to={`/category/${category.slug}`}
+                    href={`/category/${category.slug}`}
                     className="w-full h-8 rounded-md bg-[#173F32] text-white text-[11px] font-semibold inline-flex items-center justify-center gap-1"
                   >
                     <span>Explore</span>
@@ -145,7 +147,7 @@ export function CategoriesPage() {
                 {/* Top Photo & Quick Details */}
                 <div className={`grid grid-cols-12 items-stretch ${theme.surfaceClass} border-b ${theme.borderClass}`}>
                   <div className="col-span-5 min-h-[150px] bg-[#ECE4D5]">
-                    <Link to={`/category/${category.slug}`} className="block w-full h-full">
+                    <Link href={`/category/${category.slug}`} className="block w-full h-full">
                       <ResilientImage
                         src={category.heroImage}
                         alt={category.heroImageAlt}
@@ -161,7 +163,7 @@ export function CategoriesPage() {
                         {lowestVariant ? ` · From ${formatPrice(lowestVariant.priceINR)}` : ''}
                       </p>
                       <h2 className="text-lg sm:text-xl font-bold text-[#141914] mb-1.5">
-                        <Link to={`/category/${category.slug}`} className="hover:text-[#173F32]">
+                        <Link href={`/category/${category.slug}`} className="hover:text-[#173F32]">
                           {category.name}
                         </Link>
                       </h2>
@@ -174,7 +176,7 @@ export function CategoriesPage() {
                       {category.subcategories.map((sub) => (
                         <Link
                           key={sub}
-                          to={`/category/${category.slug}?sub=${encodeURIComponent(sub)}`}
+                          href={`/category/${category.slug}?sub=${encodeURIComponent(sub)}`}
                           className="px-2.5 py-1 rounded-md bg-white border border-[#DED7C8] text-[11px] font-semibold text-[#141914] hover:border-[#173F32] hover:text-[#173F32] transition-colors"
                         >
                           {sub}
@@ -190,7 +192,7 @@ export function CategoriesPage() {
                     {items.slice(0, 3).map((item) => (
                       <Link
                         key={item.id}
-                        to={`/product/${item.slug}`}
+                        href={`/product/${item.slug}`}
                         className="group block rounded-lg border border-[#EFEAE0] hover:border-[#173F32] p-2 transition-colors"
                       >
                         <div className="aspect-[4/3] rounded-md overflow-hidden bg-[#F3EFE6] mb-1.5">
@@ -216,7 +218,7 @@ export function CategoriesPage() {
                       {theme.tradeNote}
                     </span>
                     <Link
-                      to={`/category/${category.slug}`}
+                      href={`/category/${category.slug}`}
                       className="inline-flex items-center gap-1 px-3.5 py-2 rounded-md bg-[#173F32] text-white hover:bg-[#102B24] text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
                     >
                       <span>Shop {category.shortName}</span>

@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertCircle,
   ArrowRight,
@@ -23,9 +26,9 @@ export function LoginPage() {
       'Sign in to your MK Traders account to view orders, saved addresses, and bulk enquiries, or continue shopping as a guest.',
   });
 
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const returnTo = sanitizeRedirectPath(searchParams.get('redirect'), '/account');
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const returnTo = sanitizeRedirectPath(searchParams?.get('redirect') ?? null, '/account');
   const { isConfigured, isAuthenticated, refreshAuth } = useAuth();
 
   const [email, setEmail] = useState('');
@@ -38,9 +41,9 @@ export function LoginPage() {
 
   useEffect(() => {
     if (isAuthenticated) {
-      navigate(returnTo, { replace: true });
+      router.replace(returnTo);
     }
-  }, [isAuthenticated, navigate, returnTo]);
+  }, [isAuthenticated, router, returnTo]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -71,7 +74,7 @@ export function LoginPage() {
     }
 
     await refreshAuth();
-    navigate(returnTo, { replace: true });
+    router.replace(returnTo);
   };
 
   const handleGoogleSignIn = async () => {
@@ -120,11 +123,11 @@ export function LoginPage() {
               </strong>
               Live email &amp; Google sign-in activates automatically once{' '}
               <code className="font-mono text-[11px] bg-white px-1 py-0.5 rounded">
-                VITE_SUPABASE_URL
+                NEXT_PUBLIC_SUPABASE_URL
               </code>{' '}
               and{' '}
               <code className="font-mono text-[11px] bg-white px-1 py-0.5 rounded">
-                VITE_SUPABASE_ANON_KEY
+                NEXT_PUBLIC_SUPABASE_ANON_KEY
               </code>{' '}
               are configured. Guest checkout works without an account.
             </div>
@@ -209,7 +212,7 @@ export function LoginPage() {
                   Password
                 </label>
                 <Link
-                  to="/forgot-password"
+                  href="/forgot-password"
                   className="text-xs font-medium text-[#173F32] hover:underline"
                 >
                   Forgot password?
@@ -251,12 +254,12 @@ export function LoginPage() {
           <div className="mt-6 pt-5 border-t border-[#E8E1D3] space-y-3 text-center">
             <p className="text-sm text-[#2E352D]">
               New to MK Traders?{' '}
-              <Link to={signupHref} className="font-semibold text-[#173F32] hover:underline">
+              <Link href={signupHref} className="font-semibold text-[#173F32] hover:underline">
                 Create an account
               </Link>
             </p>
             <Link
-              to="/checkout"
+              href="/checkout"
               className="w-full h-10 rounded-lg border border-[#173F32]/25 bg-[#F4F8F5] hover:bg-[#E7F0EA] text-[#173F32] text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
             >
               <ShoppingBag className="w-4 h-4" />

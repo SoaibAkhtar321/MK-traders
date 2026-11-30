@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertCircle,
   CheckCircle2,
@@ -26,6 +29,8 @@ import { SeoHead } from '../components/SeoHead';
 import { INDIAN_STATES } from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
+import { storeTrackingHandoff } from '../lib/handoff';
+import { useSearchParamUpdater } from '../lib/navigation';
 import { authService, customerApi } from '../services/authService';
 import { fetchOrderStatusFromServer } from '../services/paymentGateway';
 import type { DemoOrderRecord } from '../types/store';
@@ -38,7 +43,9 @@ function formatStatusLabel(value?: string): string {
 }
 
 export function AccountPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const setSearchParams = useSearchParamUpdater();
   const { isConfigured, isLoading: authLoading, isAuthenticated, profile, accessToken, refreshAuth, signOut } =
     useAuth();
   const {
@@ -54,7 +61,7 @@ export function AccountPage() {
     showToast,
   } = useStore();
 
-  const initialTab = (searchParams.get('tab') as AccountTab) || 'profile';
+  const initialTab = (searchParams?.get('tab') as AccountTab) || 'profile';
   const [activeTab, setActiveTab] = useState<AccountTab>(
     ['profile', 'orders', 'addresses', 'wishlist'].includes(initialTab) ? initialTab : 'profile',
   );
@@ -101,7 +108,7 @@ export function AccountPage() {
   const [addrError, setAddrError] = useState('');
 
   useEffect(() => {
-    const tabParam = searchParams.get('tab') as AccountTab | null;
+    const tabParam = searchParams?.get('tab') as AccountTab | null;
     if (tabParam && ['profile', 'orders', 'addresses', 'wishlist'].includes(tabParam)) {
       setActiveTab(tabParam);
     }
@@ -167,9 +174,9 @@ export function AccountPage() {
 
   const switchTab = (tab: AccountTab) => {
     setActiveTab(tab);
-    const next = new URLSearchParams(searchParams);
+    const next = new URLSearchParams(searchParams?.toString() || '');
     next.set('tab', tab);
-    setSearchParams(next, { replace: true });
+    setSearchParams(next);
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -321,7 +328,7 @@ export function AccountPage() {
       <section className="bg-[#102B24] text-[#F6F1E7] border-b border-[#C4A46A]/25">
         <div className="mk-container py-6 sm:py-10 lg:py-12">
           <nav aria-label="Breadcrumb" className="text-xs text-[#EAF1EC] mb-2 sm:mb-3 flex items-center gap-2">
-            <Link to="/" className="hover:text-[#F0D89B]">Home</Link>
+            <Link href="/" className="hover:text-[#F0D89B]">Home</Link>
             <span aria-hidden="true">/</span>
             <span className="text-[#F6F1E7]">Account</span>
           </nav>
@@ -344,13 +351,13 @@ export function AccountPage() {
               {!isAuthenticated ? (
                 <>
                   <Link
-                    to="/login"
+                    href="/login"
                     className="px-4 py-2 rounded-lg bg-[#C4A46A] text-[#102B24] text-xs font-bold hover:bg-[#D5B77E] transition-colors"
                   >
                     Sign In
                   </Link>
                   <Link
-                    to="/signup"
+                    href="/signup"
                     className="px-4 py-2 rounded-lg border border-[#C4A46A]/60 text-[#F6F1E7] text-xs font-semibold hover:bg-[#173F32] transition-colors"
                   >
                     Create Account
@@ -431,7 +438,7 @@ export function AccountPage() {
 
             <div className="pt-2 mt-2 border-t border-[#EFEAE0] space-y-1">
               <Link
-                to="/track-order"
+                href="/track-order"
                 className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg text-xs font-semibold text-[#173F32] hover:bg-[#FAF7F1] transition-colors"
               >
                 <KeyRound className="w-4 h-4 shrink-0" />
@@ -439,7 +446,7 @@ export function AccountPage() {
               </Link>
               {isAdminRole && (
                 <Link
-                  to="/admin"
+                  href="/admin"
                   className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg text-xs font-semibold text-[#6B4C1A] hover:bg-[#FAF7F1] hover:text-[#173F32] transition-colors"
                 >
                   <Settings className="w-4 h-4 shrink-0" />
@@ -673,8 +680,8 @@ export function AccountPage() {
                           Supabase Authentication Configuration Pending
                         </strong>
                         Customer sign-in, registration, and Google OAuth connect live as soon as{' '}
-                        <code className="font-mono bg-white px-1 py-0.5 rounded">VITE_SUPABASE_URL</code> and{' '}
-                        <code className="font-mono bg-white px-1 py-0.5 rounded">VITE_SUPABASE_ANON_KEY</code>{' '}
+                        <code className="font-mono bg-white px-1 py-0.5 rounded">NEXT_PUBLIC_SUPABASE_URL</code> and{' '}
+                        <code className="font-mono bg-white px-1 py-0.5 rounded">NEXT_PUBLIC_SUPABASE_ANON_KEY</code>{' '}
                         are configured. Guest checkout and guest order tracking remain fully operational without login.
                       </div>
                     )}
@@ -689,13 +696,13 @@ export function AccountPage() {
                         </p>
                         <div className="flex flex-wrap gap-2.5 pt-1">
                           <Link
-                            to="/login"
+                            href="/login"
                             className="px-5 py-2.5 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
                           >
                             Sign In
                           </Link>
                           <Link
-                            to="/signup"
+                            href="/signup"
                             className="px-5 py-2.5 rounded-lg border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-white"
                           >
                             Create Account
@@ -712,14 +719,14 @@ export function AccountPage() {
                         </p>
                         <div className="flex flex-wrap gap-2.5 pt-1">
                           <Link
-                            to="/track-order"
+                            href="/track-order"
                             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
                           >
                             <KeyRound className="w-3.5 h-3.5" />
                             <span>Track Guest Order</span>
                           </Link>
                           <Link
-                            to="/shop"
+                            href="/shop"
                             className="px-4 py-2.5 rounded-lg border border-[#173F32]/40 text-[#173F32] text-xs font-semibold hover:bg-white"
                           >
                             Continue Shopping
@@ -889,13 +896,13 @@ export function AccountPage() {
                     </p>
                     <div className="flex flex-wrap justify-center gap-2.5 pt-2">
                       <Link
-                        to="/shop"
+                        href="/shop"
                         className="px-5 py-2.5 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
                       >
                         Explore Products
                       </Link>
                       <Link
-                        to="/track-order"
+                        href="/track-order"
                         className="px-5 py-2.5 rounded-lg border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-[#F4F8F5]"
                       >
                         Track an Order
@@ -1031,16 +1038,19 @@ export function AccountPage() {
                             </button>
 
                             <div className="flex items-center gap-3">
-                              <Link
-                                to="/track-order"
-                                state={{
-                                  orderNumber: order.orderNumber,
-                                  guestAccessToken: order.guestAccessToken || '',
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  storeTrackingHandoff({
+                                    orderNumber: order.orderNumber,
+                                    guestAccessToken: order.guestAccessToken || '',
+                                  });
+                                  router.push('/track-order');
                                 }}
-                                className="text-xs font-semibold text-[#173F32] hover:underline"
+                                className="text-xs font-semibold text-[#173F32] hover:underline cursor-pointer"
                               >
                                 Track Status
-                              </Link>
+                              </button>
                               <span className="font-bold text-sm text-[#173F32] tabular-nums">
                                 Total: {formatPrice(order.totalINR)}
                               </span>
@@ -1291,7 +1301,7 @@ export function AccountPage() {
                       Products you saved across MK Traders categories.
                     </p>
                   </div>
-                  <Link to="/shop" className="text-xs font-semibold text-[#173F32] hover:underline">
+                  <Link href="/shop" className="text-xs font-semibold text-[#173F32] hover:underline">
                     Browse All Products
                   </Link>
                 </div>
@@ -1306,7 +1316,7 @@ export function AccountPage() {
                       Tap the heart icon on any product to save it for quick access later.
                     </p>
                     <Link
-                      to="/shop"
+                      href="/shop"
                       className="inline-block mt-2 px-5 py-2.5 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
                     >
                       Explore Marketplace

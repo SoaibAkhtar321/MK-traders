@@ -1,9 +1,13 @@
+'use client';
+
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { Clock, Heart, Search, SlidersHorizontal, Tag, X } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
 import { SeoHead } from '../components/SeoHead';
 import { useStore } from '../context/StoreContext';
+import { useSearchParamUpdater } from '../lib/navigation';
 import {
   loadRecentSearches,
   POPULAR_SEARCH_TERMS,
@@ -20,7 +24,8 @@ type CollectionFilter = 'all' | 'new' | 'popular';
 const PAGE_SIZE = 16;
 
 export function ShopPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
+  const searchParams = useSearchParams();
+  const setSearchParams = useSearchParamUpdater();
   const { products: allProducts, managedCategories, likedProductIds, likedCount } = useStore();
 
   const activeCategories = useMemo(
@@ -31,29 +36,33 @@ export function ShopPage() {
     [managedCategories],
   );
 
-  const initialCategory = (searchParams.get('category') as CategorySlug | 'all') || 'all';
-  const initialFilter = (searchParams.get('filter') as CollectionFilter) || 'all';
+  const initialCategory = (searchParams?.get('category') as CategorySlug | 'all') || 'all';
+  const initialFilter = (searchParams?.get('filter') as CollectionFilter) || 'all';
 
   const [selectedCategory, setSelectedCategory] = useState<CategorySlug | 'all'>(initialCategory);
   const [collectionFilter, setCollectionFilter] = useState<CollectionFilter>(initialFilter);
-  const [savedOnly, setSavedOnly] = useState(searchParams.get('saved') === '1');
-  const [searchQuery, setSearchQuery] = useState(searchParams.get('q') || '');
+  const [savedOnly, setSavedOnly] = useState(searchParams?.get('saved') === '1');
+  const [searchQuery, setSearchQuery] = useState(searchParams?.get('q') || '');
   const [priceBand, setPriceBand] = useState<PriceBand>('all');
   const [sortBy, setSortBy] = useState<SortOption>('featured');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
+  const [recentSearches, setRecentSearches] = useState<string[]>([]);
 
   useEffect(() => {
-    setSavedOnly(searchParams.get('saved') === '1');
-    const urlQuery = searchParams.get('q') || '';
+    setRecentSearches(loadRecentSearches());
+  }, []);
+
+  useEffect(() => {
+    setSavedOnly(searchParams?.get('saved') === '1');
+    const urlQuery = searchParams?.get('q') || '';
     setSearchQuery(urlQuery);
     if (urlQuery.trim()) {
       setRecentSearches(saveRecentSearch(urlQuery));
     }
-    const catParam = (searchParams.get('category') as CategorySlug | 'all') || 'all';
+    const catParam = (searchParams?.get('category') as CategorySlug | 'all') || 'all';
     setSelectedCategory(catParam);
-    const filterParam = (searchParams.get('filter') as CollectionFilter) || 'all';
+    const filterParam = (searchParams?.get('filter') as CollectionFilter) || 'all';
     setCollectionFilter(filterParam === 'new' || filterParam === 'popular' ? filterParam : 'all');
     setVisibleCount(PAGE_SIZE);
   }, [searchParams]);
@@ -61,10 +70,10 @@ export function ShopPage() {
   const updateQueryParam = (val: string) => {
     setSearchQuery(val);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams);
+    const next = new URLSearchParams(searchParams?.toString() || '');
     if (val.trim()) next.set('q', val.trim());
     else next.delete('q');
-    setSearchParams(next, { replace: true });
+    setSearchParams(next);
   };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
@@ -79,30 +88,30 @@ export function ShopPage() {
   const handleCategoryChange = (cat: CategorySlug | 'all') => {
     setSelectedCategory(cat);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams);
+    const next = new URLSearchParams(searchParams?.toString() || '');
     if (cat === 'all') next.delete('category');
     else next.set('category', cat);
-    setSearchParams(next, { replace: true });
+    setSearchParams(next);
   };
 
   const handleCollectionFilterChange = (f: CollectionFilter) => {
     const nextVal = collectionFilter === f ? 'all' : f;
     setCollectionFilter(nextVal);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams);
+    const next = new URLSearchParams(searchParams?.toString() || '');
     if (nextVal === 'all') next.delete('filter');
     else next.set('filter', nextVal);
-    setSearchParams(next, { replace: true });
+    setSearchParams(next);
   };
 
   const handleToggleSavedOnly = () => {
     const nextVal = !savedOnly;
     setSavedOnly(nextVal);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams);
+    const next = new URLSearchParams(searchParams?.toString() || '');
     if (nextVal) next.set('saved', '1');
     else next.delete('saved');
-    setSearchParams(next, { replace: true });
+    setSearchParams(next);
   };
 
   const resetFilters = () => {
@@ -113,7 +122,7 @@ export function ShopPage() {
     setPriceBand('all');
     setSortBy('featured');
     setVisibleCount(PAGE_SIZE);
-    setSearchParams({}, { replace: true });
+    setSearchParams({});
   };
 
   const matchedCategories = useMemo(() => {
@@ -359,7 +368,7 @@ export function ShopPage() {
 
       <div className="mk-container pt-4">
         <nav aria-label="Breadcrumb" className="text-xs text-[#2E352D] mb-3 flex items-center gap-2">
-          <Link to="/" className="hover:text-[#173F32]">Home</Link>
+          <Link href="/" className="hover:text-[#173F32]">Home</Link>
           <span aria-hidden="true">/</span>
           <span className="font-semibold text-[#141914] truncate">{pageTitle}</span>
         </nav>
@@ -444,7 +453,7 @@ export function ShopPage() {
               {matchedCategories.map((cat) => (
                 <Link
                   key={cat.slug}
-                  to={`/category/${cat.slug}`}
+                  href={`/category/${cat.slug}`}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#EDF3EF] border border-[#CFE0D5] text-xs font-semibold text-[#173F32] hover:bg-[#173F32] hover:text-white transition-colors"
                 >
                   <Tag className="w-3 h-3" />

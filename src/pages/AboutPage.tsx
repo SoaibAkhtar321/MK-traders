@@ -1,4 +1,6 @@
-import { Link } from 'react-router-dom';
+'use client';
+
+import Link from 'next/link';
 import { ArrowRight } from 'lucide-react';
 import {
   RevealBlock,
@@ -32,7 +34,7 @@ export function AboutPage() {
       <section className="bg-[#102B24] text-[#F6F1E7] border-b border-[#C4A46A]/25">
         <div className="mk-container py-16 lg:py-22">
           <nav aria-label="Breadcrumb" className="text-xs text-[#EAF1EC] mb-5 flex items-center gap-2">
-            <Link to="/" className="hover:text-[#F0D89B]">Home</Link>
+            <Link href="/" className="hover:text-[#F0D89B]">Home</Link>
             <span aria-hidden="true">/</span>
             <span className="text-[#F6F1E7]">About MK Traders</span>
           </nav>
@@ -129,7 +131,7 @@ export function AboutPage() {
                   </p>
                 </div>
                 <Link
-                  to={`/category/${cat.slug}`}
+                  href={`/category/${cat.slug}`}
                   className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#173F32] hover:underline"
                 >
                   <span>Explore {cat.name}</span>
@@ -161,7 +163,7 @@ export function AboutPage() {
                 Request Bulk Quotation
               </TactileButton>
               <Link
-                to="/contact"
+                href="/contact"
                 className="px-5 py-3 border border-[#F6F1E7]/35 text-white text-xs font-semibold hover:bg-[#102B24] transition-colors"
               >
                 Contact Trade Desk

@@ -1,3 +1,5 @@
+'use client';
+
 import { useMemo, useState } from 'react';
 import { Search, Users } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';

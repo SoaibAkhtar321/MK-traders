@@ -1,5 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+'use client';
+
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ChevronDown,
@@ -53,7 +56,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [pincodeInput, setPincodeInput] = useState(deliveryPincode);
 
   const pincodeRef = useRef<HTMLDivElement>(null);
-  const location = useLocation();
+  const pathname = usePathname() || '/';
   const prefersReduced = useReducedMotion();
 
   const handleOpenMobileSearch = useCallback(() => {
@@ -67,8 +70,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setActiveHoverCat(null);
     setPincodeOpen(false);
-    window.scrollTo({ top: 0, behavior: 'auto' });
-  }, [location.pathname, location.search]);
+  }, [pathname]);
 
   useEffect(() => {
     setPincodeInput(deliveryPincode);
@@ -105,7 +107,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           <div className="mk-container h-[66px] flex items-center justify-between gap-6">
             {/* Brand Wordmark */}
             <Link
-              to="/"
+              href="/"
               className="inline-flex items-center gap-2.5 text-[#173F32] hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
             >
               <span
@@ -134,7 +136,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               </button>
 
               <Link
-                to="/admin"
+                href="/admin"
                 className="hidden lg:flex flex-col items-center justify-center px-3 py-1.5 rounded-lg text-[#141914] hover:bg-[#F7F5F0] hover:text-[#173F32] transition-colors"
               >
                 <ShieldCheck className="w-[18px] h-[18px] text-[#173F32]" />
@@ -144,7 +146,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <span className="hidden lg:block h-7 w-px bg-[#EAE4D8]" aria-hidden="true" />
 
               <Link
-                to={isAuthenticated || account ? '/account' : '/login'}
+                href={isAuthenticated || account ? '/account' : '/login'}
                 className="flex flex-col items-center justify-center px-3 py-1.5 rounded-lg text-[#1F241E] hover:bg-[#F7F5F0] hover:text-[#173F32] transition-colors"
               >
                 <User className="w-[18px] h-[18px]" />
@@ -154,7 +156,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               </Link>
 
               <Link
-                to="/shop?saved=1"
+                href="/shop?saved=1"
                 aria-label={`Wishlist, ${likedCount} saved items`}
                 className="relative flex flex-col items-center justify-center px-3 py-1.5 rounded-lg text-[#1F241E] hover:bg-[#F7F5F0] hover:text-[#B9382C] transition-colors"
               >
@@ -200,7 +202,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
             <div className="mk-container h-11 flex items-center justify-between gap-4">
               <div className="flex items-center gap-1 lg:gap-5 text-[13px] font-medium">
                 {activeCategories.map((cat) => {
-                  const isCatActive = location.pathname === `/category/${cat.slug}`;
+                  const isCatActive = pathname === `/category/${cat.slug}`;
                   const isHovered = activeHoverCat === cat.slug;
                   return (
                     <div
@@ -210,7 +212,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                       onMouseLeave={() => setActiveHoverCat(null)}
                     >
                       <Link
-                        to={`/category/${cat.slug}`}
+                        href={`/category/${cat.slug}`}
                         className={`inline-flex items-center gap-1 py-2 whitespace-nowrap border-b-2 transition-colors ${
                           isCatActive || isHovered
                             ? 'text-[#173F32] font-semibold border-[#173F32]'
@@ -243,7 +245,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                               {cat.subcategories.map((sub) => (
                                 <Link
                                   key={sub}
-                                  to={`/category/${cat.slug}?sub=${encodeURIComponent(sub)}`}
+                                  href={`/category/${cat.slug}?sub=${encodeURIComponent(sub)}`}
                                   onClick={() => setActiveHoverCat(null)}
                                   className="block px-4 py-2 text-[13px] text-[#1F241E] hover:bg-[#F8F6F1] hover:text-[#173F32] transition-colors"
                                 >
@@ -252,7 +254,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                               ))}
                               <div className="mt-1 pt-1.5 border-t border-[#F0EBE0]">
                                 <Link
-                                  to={`/category/${cat.slug}`}
+                                  href={`/category/${cat.slug}`}
                                   onClick={() => setActiveHoverCat(null)}
                                   className="block px-4 py-1.5 text-xs font-semibold text-[#173F32] hover:bg-[#EDF3EF]"
                                 >
@@ -271,9 +273,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
               {/* Right Quick Links + Pincode */}
               <div className="hidden lg:flex items-center gap-4 text-xs shrink-0">
                 <Link
-                  to="/shop"
+                  href="/shop"
                   className={`font-semibold whitespace-nowrap transition-colors ${
-                    location.pathname === '/shop'
+                    pathname === '/shop'
                       ? 'text-[#173F32]'
                       : 'text-[#262D25] hover:text-[#173F32]'
                   }`}
@@ -338,7 +340,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <div className="md:hidden">
           <div className="px-2.5 h-11 flex items-center justify-between gap-2">
             <Link
-              to="/"
+              href="/"
               className="inline-flex items-center gap-2 text-[#173F32] whitespace-nowrap shrink-0 min-w-0"
             >
               <span
@@ -354,7 +356,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
             <div className="flex items-center gap-0.5 shrink-0">
               <Link
-                to={isAuthenticated || account ? '/account' : '/login'}
+                href={isAuthenticated || account ? '/account' : '/login'}
                 aria-label="Profile and Account"
                 className="w-10 h-10 rounded-lg inline-flex items-center justify-center text-[#1F241E] active:bg-[#F7F5F0]"
               >
@@ -403,7 +405,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-8 lg:gap-10 pb-10 border-b border-[#F6F1E7]/12">
             {/* Brand Column */}
             <div className="lg:col-span-4 space-y-3.5">
-              <Link to="/" className="inline-flex items-center gap-2.5">
+              <Link href="/" className="inline-flex items-center gap-2.5">
                 <span
                   aria-hidden="true"
                   className="w-8 h-8 rounded-lg bg-[#173F32] text-[#F0D89B] font-serif text-sm font-bold inline-flex items-center justify-center border border-[#C4A46A]/50"
@@ -443,19 +445,19 @@ export function Layout({ children }: { children: React.ReactNode }) {
               </h3>
               <ul className="space-y-2 text-sm text-[#F8F5EE]">
                 <li>
-                  <Link to="/shop" className="hover:text-white transition-colors">
+                  <Link href="/shop" className="hover:text-white transition-colors">
                     All Products ({products.length})
                   </Link>
                 </li>
                 <li>
-                  <Link to="/categories" className="hover:text-white transition-colors">
+                  <Link href="/categories" className="hover:text-white transition-colors">
                     Browse All Categories
                   </Link>
                 </li>
                 {activeCategories.map((cat) => (
                   <li key={cat.slug}>
                     <Link
-                      to={`/category/${cat.slug}`}
+                      href={`/category/${cat.slug}`}
                       className="hover:text-white transition-colors"
                     >
                       {cat.name}
@@ -472,37 +474,37 @@ export function Layout({ children }: { children: React.ReactNode }) {
               </h3>
               <ul className="space-y-2 text-sm text-[#F8F5EE]">
                 <li>
-                  <Link to="/contact" className="hover:text-white transition-colors">
+                  <Link href="/contact" className="hover:text-white transition-colors">
                     Contact Us
                   </Link>
                 </li>
                 <li>
-                  <Link to="/faq" className="hover:text-white transition-colors">
+                  <Link href="/faq" className="hover:text-white transition-colors">
                     FAQs
                   </Link>
                 </li>
                 <li>
-                  <Link to="/shipping-policy" className="hover:text-white transition-colors">
+                  <Link href="/shipping-policy" className="hover:text-white transition-colors">
                     Shipping Information
                   </Link>
                 </li>
                 <li>
-                  <Link to="/returns-policy" className="hover:text-white transition-colors">
+                  <Link href="/returns-policy" className="hover:text-white transition-colors">
                     Returns &amp; Refunds
                   </Link>
                 </li>
                 <li>
-                  <Link to="/track-order" className="hover:text-white transition-colors">
+                  <Link href="/track-order" className="hover:text-white transition-colors">
                     Track Order (Guest)
                   </Link>
                 </li>
                 <li>
-                  <Link to="/cancellation-policy" className="hover:text-white transition-colors">
+                  <Link href="/cancellation-policy" className="hover:text-white transition-colors">
                     Cancellation Policy
                   </Link>
                 </li>
                 <li>
-                  <Link to="/bulk-orders" className="hover:text-white transition-colors">
+                  <Link href="/bulk-orders" className="hover:text-white transition-colors">
                     Bulk Order Guide
                   </Link>
                 </li>
@@ -526,22 +528,22 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </h3>
                 <ul className="space-y-2 text-sm text-[#F8F5EE]">
                   <li>
-                    <Link to="/about" className="hover:text-white transition-colors">
+                    <Link href="/about" className="hover:text-white transition-colors">
                       About MK Traders
                     </Link>
                   </li>
                   <li>
-                    <Link to="/privacy-policy" className="hover:text-white transition-colors">
+                    <Link href="/privacy-policy" className="hover:text-white transition-colors">
                       Privacy Policy
                     </Link>
                   </li>
                   <li>
-                    <Link to="/terms" className="hover:text-white transition-colors">
+                    <Link href="/terms" className="hover:text-white transition-colors">
                       Terms &amp; Conditions
                     </Link>
                   </li>
                   <li>
-                    <Link to="/admin" className="text-[#F0D89B] hover:text-white transition-colors font-medium">
+                    <Link href="/admin" className="text-[#F0D89B] hover:text-white transition-colors font-medium">
                       Store Admin Panel
                     </Link>
                   </li>
@@ -564,22 +566,22 @@ export function Layout({ children }: { children: React.ReactNode }) {
               © {new Date().getFullYear()} {businessSettings.brandName}. All rights reserved.
             </p>
             <div className="flex flex-wrap items-center gap-5">
-              <Link to="/track-order" className="hover:text-white transition-colors">
+              <Link href="/track-order" className="hover:text-white transition-colors">
                 Track Order
               </Link>
-              <Link to={isAuthenticated || account ? '/account' : '/login'} className="hover:text-white transition-colors">
+              <Link href={isAuthenticated || account ? '/account' : '/login'} className="hover:text-white transition-colors">
                 {isAuthenticated || account ? 'Account' : 'Sign In'}
               </Link>
-              <Link to="/admin/dashboard" className="text-[#F0D89B] hover:text-white transition-colors">
+              <Link href="/admin/dashboard" className="text-[#F0D89B] hover:text-white transition-colors">
                 Admin Panel
               </Link>
-              <Link to="/cart" className="hover:text-white transition-colors">
+              <Link href="/cart" className="hover:text-white transition-colors">
                 Cart ({cartCount})
               </Link>
-              <Link to="/privacy-policy" className="hover:text-white transition-colors">
+              <Link href="/privacy-policy" className="hover:text-white transition-colors">
                 Privacy
               </Link>
-              <Link to="/terms" className="hover:text-white transition-colors">
+              <Link href="/terms" className="hover:text-white transition-colors">
                 Terms
               </Link>
             </div>
@@ -588,11 +590,13 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </footer>
 
       {/* Sticky Mobile Bottom Navigation Bar & Instant Search Sheet */}
-      <MobileBottomNav
-        searchOpen={mobileSearchOpen}
-        onOpenSearch={handleOpenMobileSearch}
-        onCloseSearch={handleCloseMobileSearch}
-      />
+      <Suspense fallback={null}>
+        <MobileBottomNav
+          searchOpen={mobileSearchOpen}
+          onOpenSearch={handleOpenMobileSearch}
+          onCloseSearch={handleCloseMobileSearch}
+        />
+      </Suspense>
 
       {/* Interactive Drawers */}
       <CartDrawer />

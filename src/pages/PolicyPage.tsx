@@ -1,4 +1,6 @@
-import { Link } from 'react-router-dom';
+'use client';
+
+import Link from 'next/link';
 import { AlertCircle } from 'lucide-react';
 import { SeoHead } from '../components/SeoHead';
 import { BUSINESS_CONFIG } from '../config/business';
@@ -249,7 +251,7 @@ export function PolicyPage({ type }: { type: PolicyType }) {
       <section className="bg-[#102B24] text-[#F6F1E7] border-b border-[#C4A46A]/25">
         <div className="mk-container-narrow py-14 lg:py-18">
           <nav aria-label="Breadcrumb" className="text-xs text-[#EAF1EC] mb-4 flex items-center gap-2">
-            <Link to="/" className="hover:text-[#F0D89B]">Home</Link>
+            <Link href="/" className="hover:text-[#F0D89B]">Home</Link>
             <span aria-hidden="true">/</span>
             <span className="text-[#F6F1E7]">{policy.title}</span>
           </nav>
@@ -293,13 +295,13 @@ export function PolicyPage({ type }: { type: PolicyType }) {
             ))}
 
             <div className="pt-6 border-t border-[#DED6C6] flex flex-wrap gap-5 text-xs font-semibold text-[#173F32]">
-              <Link to="/shipping-policy" className="hover:underline">Shipping Policy</Link>
-              <Link to="/returns-policy" className="hover:underline">Return &amp; Refund</Link>
-              <Link to="/cancellation-policy" className="hover:underline">Cancellation Policy</Link>
-              <Link to="/privacy-policy" className="hover:underline">Privacy Policy</Link>
-              <Link to="/terms" className="hover:underline">Terms &amp; Conditions</Link>
-              <Link to="/bulk-orders" className="hover:underline">Bulk Orders</Link>
-              <Link to="/contact" className="hover:underline">Contact Us</Link>
+              <Link href="/shipping-policy" className="hover:underline">Shipping Policy</Link>
+              <Link href="/returns-policy" className="hover:underline">Return &amp; Refund</Link>
+              <Link href="/cancellation-policy" className="hover:underline">Cancellation Policy</Link>
+              <Link href="/privacy-policy" className="hover:underline">Privacy Policy</Link>
+              <Link href="/terms" className="hover:underline">Terms &amp; Conditions</Link>
+              <Link href="/bulk-orders" className="hover:underline">Bulk Orders</Link>
+              <Link href="/contact" className="hover:underline">Contact Us</Link>
             </div>
           </div>
         </div>

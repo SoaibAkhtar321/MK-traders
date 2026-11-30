@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   AlertTriangle,
   ArrowRight,
@@ -18,7 +21,7 @@ import { useStore } from '../context/StoreContext';
 import { getBalancedFeaturedProducts } from '../data/products';
 
 export function CartPage() {
-  const navigate = useNavigate();
+  const router = useRouter();
   const {
     products,
     reconciledCartItems,
@@ -74,7 +77,7 @@ export function CartPage() {
     if (hasCartPriceChanges || hasCartStockAdjustments) {
       syncCartWithCatalog();
     }
-    navigate('/checkout');
+    router.push('/checkout');
   };
 
   return (
@@ -89,7 +92,7 @@ export function CartPage() {
       <section className="bg-[#102B24] text-[#F6F1E7] border-b border-[#C4A46A]/25">
         <div className="mk-container py-8 sm:py-11">
           <nav aria-label="Breadcrumb" className="text-xs text-[#EAF1EC] mb-2.5 flex items-center gap-2">
-            <Link to="/" className="hover:text-[#F0D89B]">Home</Link>
+            <Link href="/" className="hover:text-[#F0D89B]">Home</Link>
             <span aria-hidden="true">/</span>
             <span className="text-[#F6F1E7]">Shopping Cart</span>
           </nav>
@@ -114,14 +117,14 @@ export function CartPage() {
                 </p>
                 <div className="flex flex-wrap justify-center gap-3">
                   <Link
-                    to="/products"
+                    href="/shop"
                     className="inline-flex items-center gap-2 px-7 py-3.5 bg-[#173F32] text-white text-xs font-semibold rounded-lg hover:bg-[#102B24] transition-colors"
                   >
                     <span>Continue Shopping</span>
                     <ArrowRight className="w-4 h-4" />
                   </Link>
                   <Link
-                    to="/categories"
+                    href="/categories"
                     className="px-6 py-3.5 border border-[#173F32] text-[#173F32] text-xs font-semibold rounded-lg hover:bg-[#F6F1E7] transition-colors"
                   >
                     Browse Categories
@@ -220,7 +223,7 @@ export function CartPage() {
                         >
                           <div className="sm:col-span-6 flex gap-3.5 sm:gap-4 items-start">
                             <Link
-                              to={`/product/${item.productSlug}`}
+                              href={`/product/${item.productSlug}`}
                               className="w-20 h-20 sm:w-22 sm:h-22 shrink-0 bg-[#ECE4D5] border border-[#DED6C6] rounded-lg overflow-hidden"
                             >
                               <ResilientImage
@@ -234,7 +237,7 @@ export function CartPage() {
                                 {item.categoryName}
                               </p>
                               <Link
-                                to={`/product/${item.productSlug}`}
+                                href={`/product/${item.productSlug}`}
                                 className="font-serif text-lg sm:text-xl font-semibold text-[#252821] hover:text-[#173F32] block leading-snug"
                               >
                                 {item.productName}
@@ -422,7 +425,7 @@ export function CartPage() {
                   </ul>
 
                   <div className="px-5 sm:px-6 py-4 border-t border-[#DED6C6] bg-[#FAF8F3] flex flex-wrap items-center justify-between gap-2">
-                    <Link to="/products" className="text-xs font-semibold text-[#173F32] hover:underline">
+                    <Link href="/shop" className="text-xs font-semibold text-[#173F32] hover:underline">
                       ← Continue Shopping
                     </Link>
                     <span className="text-xs text-[#4A5248]">

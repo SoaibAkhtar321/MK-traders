@@ -1,4 +1,4 @@
-import { Link } from 'react-router-dom';
+import Link from 'next/link';
 import { ArrowRight } from 'lucide-react';
 import { Product } from '../types/store';
 import { ProductCard } from './ProductCard';
@@ -67,7 +67,7 @@ export function HorizontalProductRow({
                       </span>
                     )}
                     <Link
-                      to={sub.to}
+                      href={sub.to}
                       className="font-medium text-[#2E352D] hover:text-[#173F32] hover:underline transition-colors whitespace-nowrap"
                     >
                       {sub.label}
@@ -79,7 +79,7 @@ export function HorizontalProductRow({
           </div>
 
           <Link
-            to={viewAllTo}
+            href={viewAllTo}
             className="inline-flex items-center gap-1 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-md bg-[#173F32] text-white hover:bg-[#102B24] text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
           >
             <span className="sm:hidden">View All</span>

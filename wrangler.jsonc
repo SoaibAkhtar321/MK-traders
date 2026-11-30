@@ -1,22 +1,27 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "mk-traders",
-  "main": "./worker/index.ts",
+  "main": ".open-next/worker.js",
   "compatibility_date": "2026-11-29",
-  // Zero Node.js polyfills required — all Worker APIs use Web Standards (Web Crypto, Fetch, R2).
-  "compatibility_flags": [],
+  // Required by @opennextjs/cloudflare for Next.js App Router runtime APIs
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "observability": {
     "enabled": true
   },
-  // Cloudflare Workers Static Assets + SPA routing.
-  // @cloudflare/vite-plugin automatically resolves the built client asset directory during `vite build`.
   "assets": {
-    "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
   },
-  // Cloudflare R2 bucket binding for product, category, and banner media.
-  // Create the bucket in Cloudflare Dashboard or via `wrangler r2 bucket create mk-traders-media`.
+  // Self-reference service binding required by OpenNext Cloudflare adapter for ISR/revalidation
+  "services": [
+    {
+      "binding": "WORKER_SELF_REFERENCE",
+      "service": "mk-traders"
+    }
+    // Optional: Bind the dedicated API Worker (`wrangler.api.jsonc`) once deployed:
+    // { "binding": "API_WORKER", "service": "mk-traders-api" }
+  ],
+  // R2 bucket binding preserved so `/api/media/*` works both in single-worker and split-worker topologies
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",
@@ -24,9 +29,6 @@
       "preview_bucket_name": "mk-traders-media-preview"
     }
   ],
-  // Local / preview non-secret environment variables.
-  // Store all private secrets (ADMIN_PASSCODE, SUPABASE_SERVICE_ROLE_KEY, RAZORPAY_KEY_SECRET, etc.)
-  // in `.dev.vars` locally and via `wrangler secret put <NAME>` in production.
   "vars": {
     "APP_ENV": "development",
     "PAYMENT_PROVIDER": "auto",
@@ -38,6 +40,12 @@
       "observability": {
         "enabled": true
       },
+      "services": [
+        {
+          "binding": "WORKER_SELF_REFERENCE",
+          "service": "mk-traders"
+        }
+      ],
       "r2_buckets": [
         {
           "binding": "MEDIA_BUCKET",

@@ -1,3 +1,5 @@
+'use client';
+
 import { useMemo, useState } from 'react';
 import { AlertTriangle, Check, Package, Search } from 'lucide-react';
 import { ResilientImage } from '../ResilientImage';

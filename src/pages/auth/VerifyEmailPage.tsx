@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { AlertCircle, CheckCircle2, MailCheck } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
@@ -14,7 +17,7 @@ export function VerifyEmailPage() {
   });
 
   const { isConfigured } = useAuth();
-  const [searchParams] = useSearchParams();
+  const searchParams = useSearchParams();
   const [email, setEmail] = useState(searchParams.get('email') || '');
   const [resending, setResending] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
@@ -117,10 +120,10 @@ export function VerifyEmailPage() {
           </form>
 
           <div className="mt-6 pt-5 border-t border-[#E8E1D3] flex flex-col gap-2">
-            <Link to="/login" className="text-sm font-semibold text-[#173F32] hover:underline">
+            <Link href="/login" className="text-sm font-semibold text-[#173F32] hover:underline">
               Return to Sign In
             </Link>
-            <Link to="/checkout" className="text-xs text-[#4A5248] hover:text-[#141914]">
+            <Link href="/checkout" className="text-xs text-[#4A5248] hover:text-[#141914]">
               Or continue directly to Guest Checkout
             </Link>
           </div>

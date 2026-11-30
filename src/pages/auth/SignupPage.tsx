@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertCircle,
   ArrowRight,
@@ -37,14 +40,14 @@ export function SignupPage() {
       'Create an MK Traders customer account to track orders easily, save delivery addresses, and manage wholesale requests.',
   });
 
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const returnTo = sanitizeRedirectPath(searchParams.get('redirect'), '/account');
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const returnTo = sanitizeRedirectPath(searchParams?.get('redirect') ?? null, '/account');
   const { isConfigured, isAuthenticated, refreshAuth } = useAuth();
 
-  const [fullName, setFullName] = useState(searchParams.get('name') || '');
-  const [email, setEmail] = useState(searchParams.get('email') || '');
-  const [phone, setPhone] = useState(searchParams.get('phone') || '');
+  const [fullName, setFullName] = useState(searchParams?.get('name') || '');
+  const [email, setEmail] = useState(searchParams?.get('email') || '');
+  const [phone, setPhone] = useState(searchParams?.get('phone') || '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [acceptedTerms, setAcceptedTerms] = useState(false);
@@ -56,9 +59,9 @@ export function SignupPage() {
 
   useEffect(() => {
     if (isAuthenticated) {
-      navigate(returnTo, { replace: true });
+      router.replace(returnTo);
     }
-  }, [isAuthenticated, navigate, returnTo]);
+  }, [isAuthenticated, router, returnTo]);
 
   const strength = useMemo(() => getPasswordStrength(password), [password]);
 
@@ -116,12 +119,12 @@ export function SignupPage() {
     }
 
     if (result.requiresEmailVerification) {
-      navigate(`/verify-email?email=${encodeURIComponent(trimmedEmail)}`, { replace: true });
+      router.replace(`/verify-email?email=${encodeURIComponent(trimmedEmail)}`);
       return;
     }
 
     await refreshAuth();
-    navigate(returnTo, { replace: true });
+    router.replace(returnTo);
   };
 
   const handleGoogleSignUp = async () => {
@@ -360,11 +363,11 @@ export function SignupPage() {
               />
               <span>
                 I agree to the{' '}
-                <Link to="/terms" className="text-[#173F32] font-medium hover:underline">
+                <Link href="/terms" className="text-[#173F32] font-medium hover:underline">
                   Terms &amp; Conditions
                 </Link>{' '}
                 and{' '}
-                <Link to="/privacy-policy" className="text-[#173F32] font-medium hover:underline">
+                <Link href="/privacy-policy" className="text-[#173F32] font-medium hover:underline">
                   Privacy Policy
                 </Link>
                 .
@@ -383,7 +386,7 @@ export function SignupPage() {
 
           <p className="mt-6 pt-5 border-t border-[#E8E1D3] text-center text-sm text-[#2E352D]">
             Already have an account?{' '}
-            <Link to={loginHref} className="font-semibold text-[#173F32] hover:underline">
+            <Link href={loginHref} className="font-semibold text-[#173F32] hover:underline">
               Sign in
             </Link>
           </p>

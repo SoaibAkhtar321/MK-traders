@@ -1,5 +1,8 @@
-import { useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+'use client';
+
+import { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   ArrowRight,
   Check,
@@ -18,6 +21,7 @@ import { SeoHead } from '../components/SeoHead';
 import { buildTelHref, formatMoney, getRegionByCurrency } from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
+import { consumeOrderConfirmationHandoff, storeTrackingHandoff } from '../lib/handoff';
 import type { DemoOrderRecord } from '../types/store';
 
 function formatStatusLabel(value?: string): string {
@@ -28,13 +32,20 @@ function formatStatusLabel(value?: string): string {
 }
 
 export function OrderConfirmationPage() {
-  const location = useLocation();
-  const stateOrder = (location.state as { order?: DemoOrderRecord } | null)?.order;
+  const router = useRouter();
+  const [handoffOrder, setHandoffOrder] = useState<DemoOrderRecord | null>(null);
   const { lastOrder, businessSettings } = useStore();
   const { isAuthenticated } = useAuth();
   const [copiedField, setCopiedField] = useState<'order' | 'token' | null>(null);
 
-  const order = stateOrder || lastOrder;
+  useEffect(() => {
+    const received = consumeOrderConfirmationHandoff();
+    if (received) {
+      setHandoffOrder(received);
+    }
+  }, []);
+
+  const order = handoffOrder || lastOrder;
 
   if (!order) {
     return (
@@ -47,13 +58,13 @@ export function OrderConfirmationPage() {
         </p>
         <div className="flex flex-wrap justify-center gap-3">
           <Link
-            to="/track-order"
+            href="/track-order"
             className="px-6 py-3 bg-[#173F32] text-white text-xs font-semibold rounded-lg hover:bg-[#102B24]"
           >
             Track an Order
           </Link>
           <Link
-            to="/products"
+            href="/shop"
             className="px-6 py-3 border border-[#173F32] text-[#173F32] text-xs font-semibold rounded-lg hover:bg-[#ECE4D5]"
           >
             Continue Shopping
@@ -177,17 +188,20 @@ export function OrderConfirmationPage() {
                   <KeyRound className="w-4 h-4 shrink-0" />
                   <h2 className="text-sm font-bold">Protected Guest Order Access</h2>
                 </div>
-                <Link
-                  to="/track-order"
-                  state={{
-                    orderNumber: order.orderNumber,
-                    guestAccessToken: order.guestAccessToken || '',
+                <button
+                  type="button"
+                  onClick={() => {
+                    storeTrackingHandoff({
+                      orderNumber: order.orderNumber,
+                      guestAccessToken: order.guestAccessToken || '',
+                    });
+                    router.push('/track-order');
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24] cursor-pointer"
                 >
                   <span>Track Order Status</span>
                   <ArrowRight className="w-3.5 h-3.5" />
-                </Link>
+                </button>
               </div>
 
               <p className="text-xs text-[#2E4A3B] leading-relaxed">
@@ -438,7 +452,7 @@ export function OrderConfirmationPage() {
                   </div>
                 </div>
                 <Link
-                  to={`/signup?${new URLSearchParams({
+                  href={`/signup?${new URLSearchParams({
                     ...(order.customer.fullName ? { name: order.customer.fullName } : {}),
                     ...(order.customer.email ? { email: order.customer.email } : {}),
                     ...(order.customer.phone ? { phone: order.customer.phone } : {}),
@@ -453,13 +467,13 @@ export function OrderConfirmationPage() {
 
             <div className="pt-5 border-t border-[#DED6C6] flex flex-wrap items-center justify-between gap-4 print:hidden">
               <Link
-                to="/products"
+                href="/shop"
                 className="inline-flex items-center gap-2 px-6 py-3 bg-[#173F32] text-white text-xs font-semibold rounded-lg hover:bg-[#102B24] transition-colors"
               >
                 <span>Continue Shopping</span>
                 <ArrowRight className="w-4 h-4" />
               </Link>
-              <Link to="/contact" className="text-xs font-semibold text-[#173F32] hover:underline">
+              <Link href="/contact" className="text-xs font-semibold text-[#173F32] hover:underline">
                 Contact MK Traders Desk
               </Link>
             </div>

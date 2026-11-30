@@ -1,5 +1,8 @@
+'use client';
+
 import { useMemo } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import { useStore } from '../context/StoreContext';
 import { ResilientImage } from './ResilientImage';
 
@@ -9,7 +12,7 @@ import { ResilientImage } from './ResilientImage';
  * Displays all active MK Traders categories with circular thumbnails and crisp short labels.
  */
 export function MobileCategoryShortcutStrip() {
-  const location = useLocation();
+  const pathname = usePathname() || '/';
   const { managedCategories } = useStore();
 
   const activeCategories = useMemo(
@@ -27,11 +30,11 @@ export function MobileCategoryShortcutStrip() {
     >
       <div className="flex items-start gap-2 overflow-x-auto no-scrollbar px-2.5">
         {activeCategories.map((cat) => {
-          const isActive = location.pathname === `/category/${cat.slug}`;
+          const isActive = pathname === `/category/${cat.slug}`;
           return (
             <Link
               key={cat.slug}
-              to={`/category/${cat.slug}`}
+              href={`/category/${cat.slug}`}
               className="flex flex-col items-center w-[62px] shrink-0 group"
             >
               <div

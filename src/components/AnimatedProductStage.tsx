@@ -1,3 +1,5 @@
+'use client';
+
 import { useEffect, useRef } from 'react';
 import { useReducedMotion } from 'motion/react';
 import { CategorySlug } from '../types/store';

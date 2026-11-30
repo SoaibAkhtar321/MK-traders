@@ -1,3 +1,5 @@
+'use client';
+
 import { useEffect, useState } from 'react';
 import { Package } from 'lucide-react';
 import { resolveMediaUrl } from '../lib/mediaUrl';

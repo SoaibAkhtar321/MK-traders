@@ -1,3 +1,5 @@
+'use client';
+
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, Lock, RefreshCw, Shield, ShieldCheck, Trash2, UserPlus, X } from 'lucide-react';
 import { isSupabaseClientConfigured } from '../../lib/supabaseClient';

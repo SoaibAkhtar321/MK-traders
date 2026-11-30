@@ -1,5 +1,8 @@
+'use client';
+
 import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { motion, useReducedMotion } from 'motion/react';
 import { Check, Heart, ShoppingCart, Zap } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
@@ -11,7 +14,7 @@ interface ProductCardProps {
 }
 
 export function ProductCard({ product }: ProductCardProps) {
-  const navigate = useNavigate();
+  const router = useRouter();
   const prefersReduced = useReducedMotion();
   const { addToCart, formatPrice, isProductLiked, toggleLikeProduct } = useStore();
   const [selectedVariantIdx, setSelectedVariantIdx] = useState(0);
@@ -55,7 +58,7 @@ export function ProductCard({ product }: ProductCardProps) {
 
   const handleBuyNow = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
-    navigate(buyNowDetailUrl);
+    router.push(buyNowDetailUrl);
   };
 
   const handleToggleLike = (e: React.MouseEvent<HTMLButtonElement>) => {
@@ -68,7 +71,7 @@ export function ProductCard({ product }: ProductCardProps) {
     <article className="group flex flex-col bg-white rounded-lg border border-[#E2DACB] transition-all duration-200 sm:hover:-translate-y-0.5 hover:border-[#C4A46A] hover:shadow-[0_6px_20px_rgba(23,63,50,0.07)] overflow-hidden w-full h-full min-w-0">
       {/* Compact Consistent Product Image */}
       <div className="relative aspect-[4/3.35] sm:aspect-[4/3.45] overflow-hidden bg-[#F3EFE6]">
-        <Link to={productDetailUrl} className="block w-full h-full">
+        <Link href={productDetailUrl} className="block w-full h-full">
           <ResilientImage
             src={primaryImage?.src || ''}
             alt={primaryImage?.alt || product.name}
@@ -126,7 +129,7 @@ export function ProductCard({ product }: ProductCardProps) {
         {/* Readable 2-Line Product Name */}
         <h3 className="text-[12px] sm:text-[13.5px] font-semibold text-[#141914] leading-[1.32] sm:leading-snug mb-1 sm:mb-1.5 line-clamp-2 min-h-[2rem] sm:min-h-[2.35rem]">
           <Link
-            to={productDetailUrl}
+            href={productDetailUrl}
             className="hover:text-[#173F32] transition-colors"
             title={product.name}
           >
@@ -194,7 +197,7 @@ export function ProductCard({ product }: ProductCardProps) {
         <div className="sm:hidden mt-auto pt-1 flex items-center gap-1">
           {isOutOfStock ? (
             <Link
-              to={productDetailUrl}
+              href={productDetailUrl}
               className="w-full h-8.5 px-2 rounded-md border border-[#DED6C6] bg-[#F8F6F1] text-[#262D25] text-[11px] font-semibold inline-flex items-center justify-center whitespace-nowrap"
             >
               View Details
@@ -251,7 +254,7 @@ export function ProductCard({ product }: ProductCardProps) {
         <div className="hidden sm:grid grid-cols-2 gap-1.5">
           {isOutOfStock ? (
             <Link
-              to={productDetailUrl}
+              href={productDetailUrl}
               className="col-span-2 h-9 px-3 rounded-lg border border-[#DED6C6] bg-[#F8F6F1] text-[#262D25] hover:border-[#173F32] hover:text-[#173F32] text-[11.5px] font-semibold transition-colors inline-flex items-center justify-center whitespace-nowrap"
             >
               Out of Stock · View Details
@@ -314,7 +317,7 @@ export function ProductCard({ product }: ProductCardProps) {
               </button>
 
               <Link
-                to={productDetailUrl}
+                href={productDetailUrl}
                 className="h-9 px-2 rounded-lg border border-[#173F32] bg-white text-[#173F32] hover:bg-[#EDF3EF] text-[11.5px] font-semibold transition-colors inline-flex items-center justify-center whitespace-nowrap"
               >
                 Details

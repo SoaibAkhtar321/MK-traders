@@ -1,13 +1,13 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 /**
- * Official Browser-Safe Supabase Client for MK Traders
+ * Official Browser-Safe Supabase Client for MK Traders (Next.js App Router)
  *
- * Security rule: Reads ONLY public `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`.
+ * Security rule: Reads ONLY public `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY`.
  * NEVER imports or references `SUPABASE_SERVICE_ROLE_KEY` in client code.
  */
-const supabaseUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
-const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
+const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+const supabaseAnonKey = (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '').trim();
 
 export const isSupabaseClientConfigured = Boolean(
   supabaseUrl &&
@@ -16,12 +16,14 @@ export const isSupabaseClientConfigured = Boolean(
     !supabaseUrl.includes('your-project'),
 );
 
+const isBrowser = typeof window !== 'undefined';
+
 export const supabase: SupabaseClient | null = isSupabaseClientConfigured
   ? createClient(supabaseUrl, supabaseAnonKey, {
       auth: {
-        persistSession: true,
-        autoRefreshToken: true,
-        detectSessionInUrl: true,
+        persistSession: isBrowser,
+        autoRefreshToken: isBrowser,
+        detectSessionInUrl: isBrowser,
         flowType: 'pkce',
       },
     })

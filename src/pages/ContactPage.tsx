@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useEffect, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
 import { Mail, MapPin, MessageSquare, Phone } from 'lucide-react';
 import {
   AnimatedSuccessMark,
@@ -14,14 +17,16 @@ import {
 } from '../config/business';
 import { useStore } from '../context/StoreContext';
 import { CATEGORIES } from '../data/categories';
+import { useSearchParamUpdater } from '../lib/navigation';
 import { enquiryService, TradeEnquiryReceipt } from '../services/storeServices';
 
 type EnquiryTab = 'wholesale' | 'international' | 'general';
 
 export function ContactPage() {
   const { businessSettings } = useStore();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const tabParam = searchParams.get('tab');
+  const searchParams = useSearchParams();
+  const setSearchParams = useSearchParamUpdater();
+  const tabParam = searchParams?.get('tab');
   const initialTab: EnquiryTab =
     tabParam === 'general' || tabParam === 'international' ? tabParam : 'wholesale';
 
@@ -36,12 +41,12 @@ export function ContactPage() {
   const [destinationPort, setDestinationPort] = useState('');
   const [incoterms, setIncoterms] = useState('FOB India');
   const [categoryInterest, setCategoryInterest] = useState(
-    searchParams.get('category') || 'rice'
+    searchParams?.get('category') || 'rice'
   );
   const [estimatedQuantity, setEstimatedQuantity] = useState('');
   const [packagingPreference, setPackagingPreference] = useState('Bulk Sacks / Master Cartons');
   const [message, setMessage] = useState(() => {
-    const prod = searchParams.get('product');
+    const prod = searchParams?.get('product');
     return prod ? `Requesting quotation & supply details for: ${prod}\n` : '';
   });
 
@@ -64,9 +69,9 @@ export function ContactPage() {
     setReceipt(null);
     setErrors({});
     setSubmitError('');
-    const next = new URLSearchParams(searchParams);
+    const next = new URLSearchParams(searchParams?.toString() || '');
     next.set('tab', tab);
-    setSearchParams(next, { replace: true });
+    setSearchParams(next);
     if (tab === 'international' && country === 'India') {
       setCountry('United Arab Emirates');
     } else if (tab !== 'international' && !country) {
@@ -164,7 +169,7 @@ export function ContactPage() {
       <section className="bg-[#102B24] text-[#F6F1E7] border-b border-[#C4A46A]/25">
         <div className="mk-container py-14 lg:py-20">
           <nav aria-label="Breadcrumb" className="text-xs text-[#EAF1EC] mb-4 flex items-center gap-2">
-            <Link to="/" className="hover:text-[#F0D89B]">Home</Link>
+            <Link href="/" className="hover:text-[#F0D89B]">Home</Link>
             <span aria-hidden="true">/</span>
             <span className="text-[#F6F1E7]">Contact &amp; Enquiries</span>
           </nav>
@@ -238,7 +243,7 @@ export function ContactPage() {
                       Submit Another Enquiry
                     </TactileButton>
                     <Link
-                      to="/shop"
+                      href="/shop"
                       className="px-6 py-3 border border-[#DED6C6] text-xs font-semibold text-[#252821] hover:border-[#173F32]"
                     >
                       Browse Product Range

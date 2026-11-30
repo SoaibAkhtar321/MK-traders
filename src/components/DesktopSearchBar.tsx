@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowRight, Clock, Search, Tag, X } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
@@ -15,7 +18,7 @@ import { EASE_EDITORIAL } from './MotionPrimitives';
 import { ResilientImage } from './ResilientImage';
 
 export function DesktopSearchBar() {
-  const navigate = useNavigate();
+  const router = useRouter();
   const prefersReduced = useReducedMotion();
   const { products, managedCategories, formatPrice } = useStore();
 
@@ -28,7 +31,7 @@ export function DesktopSearchBar() {
   );
 
   const [query, setQuery] = useState('');
-  const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
+  const [recentSearches, setRecentSearches] = useState<string[]>([]);
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -85,9 +88,9 @@ export function DesktopSearchBar() {
     setOpen(false);
     if (trimmed) {
       recordSearchTerm(trimmed);
-      navigate(`/shop?q=${encodeURIComponent(trimmed)}`);
+      router.push(`/shop?q=${encodeURIComponent(trimmed)}`);
     } else {
-      navigate('/shop');
+      router.push('/shop');
     }
   };
 
@@ -155,7 +158,7 @@ export function DesktopSearchBar() {
                         {matchedCategories.map((cat) => (
                           <Link
                             key={cat.slug}
-                            to={`/category/${cat.slug}`}
+                            href={`/category/${cat.slug}`}
                             onClick={() => setOpen(false)}
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E2DCCE] text-xs font-semibold text-[#173F32] hover:border-[#173F32] transition-colors"
                           >
@@ -174,7 +177,7 @@ export function DesktopSearchBar() {
                         return (
                           <li key={product.id}>
                             <Link
-                              to={`/product/${product.slug}`}
+                              href={`/product/${product.slug}`}
                               onClick={() => setOpen(false)}
                               className="flex items-center gap-3 px-3.5 py-2.5 hover:bg-[#FAF8F4] transition-colors"
                             >
@@ -264,7 +267,7 @@ export function DesktopSearchBar() {
                           onClick={() => {
                             setQuery(term);
                             setOpen(false);
-                            navigate(`/shop?q=${encodeURIComponent(term)}`);
+                            router.push(`/shop?q=${encodeURIComponent(term)}`);
                           }}
                           className="px-3 py-1.5 rounded-lg bg-[#FAF7F0] border border-[#E2D8C4] text-xs font-medium text-[#1F241E] hover:border-[#173F32] hover:text-[#173F32] transition-colors cursor-pointer"
                         >
@@ -305,7 +308,7 @@ export function DesktopSearchBar() {
                     {activeCategories.map((cat) => (
                       <Link
                         key={cat.slug}
-                        to={`/category/${cat.slug}`}
+                        href={`/category/${cat.slug}`}
                         onClick={() => setOpen(false)}
                         className="flex items-center gap-2.5 p-2 rounded-md bg-[#FAF8F4] border border-[#EFEAE0] hover:border-[#173F32] transition-colors"
                       >

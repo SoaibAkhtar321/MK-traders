@@ -1,5 +1,7 @@
+'use client';
+
 import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
+import Link from 'next/link';
 import { AlertCircle, ArrowLeft, CheckCircle2, Mail } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
@@ -53,7 +55,7 @@ export function ForgotPasswordPage() {
       <div className="mx-auto max-w-md px-4 sm:px-6">
         <div className="bg-white border border-[#DED6C6] rounded-xl p-6 sm:p-8 shadow-sm">
           <Link
-            to="/login"
+            href="/login"
             className="inline-flex items-center gap-1.5 text-xs font-medium text-[#173F32] hover:underline mb-5"
           >
             <ArrowLeft className="w-3.5 h-3.5" />

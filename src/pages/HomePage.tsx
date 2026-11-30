@@ -1,5 +1,7 @@
+'use client';
+
 import { useMemo } from 'react';
-import { Link } from 'react-router-dom';
+import Link from 'next/link';
 import { ArrowRight, Boxes, ShieldCheck, Truck, Users } from 'lucide-react';
 import { AnimatedProductCarousel } from '../components/AnimatedProductCarousel';
 import { CategoryTileStrip } from '../components/CategoryTileStrip';
@@ -136,7 +138,7 @@ export function HomePage() {
               </p>
             </div>
             <Link
-              to="/about"
+              href="/about"
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#F8F6F1] border border-[#DED7C8] hover:border-[#173F32] text-xs font-semibold text-[#173F32] transition-colors whitespace-nowrap shrink-0 self-start md:self-auto"
             >
               <span>About MK Traders</span>

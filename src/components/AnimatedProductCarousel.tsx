@@ -1,5 +1,7 @@
+'use client';
+
 import { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import Link from 'next/link';
 import { ArrowRight } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { getBalancedFeaturedProducts, getProductsByCategory } from '../data/products';
@@ -56,7 +58,7 @@ export function AnimatedProductCarousel() {
           </div>
 
           <Link
-            to={activeFilter === 'all' ? '/shop' : `/category/${activeFilter}`}
+            href={activeFilter === 'all' ? '/shop' : `/category/${activeFilter}`}
             className="inline-flex items-center gap-1 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-md bg-[#173F32] text-white hover:bg-[#102B24] text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
           >
             <span>View All</span>

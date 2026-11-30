@@ -1,5 +1,8 @@
+'use client';
+
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useParams, useSearchParams } from 'next/navigation';
 import { ArrowRight, Search, SlidersHorizontal, X } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
 import { ResilientImage } from '../components/ResilientImage';
@@ -7,6 +10,7 @@ import { SeoHead } from '../components/SeoHead';
 import { useStore } from '../context/StoreContext';
 import { CATEGORY_THEMES } from '../data/categories';
 import { getProductsByCategory } from '../data/products';
+import { useSearchParamUpdater } from '../lib/navigation';
 import { searchProducts } from '../lib/search';
 import { CategorySlug, Product } from '../types/store';
 
@@ -33,9 +37,12 @@ function matchesPackTier(product: Product, tier: PackTierFilter): boolean {
   );
 }
 
-export function CategoryPage() {
-  const { slug } = useParams<{ slug: string }>();
-  const [searchParams, setSearchParams] = useSearchParams();
+export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
+  const params = useParams<{ slug?: string | string[] }>();
+  const rawSlug = propSlug ?? params?.slug;
+  const slug = Array.isArray(rawSlug) ? rawSlug[0] : rawSlug;
+  const searchParams = useSearchParams();
+  const setSearchParams = useSearchParamUpdater();
   const { products, managedCategories, openQuoteModal, formatPrice } = useStore();
 
   const activeCategories = useMemo(
@@ -52,7 +59,7 @@ export function CategoryPage() {
     [activeCategories, resolvedSlug],
   );
 
-  const [selectedSub, setSelectedSub] = useState<string>(searchParams.get('sub') || 'all');
+  const [selectedSub, setSelectedSub] = useState<string>(searchParams?.get('sub') || 'all');
   const [searchQuery, setSearchQuery] = useState('');
   const [unitFilter, setUnitFilter] = useState<string>('all');
   const [sizeFilter, setSizeFilter] = useState<string>('all');
@@ -65,7 +72,7 @@ export function CategoryPage() {
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
   useEffect(() => {
-    setSelectedSub(searchParams.get('sub') || 'all');
+    setSelectedSub(searchParams?.get('sub') || 'all');
     setSearchQuery('');
     setUnitFilter('all');
     setSizeFilter('all');
@@ -169,10 +176,10 @@ export function CategoryPage() {
   const handleSubChange = (sub: string) => {
     setSelectedSub(sub);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams);
+    const next = new URLSearchParams(searchParams?.toString() || '');
     if (sub === 'all') next.delete('sub');
     else next.set('sub', sub);
-    setSearchParams(next, { replace: true });
+    setSearchParams(next);
   };
 
   const resetAllFilters = () => {
@@ -186,7 +193,7 @@ export function CategoryPage() {
     setAvailabilityFilter('all');
     setSortBy('featured');
     setVisibleCount(PAGE_SIZE);
-    setSearchParams({}, { replace: true });
+    setSearchParams({});
   };
 
   if (!category) {
@@ -197,7 +204,7 @@ export function CategoryPage() {
           The product category you requested could not be found. Browse all active marketplace categories below.
         </p>
         <Link
-          to="/categories"
+          href="/categories"
           className="inline-block px-6 py-3 rounded-md bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
         >
           View All Categories
@@ -562,9 +569,9 @@ export function CategoryPage() {
       <section className="pt-4 pb-3">
         <div className="mk-container">
           <nav aria-label="Breadcrumb" className="text-xs text-[#2E352D] mb-3 flex items-center gap-2">
-            <Link to="/" className="hover:text-[#173F32]">Home</Link>
+            <Link href="/" className="hover:text-[#173F32]">Home</Link>
             <span aria-hidden="true">/</span>
-            <Link to="/categories" className="hover:text-[#173F32]">Categories</Link>
+            <Link href="/categories" className="hover:text-[#173F32]">Categories</Link>
             <span aria-hidden="true">/</span>
             <span className="font-semibold text-[#141914]">{category.name}</span>
           </nav>
@@ -754,7 +761,7 @@ export function CategoryPage() {
                     Browse our other active marketplace divisions or submit a bulk enquiry below.
                   </p>
                   <Link
-                    to="/shop"
+                    href="/shop"
                     className="inline-block px-5 py-2.5 rounded-md bg-[#173F32] text-white text-xs font-semibold"
                   >
                     Browse All Products
@@ -856,7 +863,7 @@ export function CategoryPage() {
             <h2 className="mk-section-title font-bold text-[#141914]">
               Other Marketplace Categories
             </h2>
-            <Link to="/categories" className="text-xs font-semibold text-[#173F32] hover:underline">
+            <Link href="/categories" className="text-xs font-semibold text-[#173F32] hover:underline">
               View All {activeCategories.length}
             </Link>
           </div>
@@ -867,7 +874,7 @@ export function CategoryPage() {
               return (
                 <Link
                   key={sib.slug}
-                  to={`/category/${sib.slug}`}
+                  href={`/category/${sib.slug}`}
                   className="group bg-white rounded-lg border border-[#E2DACB] hover:border-[#173F32] p-3 flex flex-col justify-between transition-colors"
                 >
                   <div>

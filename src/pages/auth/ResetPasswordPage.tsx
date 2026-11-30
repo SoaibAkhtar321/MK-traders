@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { AlertCircle, CheckCircle2, Eye, EyeOff, Lock } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
@@ -11,7 +14,7 @@ export function ResetPasswordPage() {
     description: 'Choose a new password for your MK Traders account.',
   });
 
-  const navigate = useNavigate();
+  const router = useRouter();
   const { isConfigured } = useAuth();
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -79,7 +82,7 @@ export function ResetPasswordPage() {
               </div>
               <button
                 type="button"
-                onClick={() => navigate('/login')}
+                onClick={() => router.push('/login')}
                 className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-semibold cursor-pointer"
               >
                 Continue to Sign In
@@ -161,7 +164,7 @@ export function ResetPasswordPage() {
 
               <p className="text-center text-xs text-[#4A5248]">
                 Need a fresh reset link?{' '}
-                <Link to="/forgot-password" className="text-[#173F32] font-medium hover:underline">
+                <Link href="/forgot-password" className="text-[#173F32] font-medium hover:underline">
                   Request again
                 </Link>
               </p>

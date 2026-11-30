@@ -1,5 +1,8 @@
+'use client';
+
 import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import {
   ArrowLeft,
   Check,
@@ -28,6 +31,7 @@ import {
   getProductBySlug,
   getRelatedProducts,
 } from '../data/products';
+import { useSearchParamUpdater } from '../lib/navigation';
 
 type DetailTab = 'specifications' | 'packaging' | 'shipping';
 
@@ -50,10 +54,13 @@ function getVariantSelectorHeading(category: string): string {
   }
 }
 
-export function ProductDetailPage() {
-  const { slug } = useParams<{ slug: string }>();
-  const [searchParams, setSearchParams] = useSearchParams();
-  const navigate = useNavigate();
+export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
+  const params = useParams<{ slug?: string | string[] }>();
+  const rawSlug = propSlug ?? params?.slug;
+  const slug = Array.isArray(rawSlug) ? rawSlug[0] : rawSlug;
+  const searchParams = useSearchParams();
+  const setSearchParams = useSearchParamUpdater();
+  const router = useRouter();
   const buySectionRef = useRef<HTMLDivElement | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -72,8 +79,8 @@ export function ProductDetailPage() {
   } = useStore();
 
   const product = slug ? getProductBySlug(slug, products) : undefined;
-  const requestedVariantId = searchParams.get('variant');
-  const isBuyFocus = searchParams.get('buy') === '1';
+  const requestedVariantId = searchParams?.get('variant');
+  const isBuyFocus = searchParams?.get('buy') === '1';
 
   const [activeImageIdx, setActiveImageIdx] = useState(0);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
@@ -145,7 +152,7 @@ export function ProductDetailPage() {
           This product listing could not be located. Browse our active marketplace catalog below.
         </p>
         <Link
-          to="/shop"
+          href="/shop"
           className="inline-block px-6 py-3 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
         >
           View All Products
@@ -224,16 +231,16 @@ export function ProductDetailPage() {
     if (nextVariant) {
       setQuantity((q) => Math.max(nextVariant.minOrderQty || 1, q));
     }
-    const nextParams = new URLSearchParams(searchParams);
+    const nextParams = new URLSearchParams(searchParams?.toString() || '');
     nextParams.set('variant', variantId);
-    setSearchParams(nextParams, { replace: true });
+    setSearchParams(nextParams);
   };
 
   const handleBackNavigation = () => {
     if (typeof window !== 'undefined' && window.history.length > 1) {
-      navigate(-1);
+      router.back();
     } else {
-      navigate(`/category/${product.category}`);
+      router.push(`/category/${product.category}`);
     }
   };
 
@@ -300,7 +307,7 @@ export function ProductDetailPage() {
       color: selectedColor || undefined,
     });
     if (ok) {
-      navigate('/checkout?mode=buy-now');
+      router.push('/checkout?mode=buy-now');
     }
   };
 
@@ -375,12 +382,12 @@ export function ProductDetailPage() {
               aria-label="Breadcrumb"
               className="text-xs text-[#2E352D] flex items-center gap-1.5 min-w-0 overflow-hidden"
             >
-              <Link to="/" className="hover:text-[#173F32] shrink-0 hidden sm:inline">
+              <Link href="/" className="hover:text-[#173F32] shrink-0 hidden sm:inline">
                 Home
               </Link>
               <span aria-hidden="true" className="hidden sm:inline">/</span>
               <Link
-                to={`/category/${product.category}`}
+                href={`/category/${product.category}`}
                 className="hover:text-[#173F32] truncate max-w-[130px] sm:max-w-none"
               >
                 {product.categoryName}
@@ -389,7 +396,7 @@ export function ProductDetailPage() {
                 <>
                   <span aria-hidden="true" className="hidden md:inline">/</span>
                   <Link
-                    to={`/category/${product.category}?sub=${encodeURIComponent(product.subcategory)}`}
+                    href={`/category/${product.category}?sub=${encodeURIComponent(product.subcategory)}`}
                     className="hover:text-[#173F32] hidden md:inline truncate"
                   >
                     {product.subcategory}
@@ -581,7 +588,7 @@ export function ProductDetailPage() {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#262D25] mb-1.5">
                       <Link
-                        to={`/category/${product.category}`}
+                        href={`/category/${product.category}`}
                         className="font-semibold text-[#6B4C1A] hover:underline"
                       >
                         {product.categoryName}
@@ -1056,7 +1063,7 @@ export function ProductDetailPage() {
                           {product.shippingInfo.domestic}
                         </p>
                         <Link
-                          to="/shipping-policy"
+                          href="/shipping-policy"
                           className="text-xs font-semibold text-[#173F32] hover:underline"
                         >
                           View Shipping Policy
@@ -1098,7 +1105,7 @@ export function ProductDetailPage() {
               <div className="flex items-center justify-between mb-4">
                 <h2 className="mk-section-title font-bold text-[#1F241E]">Similar Products</h2>
                 <Link
-                  to={`/category/${product.category}`}
+                  href={`/category/${product.category}`}
                   className="text-xs font-semibold text-[#173F32] hover:underline"
                 >
                   View All {product.categoryName}

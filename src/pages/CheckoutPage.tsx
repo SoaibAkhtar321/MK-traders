@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertCircle,
   ArrowRight,
@@ -27,6 +30,7 @@ import {
 } from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
+import { storeOrderConfirmationHandoff } from '../lib/handoff';
 import {
   createGuestOrder,
   fetchAuthoritativeOrderQuote,
@@ -55,9 +59,9 @@ function createIdempotencyKey(): string {
 }
 
 export function CheckoutPage() {
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const isDirectBuyNow = searchParams.get('mode') === 'buy-now';
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const isDirectBuyNow = searchParams?.get('mode') === 'buy-now';
 
   const { isAuthenticated, profile, accessToken } = useAuth();
   const {
@@ -227,7 +231,7 @@ export function CheckoutPage() {
           One or more items in your cart are out of stock or no longer available. Please review your cart before checkout.
         </p>
         <Link
-          to="/cart"
+          href="/cart"
           className="inline-flex items-center gap-2 px-7 py-3.5 bg-[#173F32] text-white text-xs font-semibold rounded-lg hover:bg-[#102B24]"
         >
           <span>Return to Cart</span>
@@ -249,7 +253,7 @@ export function CheckoutPage() {
             : 'Add products to your shopping cart before proceeding to checkout.'}
         </p>
         <Link
-          to="/products"
+          href="/shop"
           className="inline-block px-7 py-3.5 bg-[#173F32] text-white text-xs font-semibold rounded-lg hover:bg-[#102B24]"
         >
           Continue Shopping
@@ -448,7 +452,7 @@ export function CheckoutPage() {
         orderNotes,
         isGuestOrder: !isAuthenticated,
       });
-      navigate(isDirectBuyNow ? '/payment?mode=buy-now' : '/payment');
+      router.push(isDirectBuyNow ? '/payment?mode=buy-now' : '/payment');
       return;
     }
 
@@ -513,10 +517,9 @@ export function CheckoutPage() {
     // Regenerate idempotency key after order completion
     idempotencyKeyRef.current = createIdempotencyKey();
 
-    // Pass confirmed order via in-memory router state as well (never expose token in URL)
-    navigate('/order-confirmation', {
-      state: { order: confirmedOrder },
-    });
+    // Pass confirmed order via single-use client handoff (never expose token in URL)
+    storeOrderConfirmationHandoff(confirmedOrder);
+    router.push('/order-confirmation');
   };
 
   const steps = [
@@ -553,11 +556,11 @@ export function CheckoutPage() {
         <div className="mk-container py-7 sm:py-10">
           <nav aria-label="Breadcrumb" className="text-xs text-[#EAF1EC] mb-2.5 flex items-center gap-2">
             {isDirectBuyNow && directCheckoutItem ? (
-              <Link to={`/product/${directCheckoutItem.productSlug}`} className="hover:text-[#F0D89B] truncate max-w-[200px]">
+              <Link href={`/product/${directCheckoutItem.productSlug}`} className="hover:text-[#F0D89B] truncate max-w-[200px]">
                 {directCheckoutItem.productName}
               </Link>
             ) : (
-              <Link to="/cart" className="hover:text-[#F0D89B]">Shopping Cart</Link>
+              <Link href="/cart" className="hover:text-[#F0D89B]">Shopping Cart</Link>
             )}
             <span aria-hidden="true">/</span>
             <span className="text-[#F6F1E7]">
@@ -638,7 +641,7 @@ export function CheckoutPage() {
                       </div>
                     </div>
                     <Link
-                      to={`/login?redirect=${encodeURIComponent(isDirectBuyNow ? '/checkout?mode=buy-now' : '/checkout')}`}
+                      href={`/login?redirect=${encodeURIComponent(isDirectBuyNow ? '/checkout?mode=buy-now' : '/checkout')}`}
                       className="text-xs font-semibold text-[#173F32] hover:underline whitespace-nowrap shrink-0"
                     >
                       Already have an account? Sign In
@@ -1317,13 +1320,13 @@ export function CheckoutPage() {
               </div>
               {isDirectBuyNow && directCheckoutItem ? (
                 <Link
-                  to={`/product/${directCheckoutItem.productSlug}`}
+                  href={`/product/${directCheckoutItem.productSlug}`}
                   className="text-xs font-semibold text-[#173F32] hover:underline shrink-0"
                 >
                   Change
                 </Link>
               ) : (
-                <Link to="/cart" className="text-xs font-semibold text-[#173F32] hover:underline shrink-0">
+                <Link href="/cart" className="text-xs font-semibold text-[#173F32] hover:underline shrink-0">
                   Edit Cart
                 </Link>
               )}

@@ -1,4 +1,6 @@
-import { Link } from 'react-router-dom';
+'use client';
+
+import Link from 'next/link';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { AlertTriangle, Minus, Plus, ShoppingBag, Trash2, X } from 'lucide-react';
 import { BUSINESS_CONFIG } from '../config/business';
@@ -100,14 +102,14 @@ export function CartDrawer() {
                   </p>
                   <div className="flex flex-col gap-2.5 w-full max-w-[240px]">
                     <Link
-                      to="/products"
+                      href="/shop"
                       onClick={closeCartDrawer}
                       className="px-6 py-3 bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24] transition-colors whitespace-nowrap rounded-lg"
                     >
                       Continue Shopping
                     </Link>
                     <Link
-                      to="/categories"
+                      href="/categories"
                       onClick={closeCartDrawer}
                       className="px-6 py-3 border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-[#ECE4D5] transition-colors whitespace-nowrap rounded-lg"
                     >
@@ -126,7 +128,7 @@ export function CartDrawer() {
                         className={`py-4 flex gap-3.5 ${isUnavailable ? 'opacity-75' : ''}`}
                       >
                         <Link
-                          to={`/product/${item.productSlug}`}
+                          href={`/product/${item.productSlug}`}
                           onClick={closeCartDrawer}
                           className="w-20 h-20 shrink-0 bg-[#ECE4D5] border border-[#DED6C6] rounded-lg overflow-hidden"
                         >
@@ -140,7 +142,7 @@ export function CartDrawer() {
                         <div className="flex-1 min-w-0">
                           <div className="flex items-start justify-between gap-2">
                             <Link
-                              to={`/product/${item.productSlug}`}
+                              href={`/product/${item.productSlug}`}
                               onClick={closeCartDrawer}
                               className="font-serif text-base sm:text-lg font-semibold text-[#252821] hover:text-[#173F32] leading-tight line-clamp-2"
                             >
@@ -248,14 +250,14 @@ export function CartDrawer() {
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <Link
-                    to="/cart"
+                    href="/cart"
                     onClick={closeCartDrawer}
                     className="py-3 px-4 text-center text-xs font-semibold border border-[#173F32] text-[#173F32] hover:bg-[#ECE4D5] transition-colors whitespace-nowrap rounded-lg"
                   >
                     View Cart
                   </Link>
                   <Link
-                    to={hasUnavailableCartItems ? '/cart' : '/checkout'}
+                    href={hasUnavailableCartItems ? '/cart' : '/checkout'}
                     onClick={closeCartDrawer}
                     className="py-3 px-4 text-center text-xs font-semibold bg-[#173F32] text-white hover:bg-[#102B24] transition-colors whitespace-nowrap rounded-lg"
                   >

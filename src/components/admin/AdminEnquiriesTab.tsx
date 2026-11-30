@@ -1,3 +1,5 @@
+'use client';
+
 import { useMemo, useState } from 'react';
 import { MessageCircle, Phone, RefreshCw, Save, Inbox } from 'lucide-react';
 import { buildTelHref, buildWhatsAppEnquiryUrl } from '../../config/business';

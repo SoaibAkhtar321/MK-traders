@@ -1,3 +1,5 @@
+'use client';
+
 import { useState } from 'react';
 import { Check, Copy, CreditCard, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';

@@ -1,12 +1,14 @@
+'use client';
+
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import Link from 'next/link';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ChevronDown } from 'lucide-react';
 import { EASE_EDITORIAL, TactileButton } from '../components/MotionPrimitives';
 import { SeoHead } from '../components/SeoHead';
 import { useStore } from '../context/StoreContext';
 
-const FAQ_GROUPS = [
+export const FAQ_GROUPS = [
   {
     group: 'Wholesale Supply & Quotations',
     items: [
@@ -85,7 +87,7 @@ export function FaqPage() {
       <section className="bg-[#102B24] text-[#F6F1E7] border-b border-[#C4A46A]/25">
         <div className="mk-container-narrow py-14 lg:py-18">
           <nav aria-label="Breadcrumb" className="text-xs text-[#EAF1EC] mb-4 flex items-center gap-2">
-            <Link to="/" className="hover:text-[#F0D89B]">Home</Link>
+            <Link href="/" className="hover:text-[#F0D89B]">Home</Link>
             <span aria-hidden="true">/</span>
             <span className="text-[#F6F1E7]">FAQ</span>
           </nav>

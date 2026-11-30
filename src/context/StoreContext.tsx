@@ -1,3 +1,5 @@
+'use client';
+
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BUSINESS_CONFIG,
@@ -231,14 +233,17 @@ const DEFAULT_PROMO_BANNERS: PromoBanner[] = [
 
 // Cart line building & reconciliation delegated to src/lib/cartUtils.ts
 
-function loadInitialProducts(): Product[] {
+function getDefaultProducts(): Product[] {
+  return PRODUCTS.map((p) => ({ ...p, status: p.status || 'published' }));
+}
+
+function loadSavedProducts(): Product[] | null {
+  if (typeof window === 'undefined') return null;
   try {
     const saved = localStorage.getItem(CATALOG_KEY);
-    if (!saved) return PRODUCTS.map((p) => ({ ...p, status: p.status || 'published' }));
+    if (!saved) return null;
     const parsed = JSON.parse(saved);
-    if (!Array.isArray(parsed) || parsed.length === 0) {
-      return PRODUCTS.map((p) => ({ ...p, status: p.status || 'published' }));
-    }
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
     return parsed.map((p: Product) => ({
       ...p,
       status: p.status || 'published',
@@ -248,54 +253,67 @@ function loadInitialProducts(): Product[] {
       variants: Array.isArray(p.variants) && p.variants.length > 0 ? p.variants : PRODUCTS[0].variants,
     }));
   } catch {
-    return PRODUCTS.map((p) => ({ ...p, status: p.status || 'published' }));
+    return null;
   }
 }
 
-function loadInitialCategories(): ManagedCategory[] {
+function loadSavedCategories(): ManagedCategory[] | null {
+  if (typeof window === 'undefined') return null;
   try {
     const saved = localStorage.getItem(CATEGORIES_KEY);
-    if (!saved) return DEFAULT_MANAGED_CATEGORIES;
+    if (!saved) return null;
     const parsed = JSON.parse(saved);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_MANAGED_CATEGORIES;
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
   } catch {
-    return DEFAULT_MANAGED_CATEGORIES;
+    return null;
   }
 }
 
-function loadInitialBanners(): PromoBanner[] {
+function loadSavedBanners(): PromoBanner[] | null {
+  if (typeof window === 'undefined') return null;
   try {
     const saved = localStorage.getItem(BANNERS_KEY);
-    if (!saved) return DEFAULT_PROMO_BANNERS;
+    if (!saved) return null;
     const parsed = JSON.parse(saved);
-    return Array.isArray(parsed) ? parsed : DEFAULT_PROMO_BANNERS;
+    return Array.isArray(parsed) ? parsed : null;
   } catch {
-    return DEFAULT_PROMO_BANNERS;
+    return null;
   }
 }
 
-function loadInitialBusinessSettings(): BusinessSettings {
+function loadSavedBusinessSettings(): BusinessSettings | null {
+  if (typeof window === 'undefined') return null;
   try {
     const saved = localStorage.getItem(BUSINESS_SETTINGS_KEY);
-    if (!saved) return DEFAULT_BUSINESS_SETTINGS;
+    if (!saved) return null;
     const parsed = JSON.parse(saved);
     return {
       ...DEFAULT_BUSINESS_SETTINGS,
       ...(parsed && typeof parsed === 'object' ? parsed : {}),
     };
   } catch {
-    return DEFAULT_BUSINESS_SETTINGS;
+    return null;
   }
 }
 
-export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const [allProducts, setProducts] = useState<Product[]>(loadInitialProducts);
-  const [managedCategories, setManagedCategories] = useState<ManagedCategory[]>(
-    loadInitialCategories,
+export function StoreProvider({
+  children,
+  initialProducts,
+}: {
+  children: React.ReactNode;
+  initialProducts?: Product[];
+}) {
+  // Deterministic initial state on SSR and first client render prevents React hydration mismatches
+  const [hasHydrated, setHasHydrated] = useState(false);
+  const [allProducts, setProducts] = useState<Product[]>(() =>
+    initialProducts && initialProducts.length > 0 ? initialProducts : getDefaultProducts(),
   );
-  const [promoBanners, setPromoBanners] = useState<PromoBanner[]>(loadInitialBanners);
+  const [managedCategories, setManagedCategories] = useState<ManagedCategory[]>(
+    DEFAULT_MANAGED_CATEGORIES,
+  );
+  const [promoBanners, setPromoBanners] = useState<PromoBanner[]>(DEFAULT_PROMO_BANNERS);
   const [businessSettings, setBusinessSettings] = useState<BusinessSettings>(
-    loadInitialBusinessSettings,
+    DEFAULT_BUSINESS_SETTINGS,
   );
 
   const products = useMemo(
@@ -303,114 +321,95 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [allProducts],
   );
 
-  const [cartItems, setCartItems] = useState<CartItem[]>(() => {
+  const [cartItems, setCartItems] = useState<CartItem[]>([]);
+  const [directCheckoutItem, setDirectCheckoutItem] = useState<CartItem | null>(null);
+  const [currency, setCurrency] = useState<CurrencyCode>('INR');
+  const [promoCode, setPromoCode] = useState<string | null>(null);
+  const [deliveryPincode, setDeliveryPincodeState] = useState<string>('');
+  const [account, setAccount] = useState<DemoAccount | null>(null);
+  const [savedAddresses, setSavedAddresses] = useState<SavedAddressRecord[]>([]);
+  const [orderHistory, setOrderHistory] = useState<DemoOrderRecord[]>([]);
+  const [enquiries, setEnquiries] = useState<TradeEnquiryRecord[]>([]);
+  const [checkoutDraft, setCheckoutDraftState] = useState<CheckoutDraft | null>(null);
+  const [lastOrder, setLastOrderState] = useState<DemoOrderRecord | null>(null);
+  const [likedProductIds, setLikedProductIds] = useState<string[]>([]);
+
+  // Hydrate persisted client-only storage safely on mount (preserves guest cart & checkout session)
+  useEffect(() => {
     try {
-      const saved = localStorage.getItem(CART_KEY);
-      if (!saved) return [];
-      const parsed: CartItem[] = JSON.parse(saved);
-      return Array.isArray(parsed)
-        ? parsed.map((item) => ({
-            ...item,
-            sellingUnit: item.sellingUnit || item.variantLabel,
-            baseUnitPriceINR: item.baseUnitPriceINR ?? item.unitPriceINR,
-            volumeDiscountPercent: item.volumeDiscountPercent ?? 0,
-            minOrderQty: item.minOrderQty ?? 1,
-          }))
-        : [];
+      const savedProds = loadSavedProducts();
+      if (savedProds) setProducts(savedProds);
+
+      const savedCats = loadSavedCategories();
+      if (savedCats) setManagedCategories(savedCats);
+
+      const savedBanners = loadSavedBanners();
+      if (savedBanners) setPromoBanners(savedBanners);
+
+      const savedSettings = loadSavedBusinessSettings();
+      if (savedSettings) setBusinessSettings(savedSettings);
+
+      const savedCart = localStorage.getItem(CART_KEY);
+      if (savedCart) {
+        const parsed: CartItem[] = JSON.parse(savedCart);
+        if (Array.isArray(parsed)) {
+          setCartItems(
+            parsed.map((item) => ({
+              ...item,
+              sellingUnit: item.sellingUnit || item.variantLabel,
+              baseUnitPriceINR: item.baseUnitPriceINR ?? item.unitPriceINR,
+              volumeDiscountPercent: item.volumeDiscountPercent ?? 0,
+              minOrderQty: item.minOrderQty ?? 1,
+            })),
+          );
+        }
+      }
+
+      const savedDirect = sessionStorage.getItem(DIRECT_BUY_KEY);
+      if (savedDirect) setDirectCheckoutItem(JSON.parse(savedDirect));
+
+      const savedRegion = localStorage.getItem(REGION_KEY) as CurrencyCode | null;
+      if (savedRegion && REGIONS.some((r) => r.currency === savedRegion)) {
+        setCurrency(savedRegion);
+      }
+
+      const savedPromo = localStorage.getItem(PROMO_KEY);
+      if (savedPromo) setPromoCode(savedPromo);
+
+      const savedPincode = localStorage.getItem(PINCODE_KEY);
+      if (savedPincode) setDeliveryPincodeState(savedPincode);
+
+      const savedAccount = localStorage.getItem(ACCOUNT_KEY);
+      if (savedAccount) setAccount(JSON.parse(savedAccount));
+
+      const savedAddr = localStorage.getItem(ADDRESSES_KEY);
+      if (savedAddr) {
+        const parsedAddr = JSON.parse(savedAddr);
+        if (Array.isArray(parsedAddr)) setSavedAddresses(parsedAddr);
+      }
+
+      setOrderHistory(paymentSandboxService.getDemoOrders());
+      setEnquiries(enquiryService.getEnquiries());
+
+      const savedDraft = sessionStorage.getItem(DRAFT_KEY);
+      if (savedDraft) setCheckoutDraftState(JSON.parse(savedDraft));
+
+      const savedOrder = sessionStorage.getItem(ORDER_KEY);
+      if (savedOrder) setLastOrderState(JSON.parse(savedOrder));
+
+      const savedLikes = localStorage.getItem(LIKES_KEY);
+      if (savedLikes) {
+        const parsedLikes = JSON.parse(savedLikes);
+        if (Array.isArray(parsedLikes)) {
+          setLikedProductIds(parsedLikes.filter((id): id is string => typeof id === 'string'));
+        }
+      }
     } catch {
-      return [];
+      // Gracefully ignore malformed storage entries
+    } finally {
+      setHasHydrated(true);
     }
-  });
-
-  const [directCheckoutItem, setDirectCheckoutItem] = useState<CartItem | null>(() => {
-    try {
-      const saved = sessionStorage.getItem(DIRECT_BUY_KEY);
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const [currency, setCurrency] = useState<CurrencyCode>(() => {
-    try {
-      const saved = localStorage.getItem(REGION_KEY) as CurrencyCode | null;
-      return saved && REGIONS.some((r) => r.currency === saved) ? saved : 'INR';
-    } catch {
-      return 'INR';
-    }
-  });
-
-  const [promoCode, setPromoCode] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem(PROMO_KEY);
-    } catch {
-      return null;
-    }
-  });
-
-  const [deliveryPincode, setDeliveryPincodeState] = useState<string>(() => {
-    try {
-      return localStorage.getItem(PINCODE_KEY) || '';
-    } catch {
-      return '';
-    }
-  });
-
-  const [account, setAccount] = useState<DemoAccount | null>(() => {
-    try {
-      const saved = localStorage.getItem(ACCOUNT_KEY);
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const [savedAddresses, setSavedAddresses] = useState<SavedAddressRecord[]>(() => {
-    try {
-      const saved = localStorage.getItem(ADDRESSES_KEY);
-      const parsed = saved ? JSON.parse(saved) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
-
-  const [orderHistory, setOrderHistory] = useState<DemoOrderRecord[]>(() =>
-    paymentSandboxService.getDemoOrders(),
-  );
-
-  const [enquiries, setEnquiries] = useState<TradeEnquiryRecord[]>(() =>
-    enquiryService.getEnquiries(),
-  );
-
-  const [checkoutDraft, setCheckoutDraftState] = useState<CheckoutDraft | null>(() => {
-    try {
-      const saved = sessionStorage.getItem(DRAFT_KEY);
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const [lastOrder, setLastOrderState] = useState<DemoOrderRecord | null>(() => {
-    try {
-      const saved = sessionStorage.getItem(ORDER_KEY);
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const [likedProductIds, setLikedProductIds] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem(LIKES_KEY);
-      if (!saved) return [];
-      const parsed = JSON.parse(saved);
-      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
-    } catch {
-      return [];
-    }
-  });
+  }, []);
 
   const { isAuthenticated, accessToken, profile } = useAuth();
   const mergedForUserRef = useRef<string | null>(null);
@@ -421,8 +420,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [quoteModal, setQuoteModal] = useState<QuoteModalState>({ isOpen: false });
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Automatic Guest-to-Account Cart Merge & Address Sync on Sign-In
+  // Automatic Guest-to-Account Cart Merge & Address Sync on Sign-In (runs only after client hydration)
   useEffect(() => {
+    if (!hasHydrated) return;
     if (!isAuthenticated || !accessToken || !profile?.id) {
       mergedForUserRef.current = null;
       return;
@@ -472,59 +472,66 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [isAuthenticated, accessToken, profile?.id, allProducts]);
+  }, [hasHydrated, isAuthenticated, accessToken, profile?.id, allProducts]);
 
   // Persist cart changes back to authenticated customer account (debounced)
   useEffect(() => {
+    if (!hasHydrated) return;
     if (!isAuthenticated || !accessToken || !profile?.id) return;
     if (mergedForUserRef.current !== profile.id) return;
     const timer = setTimeout(() => {
       customerApi.saveCart(accessToken, cartItems).catch(() => {});
     }, 500);
     return () => clearTimeout(timer);
-  }, [cartItems, isAuthenticated, accessToken, profile?.id]);
+  }, [hasHydrated, cartItems, isAuthenticated, accessToken, profile?.id]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       localStorage.setItem(CATALOG_KEY, JSON.stringify(allProducts));
     } catch {
       // Ignore storage quota issues when storing large custom images
     }
-  }, [allProducts]);
+  }, [hasHydrated, allProducts]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       localStorage.setItem(CATEGORIES_KEY, JSON.stringify(managedCategories));
     } catch {
       // ignore
     }
-  }, [managedCategories]);
+  }, [hasHydrated, managedCategories]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       localStorage.setItem(BANNERS_KEY, JSON.stringify(promoBanners));
     } catch {
       // ignore
     }
-  }, [promoBanners]);
+  }, [hasHydrated, promoBanners]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       localStorage.setItem(BUSINESS_SETTINGS_KEY, JSON.stringify(businessSettings));
     } catch {
       // ignore
     }
-  }, [businessSettings]);
+  }, [hasHydrated, businessSettings]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       localStorage.setItem(CART_KEY, JSON.stringify(cartItems));
     } catch {
       // ignore
     }
-  }, [cartItems]);
+  }, [hasHydrated, cartItems]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       if (directCheckoutItem) {
         sessionStorage.setItem(DIRECT_BUY_KEY, JSON.stringify(directCheckoutItem));
@@ -534,25 +541,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
-  }, [directCheckoutItem]);
+  }, [hasHydrated, directCheckoutItem]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       localStorage.setItem(LIKES_KEY, JSON.stringify(likedProductIds));
     } catch {
       // ignore
     }
-  }, [likedProductIds]);
+  }, [hasHydrated, likedProductIds]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       localStorage.setItem(REGION_KEY, currency);
     } catch {
       // ignore
     }
-  }, [currency]);
+  }, [hasHydrated, currency]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       if (promoCode) {
         localStorage.setItem(PROMO_KEY, promoCode);
@@ -562,9 +572,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
-  }, [promoCode]);
+  }, [hasHydrated, promoCode]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       if (deliveryPincode) {
         localStorage.setItem(PINCODE_KEY, deliveryPincode);
@@ -574,9 +585,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
-  }, [deliveryPincode]);
+  }, [hasHydrated, deliveryPincode]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       if (account) {
         localStorage.setItem(ACCOUNT_KEY, JSON.stringify(account));
@@ -586,15 +598,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
-  }, [account]);
+  }, [hasHydrated, account]);
 
   useEffect(() => {
+    if (!hasHydrated) return;
     try {
       localStorage.setItem(ADDRESSES_KEY, JSON.stringify(savedAddresses));
     } catch {
       // ignore
     }
-  }, [savedAddresses]);
+  }, [hasHydrated, savedAddresses]);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);

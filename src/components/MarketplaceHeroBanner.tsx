@@ -1,5 +1,7 @@
+'use client';
+
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import Link from 'next/link';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowRight,
@@ -223,7 +225,7 @@ export function MarketplaceHeroBanner() {
 
                   <div className="flex flex-wrap items-center gap-2">
                     <Link
-                      to={slide.ctaTo}
+                      href={slide.ctaTo}
                       className={`inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-5 py-2 sm:py-2.5 rounded-md text-[11.5px] sm:text-sm font-bold transition-colors whitespace-nowrap ${slide.ctaClass}`}
                     >
                       <span>{slide.ctaLabel}</span>
@@ -241,7 +243,7 @@ export function MarketplaceHeroBanner() {
                     ) : (
                       slide.secondaryTo && (
                         <Link
-                          to={slide.secondaryTo}
+                          href={slide.secondaryTo}
                           className={`inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 sm:py-2.5 rounded-md text-[11.5px] sm:text-sm font-semibold transition-colors whitespace-nowrap ${slide.secondaryClass}`}
                         >
                           {slide.secondaryLabel}
@@ -279,7 +281,7 @@ export function MarketplaceHeroBanner() {
                     {slide.images.map((img, idx) => (
                       <Link
                         key={img.label}
-                        to={img.to}
+                        href={img.to}
                         className={`group relative aspect-[16/9.5] rounded-md sm:rounded-lg overflow-hidden bg-[#102B24] ${
                           idx >= 2 ? 'hidden sm:block' : 'block'
                         }`}

@@ -1,5 +1,8 @@
+'use client';
+
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -17,6 +20,7 @@ import { SeoHead } from '../components/SeoHead';
 import { BUSINESS_CONFIG } from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
+import { storeOrderConfirmationHandoff } from '../lib/handoff';
 import {
   DEFAULT_PAYMENT_CONFIG,
   createPaymentOrder,
@@ -40,9 +44,9 @@ const ONLINE_PAYMENT_TABS: { id: PaymentMethodId; label: string; subtitle: strin
 ];
 
 export function PaymentPage() {
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const isDirectBuyNow = searchParams.get('mode') === 'buy-now';
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const isDirectBuyNow = searchParams?.get('mode') === 'buy-now';
 
   const { isAuthenticated, profile } = useAuth();
   const {
@@ -121,13 +125,13 @@ export function PaymentPage() {
         </p>
         <div className="flex flex-wrap justify-center gap-3">
           <Link
-            to="/products"
+            href="/shop"
             className="px-6 py-3 bg-[#173F32] text-white text-xs font-semibold rounded-lg hover:bg-[#102B24]"
           >
             Explore Products
           </Link>
           <Link
-            to={checkoutPath}
+            href={checkoutPath}
             className="px-6 py-3 border border-[#173F32] text-[#173F32] text-xs font-semibold rounded-lg hover:bg-[#ECE4D5]"
           >
             Return to Checkout
@@ -167,7 +171,8 @@ export function PaymentPage() {
     } else {
       clearCart();
     }
-    navigate('/order-confirmation', { state: { order } });
+    storeOrderConfirmationHandoff(order);
+    router.push('/order-confirmation');
   };
 
   const isOnlineGatewayLive = gatewayConfig.mode === 'live';
@@ -362,7 +367,7 @@ export function PaymentPage() {
             </p>
           </div>
           <Link
-            to={checkoutPath}
+            href={checkoutPath}
             className="inline-flex items-center gap-1 text-xs font-bold text-[#173F32] underline whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
@@ -376,7 +381,7 @@ export function PaymentPage() {
         <div className="mk-container py-8 flex flex-wrap items-end justify-between gap-4">
           <div>
             <nav aria-label="Breadcrumb" className="text-xs text-[#E5EDE7] mb-2 flex items-center gap-2">
-              <Link to={checkoutPath} className="hover:text-[#F0D89B]">
+              <Link href={checkoutPath} className="hover:text-[#F0D89B]">
                 Checkout
               </Link>
               <span aria-hidden="true">/</span>
@@ -395,7 +400,7 @@ export function PaymentPage() {
             </div>
           </div>
 
-          <Link to={checkoutPath} className="text-xs font-bold text-[#F0D89B] hover:underline">
+          <Link href={checkoutPath} className="text-xs font-bold text-[#F0D89B] hover:underline">
             ← Return to Checkout
           </Link>
         </div>
@@ -482,7 +487,7 @@ export function PaymentPage() {
                     </p>
                     <div className="pt-1 flex flex-wrap gap-3">
                       <Link
-                        to={checkoutPath}
+                        href={checkoutPath}
                         className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
                       >
                         <ArrowLeft className="w-3.5 h-3.5" />

@@ -95,6 +95,7 @@ export function searchCategories(
 }
 
 export function loadRecentSearches(): string[] {
+  if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(RECENT_SEARCHES_KEY);
     if (!raw) return [];
@@ -115,15 +116,18 @@ export function saveRecentSearch(term: string): string[] {
     0,
     6,
   );
-  try {
-    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage quota errors
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
   }
   return next;
 }
 
 export function clearStoredRecentSearches(): void {
+  if (typeof window === 'undefined') return;
   try {
     localStorage.removeItem(RECENT_SEARCHES_KEY);
   } catch {

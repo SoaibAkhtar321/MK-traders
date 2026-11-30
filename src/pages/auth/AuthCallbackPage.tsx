@@ -1,5 +1,8 @@
+'use client';
+
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
@@ -12,7 +15,7 @@ export function AuthCallbackPage() {
     description: 'Verifying your MK Traders authentication callback securely.',
   });
 
-  const navigate = useNavigate();
+  const router = useRouter();
   const { refreshAuth } = useAuth();
   const [error, setError] = useState('');
 
@@ -23,7 +26,7 @@ export function AuthCallbackPage() {
       if (!supabase) {
         if (active) {
           setError(
-            'Supabase Auth is not configured in this environment. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable live OAuth callbacks.',
+            'Supabase Auth is not configured in this environment. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to enable live OAuth callbacks.',
           );
         }
         return;
@@ -65,7 +68,7 @@ export function AuthCallbackPage() {
         await refreshAuth();
         const target = consumePostAuthRedirect('/account');
         if (active) {
-          navigate(target, { replace: true });
+          router.replace(target);
         }
       } catch {
         if (active) {
@@ -78,7 +81,7 @@ export function AuthCallbackPage() {
     return () => {
       active = false;
     };
-  }, [navigate, refreshAuth]);
+  }, [router, refreshAuth]);
 
   return (
     <div className="bg-[#F8F6F1] min-h-[65vh] flex items-center justify-center px-4">
@@ -90,13 +93,13 @@ export function AuthCallbackPage() {
             <p className="text-sm text-[#2E352D]">{error}</p>
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
               <Link
-                to="/login"
+                href="/login"
                 className="inline-flex items-center justify-center h-10 px-5 rounded-lg bg-[#173F32] text-white text-sm font-semibold hover:bg-[#102B24]"
               >
                 Back to Sign In
               </Link>
               <Link
-                to="/checkout"
+                href="/checkout"
                 className="inline-flex items-center justify-center h-10 px-4 rounded-lg border border-[#173F32] text-[#173F32] text-sm font-semibold hover:bg-[#F4F8F5]"
               >
                 Guest Checkout

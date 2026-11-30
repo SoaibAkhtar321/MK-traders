@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import Link from 'next/link';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   ArrowRight,
@@ -39,8 +42,10 @@ export function MobileBottomNav({
   onOpenSearch,
   onCloseSearch,
 }: MobileBottomNavProps) {
-  const location = useLocation();
-  const navigate = useNavigate();
+  const pathname = usePathname() || '/';
+  const searchParams = useSearchParams();
+  const searchString = searchParams.toString();
+  const router = useRouter();
   const prefersReduced = useReducedMotion();
   const { products, managedCategories, likedCount, formatPrice } = useStore();
   const activeCategories = useMemo(
@@ -52,7 +57,7 @@ export function MobileBottomNav({
   );
 
   const [query, setQuery] = useState('');
-  const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
+  const [recentSearches, setRecentSearches] = useState<string[]>([]);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const recordSearch = (term: string) => {
@@ -61,7 +66,7 @@ export function MobileBottomNav({
 
   useEffect(() => {
     onCloseSearch();
-  }, [location.pathname, location.search, onCloseSearch]);
+  }, [pathname, searchString, onCloseSearch]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -97,9 +102,9 @@ export function MobileBottomNav({
     onCloseSearch();
     if (trimmed) {
       recordSearch(trimmed);
-      navigate(`/shop?q=${encodeURIComponent(trimmed)}`);
+      router.push(`/shop?q=${encodeURIComponent(trimmed)}`);
     } else {
-      navigate('/shop');
+      router.push('/shop');
     }
   };
 
@@ -109,32 +114,31 @@ export function MobileBottomNav({
     inputRef.current?.focus();
   };
 
-  const searchParams = new URLSearchParams(location.search);
-  const isWishlistPage = location.pathname === '/shop' && searchParams.get('saved') === '1';
-  const isSearchResultPage = location.pathname === '/shop' && Boolean(searchParams.get('q'));
+  const isWishlistPage = pathname === '/shop' && searchParams.get('saved') === '1';
+  const isSearchResultPage = pathname === '/shop' && Boolean(searchParams.get('q'));
 
-  const isHomeActive = location.pathname === '/' && !searchOpen;
+  const isHomeActive = pathname === '/' && !searchOpen;
   const isCategoriesActive =
-    (location.pathname === '/categories' || location.pathname.startsWith('/category/')) &&
+    (pathname === '/categories' || pathname.startsWith('/category/')) &&
     !searchOpen;
   const isSearchActive = searchOpen || isSearchResultPage;
   const isWishlistActive = isWishlistPage && !searchOpen;
   const isProfileActive =
     !searchOpen &&
-    (location.pathname.startsWith('/account') ||
-      location.pathname === '/login' ||
-      location.pathname === '/signup' ||
-      location.pathname === '/forgot-password' ||
-      location.pathname === '/reset-password' ||
-      location.pathname === '/verify-email' ||
-      location.pathname === '/track-order');
+    (pathname.startsWith('/account') ||
+      pathname === '/login' ||
+      pathname === '/signup' ||
+      pathname === '/forgot-password' ||
+      pathname === '/reset-password' ||
+      pathname === '/verify-email' ||
+      pathname === '/track-order');
 
   const handleHomeTap = () => {
     onCloseSearch();
-    if (location.pathname === '/') {
+    if (pathname === '/') {
       window.scrollTo({ top: 0, behavior: prefersReduced ? 'auto' : 'smooth' });
     } else {
-      navigate('/');
+      router.push('/');
     }
   };
 
@@ -214,7 +218,7 @@ export function MobileBottomNav({
                           {matchedCategories.map((cat) => (
                             <Link
                               key={cat.slug}
-                              to={`/category/${cat.slug}`}
+                              href={`/category/${cat.slug}`}
                               onClick={onCloseSearch}
                               className="px-3 py-1.5 rounded-lg bg-white border border-[#E2DCCE] text-xs font-semibold text-[#173F32]"
                             >
@@ -247,7 +251,7 @@ export function MobileBottomNav({
                             return (
                               <li key={product.id}>
                                 <Link
-                                  to={`/product/${product.slug}`}
+                                  href={`/product/${product.slug}`}
                                   onClick={onCloseSearch}
                                   className="flex items-center gap-3 p-2.5 active:bg-[#F8F6F1]"
                                 >
@@ -326,7 +330,7 @@ export function MobileBottomNav({
                             type="button"
                             onClick={() => {
                               onCloseSearch();
-                              navigate(`/shop?q=${encodeURIComponent(term)}`);
+                              router.push(`/shop?q=${encodeURIComponent(term)}`);
                             }}
                             className="px-3 py-1.5 rounded-lg bg-[#FAF7F0] border border-[#DFD5C0] text-xs font-medium text-[#1F241E]"
                           >
@@ -365,7 +369,7 @@ export function MobileBottomNav({
                         return (
                           <Link
                             key={cat.slug}
-                            to={`/category/${cat.slug}`}
+                            href={`/category/${cat.slug}`}
                             onClick={onCloseSearch}
                             className="flex items-center gap-2.5 p-2 rounded-xl bg-white border border-[#E6E0D4] active:border-[#173F32]"
                           >
@@ -392,7 +396,7 @@ export function MobileBottomNav({
                   </div>
 
                   <Link
-                    to="/shop"
+                    href="/shop"
                     onClick={onCloseSearch}
                     className="w-full py-3 rounded-xl bg-[#173F32] text-white text-xs font-semibold flex items-center justify-center gap-2"
                   >
@@ -434,7 +438,7 @@ export function MobileBottomNav({
 
           {/* 2. Categories */}
           <Link
-            to="/categories"
+            href="/categories"
             onClick={onCloseSearch}
             aria-current={isCategoriesActive ? 'page' : undefined}
             className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[44px] min-w-0 transition-colors ${
@@ -471,7 +475,7 @@ export function MobileBottomNav({
 
           {/* 4. Wishlist */}
           <Link
-            to="/shop?saved=1"
+            href="/shop?saved=1"
             onClick={onCloseSearch}
             aria-current={isWishlistActive ? 'page' : undefined}
             className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[44px] min-w-0 transition-colors ${
@@ -500,7 +504,7 @@ export function MobileBottomNav({
 
           {/* 5. Profile */}
           <Link
-            to="/account"
+            href="/account"
             onClick={onCloseSearch}
             aria-current={isProfileActive ? 'page' : undefined}
             className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[44px] min-w-0 transition-colors ${

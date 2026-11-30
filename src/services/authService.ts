@@ -29,7 +29,7 @@ export interface AuthActionResult<T = undefined> {
 const POST_AUTH_REDIRECT_KEY = 'mk_traders_post_auth_redirect_v1';
 
 const PENDING_MSG =
-  'Live Supabase authentication is not yet connected in this environment. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable real account sign-in, or continue shopping as a guest.';
+  'Live Supabase authentication is not yet connected in this environment. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to enable real account sign-in, or continue shopping as a guest.';
 
 /**
  * Validates that a post-authentication redirect path is a safe same-origin relative path.
@@ -221,7 +221,7 @@ export const authService = {
         ok: false,
         integrationPending: true,
         error:
-          'Google Sign-In requires Supabase Auth with Google OAuth enabled in your Supabase project and Google Cloud Console (VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY).',
+          'Google Sign-In requires Supabase Auth with Google OAuth enabled in your Supabase project and Google Cloud Console (NEXT_PUBLIC_SUPABASE_URL & NEXT_PUBLIC_SUPABASE_ANON_KEY).',
       };
     }
 

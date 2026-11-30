@@ -1,5 +1,7 @@
+'use client';
+
 import { useMemo } from 'react';
-import { Link } from 'react-router-dom';
+import Link from 'next/link';
 import { ArrowRight } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { CATEGORY_THEMES } from '../data/categories';
@@ -38,7 +40,7 @@ export function CategoryTileStrip() {
             </p>
           </div>
           <Link
-            to="/categories"
+            href="/categories"
             className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-md bg-[#F8F6F1] border border-[#DED7C8] hover:border-[#173F32] hover:bg-[#EDF3EF] text-[11px] sm:text-xs font-semibold text-[#173F32] transition-colors whitespace-nowrap shrink-0"
           >
             <span>All Categories</span>
@@ -65,7 +67,7 @@ export function CategoryTileStrip() {
             return (
               <Link
                 key={category.slug}
-                to={`/category/${category.slug}`}
+                href={`/category/${category.slug}`}
                 className={`group flex flex-col rounded-lg ${theme.tileBgClass} border ${theme.borderClass} hover:border-[#173F32] sm:hover:-translate-y-0.5 transition-all duration-200 overflow-hidden min-w-0`}
               >
                 <div className="p-1.5 sm:p-2 pb-0">

@@ -1,16 +1,19 @@
 const APPROVED_R2_PREFIXES = ['products/', 'categories/', 'banners/', 'uploads/'];
 
 function getConfiguredR2BaseUrl(): string {
-  const raw = (import.meta.env?.VITE_R2_PUBLIC_BASE_URL as string | undefined) || '';
+  const raw =
+    process.env.NEXT_PUBLIC_R2_PUBLIC_BASE_URL ||
+    process.env.R2_PUBLIC_BASE_URL ||
+    '';
   return raw.trim().replace(/\/+$/, '');
 }
 
 /**
  * Resolves a product/category image URL safely across:
- * - Bundled static assets (/src/assets/..., /assets/...)
+ * - Static public assets (`/assets/images/...`, including normalizing legacy `/src/assets/...`)
  * - Direct https:// or data:image/... URLs
- * - Worker media proxy paths (/api/media/products/...) upgraded to configured R2 CDN base URL when set
- * - Bare R2 object keys (products/..., categories/..., banners/..., uploads/...)
+ * - Worker media proxy paths (`/api/media/products/...`) upgraded to configured R2 CDN base URL when set
+ * - Bare R2 object keys (`products/...`, `categories/...`, `banners/...`, `uploads/...`)
  */
 export function resolveMediaUrl(src: string): string {
   const trimmed = (src || '').trim();
@@ -23,6 +26,11 @@ export function resolveMediaUrl(src: string): string {
     trimmed.startsWith('https://')
   ) {
     return trimmed;
+  }
+
+  // Gracefully normalize any legacy Vite `/src/assets/...` path stored in localStorage or DB records
+  if (trimmed.startsWith('/src/assets/')) {
+    return trimmed.slice('/src'.length);
   }
 
   const r2Base = getConfiguredR2BaseUrl();

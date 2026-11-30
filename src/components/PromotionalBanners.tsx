@@ -1,4 +1,6 @@
-import { Link } from 'react-router-dom';
+'use client';
+
+import Link from 'next/link';
 import { ArrowRight, Boxes, Globe2, Layers } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { ASSETS } from '../data/categories';
@@ -33,14 +35,14 @@ export function PromotionalCollectionsGrid() {
 
               <div className="flex flex-wrap gap-2">
                 <Link
-                  to="/category/rice"
+                  href="/category/rice"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24] transition-colors whitespace-nowrap"
                 >
                   <span>Shop Rice</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </Link>
                 <Link
-                  to="/category/spices-masala"
+                  href="/category/spices-masala"
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-white border border-[#DFD4BE] text-[#141914] text-xs font-semibold hover:border-[#173F32] transition-colors whitespace-nowrap"
                 >
                   <span>Spices &amp; Honey</span>
@@ -50,7 +52,7 @@ export function PromotionalCollectionsGrid() {
 
             <div className="col-span-5 grid grid-rows-2 gap-1.5 p-2">
               <Link
-                to="/category/rice"
+                href="/category/rice"
                 className="rounded-lg overflow-hidden bg-[#102B24] block"
               >
                 <ResilientImage
@@ -61,7 +63,7 @@ export function PromotionalCollectionsGrid() {
                 />
               </Link>
               <Link
-                to="/category/honey"
+                href="/category/honey"
                 className="rounded-lg overflow-hidden bg-[#17110B] block"
               >
                 <ResilientImage
@@ -91,14 +93,14 @@ export function PromotionalCollectionsGrid() {
 
               <div className="flex flex-wrap gap-2">
                 <Link
-                  to="/category/clothing"
+                  href="/category/clothing"
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24] transition-colors whitespace-nowrap"
                 >
                   <span>Shop Clothing</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </Link>
                 <Link
-                  to="/category/gate-hardware"
+                  href="/category/gate-hardware"
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-white border border-[#C8D8CE] text-[#141914] text-xs font-semibold hover:border-[#173F32] transition-colors whitespace-nowrap"
                 >
                   <span>Hardware &amp; Utensils</span>
@@ -108,7 +110,7 @@ export function PromotionalCollectionsGrid() {
 
             <div className="col-span-5 grid grid-rows-2 gap-1.5 p-2">
               <Link
-                to="/category/copper-brass"
+                href="/category/copper-brass"
                 className="rounded-lg overflow-hidden bg-[#141A17] block"
               >
                 <ResilientImage
@@ -119,7 +121,7 @@ export function PromotionalCollectionsGrid() {
                 />
               </Link>
               <Link
-                to="/category/gate-hardware"
+                href="/category/gate-hardware"
                 className="rounded-lg overflow-hidden bg-[#262B28] block"
               >
                 <ResilientImage
@@ -197,7 +199,7 @@ export function WholesaleSupplyBanner() {
 
             <div className="flex flex-wrap items-center gap-2 pt-0.5 sm:pt-1">
               <Link
-                to="/shop"
+                href="/shop"
                 className="inline-flex items-center gap-1.5 sm:gap-2 px-3.5 sm:px-5 py-2 sm:py-2.5 rounded-md bg-[#DFC690] text-[#102B24] text-xs sm:text-sm font-bold hover:bg-[#EAD6A8] transition-colors whitespace-nowrap"
               >
                 <span>Shop Bulk Catalogue</span>

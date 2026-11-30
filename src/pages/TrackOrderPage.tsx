@@ -1,5 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+'use client';
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import Link from 'next/link';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertCircle,
   CheckCircle2,
@@ -14,6 +17,7 @@ import { ResilientImage } from '../components/ResilientImage';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { usePageMeta } from '../hooks/usePageMeta';
+import { consumeTrackingHandoff } from '../lib/handoff';
 import { fetchGuestOrderTracking, type TrackedOrderDetails } from '../services/paymentGateway';
 
 const FULFILLMENT_STEPS = [
@@ -40,31 +44,27 @@ export function TrackOrderPage() {
       'Securely track your MK Traders order status using your order reference number and private guest access code.',
   });
 
-  const location = useLocation();
-  const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const router = useRouter();
+  const searchParams = useSearchParams();
   const { formatPrice, orderHistory } = useStore();
   const { accessToken } = useAuth();
 
-  // Read private token ONLY from in-memory router state — NEVER from URL query params
-  const routerState = (location.state as { orderNumber?: string; guestAccessToken?: string } | null) || null;
-  const urlOrderParam = searchParams.get('order') || '';
+  const urlOrderParam = searchParams?.get('order') || '';
 
-  const [orderNumber, setOrderNumber] = useState(routerState?.orderNumber || urlOrderParam || '');
-  const [guestToken, setGuestToken] = useState(routerState?.guestAccessToken || '');
+  const [orderNumber, setOrderNumber] = useState(urlOrderParam);
+  const [guestToken, setGuestToken] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [tracked, setTracked] = useState<TrackedOrderDetails | null>(null);
+  const handoffConsumedRef = useRef(false);
 
   // Security hygiene: immediately strip any accidentally pasted ?token= parameter from the browser URL
   useEffect(() => {
-    if (searchParams.has('token')) {
+    if (searchParams?.has('token')) {
       const cleanOrder = searchParams.get('order');
-      navigate(cleanOrder ? `/track-order?order=${encodeURIComponent(cleanOrder)}` : '/track-order', {
-        replace: true,
-      });
+      router.replace(cleanOrder ? `/track-order?order=${encodeURIComponent(cleanOrder)}` : '/track-order');
     }
-  }, [searchParams, navigate]);
+  }, [searchParams, router]);
 
   const performLookup = useCallback(
     async (ordNum: string, token: string) => {
@@ -96,14 +96,24 @@ export function TrackOrderPage() {
     [accessToken],
   );
 
-  // Auto-lookup when arriving directly from OrderConfirmation via in-memory router state
+  // Auto-lookup when arriving directly from OrderConfirmation/Account via single-use client handoff
   useEffect(() => {
-    if (routerState?.orderNumber && routerState?.guestAccessToken) {
-      performLookup(routerState.orderNumber, routerState.guestAccessToken);
-    } else if (urlOrderParam && accessToken) {
+    if (!handoffConsumedRef.current) {
+      handoffConsumedRef.current = true;
+      const handoff = consumeTrackingHandoff();
+      if (handoff?.orderNumber) {
+        setOrderNumber(handoff.orderNumber);
+        setGuestToken(handoff.guestAccessToken || '');
+        if (handoff.guestAccessToken) {
+          performLookup(handoff.orderNumber, handoff.guestAccessToken);
+          return;
+        }
+      }
+    }
+    if (urlOrderParam && accessToken) {
       performLookup(urlOrderParam, '');
     }
-  }, [routerState?.orderNumber, routerState?.guestAccessToken, urlOrderParam, accessToken, performLookup]);
+  }, [urlOrderParam, accessToken, performLookup]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -384,10 +394,10 @@ export function TrackOrderPage() {
             </div>
 
             <div className="pt-2 flex flex-wrap gap-3 justify-between items-center text-xs text-[#5B6158]">
-              <Link to="/products" className="text-[#173F32] font-semibold hover:underline">
+              <Link href="/shop" className="text-[#173F32] font-semibold hover:underline">
                 Continue Shopping
               </Link>
-              <Link to="/contact" className="text-[#173F32] font-semibold hover:underline">
+              <Link href="/contact" className="text-[#173F32] font-semibold hover:underline">
                 Need help with this order? Contact Support
               </Link>
             </div>

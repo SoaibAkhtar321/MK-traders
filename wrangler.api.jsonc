@@ -1,0 +1,43 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mk-traders-api",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-11-29",
+  // Zero Node.js polyfills required — existing MK Traders API Worker uses pure Web Standards (Web Crypto, Fetch, R2).
+  "compatibility_flags": [],
+  "observability": {
+    "enabled": true
+  },
+  // Cloudflare R2 bucket binding for product, category, and banner media.
+  "r2_buckets": [
+    {
+      "binding": "MEDIA_BUCKET",
+      "bucket_name": "mk-traders-media",
+      "preview_bucket_name": "mk-traders-media-preview"
+    }
+  ],
+  "vars": {
+    "APP_ENV": "development",
+    "PAYMENT_PROVIDER": "auto",
+    "CASHFREE_ENV": "sandbox"
+  },
+  "env": {
+    "production": {
+      "name": "mk-traders-api",
+      "observability": {
+        "enabled": true
+      },
+      "r2_buckets": [
+        {
+          "binding": "MEDIA_BUCKET",
+          "bucket_name": "mk-traders-media"
+        }
+      ],
+      "vars": {
+        "APP_ENV": "production",
+        "PAYMENT_PROVIDER": "razorpay",
+        "CASHFREE_ENV": "production"
+      }
+    }
+  }
+}

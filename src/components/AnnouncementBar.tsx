@@ -1,3 +1,5 @@
+'use client';
+
 import React from 'react';
 import { useReducedMotion } from 'motion/react';
 import { Globe } from 'lucide-react';

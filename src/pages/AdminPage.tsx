@@ -1,5 +1,8 @@
+'use client';
+
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import Link from 'next/link';
+import { useParams, useRouter } from 'next/navigation';
 import {
   ArrowDown,
   ArrowUp,
@@ -314,9 +317,11 @@ function buildCategoryVariantPreset(category: CategorySlug): {
   };
 }
 
-export function AdminPage() {
-  const { section } = useParams<{ section?: string }>();
-  const navigate = useNavigate();
+export function AdminPage({ section: propSection }: { section?: string } = {}) {
+  const params = useParams<{ section?: string | string[] }>();
+  const rawSection = propSection ?? params?.section;
+  const section = Array.isArray(rawSection) ? rawSection[0] : rawSection;
+  const router = useRouter();
 
   const {
     allProducts: products,
@@ -368,9 +373,9 @@ export function AdminPage() {
   const activeTab = resolveAdminTab(section);
   const setActiveTab = useCallback(
     (tab: AdminTab) => {
-      navigate(`/admin/${tab}`);
+      router.push(`/admin/${tab}`);
     },
-    [navigate],
+    [router],
   );
   const [gatewayConfig, setGatewayConfig] = useState<PaymentGatewayPublicConfig>(
     DEFAULT_PAYMENT_CONFIG,
@@ -414,10 +419,10 @@ export function AdminPage() {
       setAdminActor(null);
       setEditingMode('none');
       setSessionExpiredReason(reason);
-      navigate('/admin/login');
+      router.push('/admin/login');
       showToast('Admin session expired. Please sign in again.');
     },
-    [navigate, showToast],
+    [router, showToast],
   );
 
   // Check server admin auth status on load
@@ -571,7 +576,7 @@ export function AdminPage() {
     setAdminToken(accessToken);
     setAdminActor(verified.actor);
     setAdminPasswordInput('');
-    if (section === 'login') navigate('/admin/dashboard');
+    if (section === 'login') router.push('/admin/dashboard');
     showToast(`Signed in as ${verified.actor.role === 'super_admin' ? 'Super Admin' : 'Admin'}.`);
   };
 
@@ -614,7 +619,7 @@ export function AdminPage() {
       setUnauthorizedCustomerEmail(null);
       setPasscodeInput('');
       setConfirmPasscodeInput('');
-      if (section === 'login') navigate('/admin/dashboard');
+      if (section === 'login') router.push('/admin/dashboard');
       showToast('Admin password created. Welcome to MK Traders Control Center.');
       return;
     }
@@ -637,7 +642,7 @@ export function AdminPage() {
     });
     setUnauthorizedCustomerEmail(null);
     setPasscodeInput('');
-    if (section === 'login') navigate('/admin/dashboard');
+    if (section === 'login') router.push('/admin/dashboard');
     showToast('Signed in to MK Traders Admin Panel.');
   };
 
@@ -654,7 +659,7 @@ export function AdminPage() {
     if (wasSupabaseAdmin) {
       await signOutSupabase();
     }
-    navigate('/admin/login');
+    router.push('/admin/login');
     showToast('Signed out of Admin Panel.');
   };
 
@@ -1138,7 +1143,7 @@ export function AdminPage() {
               </p>
               <div className="flex flex-col gap-2.5">
                 <Link
-                  to="/account"
+                  href="/account"
                   className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold inline-flex items-center justify-center transition-colors"
                 >
                   Go to My Customer Account
@@ -1157,7 +1162,7 @@ export function AdminPage() {
                 </button>
               </div>
               <div className="pt-3 border-t border-[#EFEAE0] flex items-center justify-between text-xs">
-                <Link to="/" className="font-semibold text-[#173F32] hover:underline">
+                <Link href="/" className="font-semibold text-[#173F32] hover:underline">
                   ← Return to Storefront
                 </Link>
                 <button
@@ -1357,7 +1362,7 @@ export function AdminPage() {
             )}
 
             <div className="pt-2 border-t border-[#EFEAE0] flex items-center justify-between text-xs">
-              <Link to="/" className="font-semibold text-[#173F32] hover:underline">
+              <Link href="/" className="font-semibold text-[#173F32] hover:underline">
                 ← Return to Storefront
               </Link>
               <span className="text-[#2E352D] inline-flex items-center gap-1">
@@ -1446,7 +1451,7 @@ export function AdminPage() {
               </button>
 
               <Link
-                to="/shop"
+                href="/shop"
                 className="h-9 px-3.5 rounded-lg border border-[#C4A46A]/55 text-white hover:bg-[#173F32] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
               >
                 <ExternalLink className="w-3.5 h-3.5 text-[#F0D89B]" />
@@ -2471,7 +2476,7 @@ export function AdminPage() {
                             <div className="min-w-0">
                               <div className="flex flex-wrap items-center gap-2">
                                 <Link
-                                  to={`/product/${product.slug}`}
+                                  href={`/product/${product.slug}`}
                                   className="text-sm font-bold text-[#141914] hover:text-[#173F32] truncate"
                                 >
                                   {product.name}
@@ -3125,7 +3130,7 @@ export function AdminPage() {
                   ) : (
                     <>
                       <Link
-                        to={`/product/${previewProduct.slug}`}
+                        href={`/product/${previewProduct.slug}`}
                         className="h-9 px-4 rounded-lg bg-[#173F32] text-white font-bold inline-flex items-center gap-1.5"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />

@@ -177,6 +177,7 @@ export const enquiryService = {
   },
 
   getEnquiries(): TradeEnquiryRecord[] {
+    if (typeof window === 'undefined') return [];
     try {
       const parsed = JSON.parse(localStorage.getItem(ENQUIRY_STORAGE_KEY) || '[]');
       if (!Array.isArray(parsed)) return [];
@@ -190,6 +191,7 @@ export const enquiryService = {
   },
 
   persistEnquiries(records: TradeEnquiryRecord[]): void {
+    if (typeof window === 'undefined') return;
     try {
       localStorage.setItem(ENQUIRY_STORAGE_KEY, JSON.stringify(records.slice(0, 50)));
     } catch {
@@ -267,6 +269,7 @@ export const paymentSandboxService = {
   },
 
   persistDemoOrder(order: DemoOrderRecord): void {
+    if (typeof window === 'undefined') return;
     try {
       const existing = this.getDemoOrders();
       const filtered = existing.filter((o) => o.orderNumber !== order.orderNumber);
@@ -277,6 +280,7 @@ export const paymentSandboxService = {
   },
 
   persistAllOrders(orders: DemoOrderRecord[]): void {
+    if (typeof window === 'undefined') return;
     try {
       localStorage.setItem(DEMO_ORDERS_STORAGE_KEY, JSON.stringify(orders.slice(0, 100)));
     } catch {
@@ -285,6 +289,7 @@ export const paymentSandboxService = {
   },
 
   getDemoOrders(): DemoOrderRecord[] {
+    if (typeof window === 'undefined') return [];
     try {
       const parsed = JSON.parse(localStorage.getItem(DEMO_ORDERS_STORAGE_KEY) || '[]');
       return Array.isArray(parsed) ? parsed : [];
