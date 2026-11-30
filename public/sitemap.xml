@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://mktraders.example/</loc><priority>1.0</priority></url>
+  <url><loc>https://mktraders.example/categories</loc><priority>0.9</priority></url>
+  <url><loc>https://mktraders.example/shop</loc><priority>0.9</priority></url>
+  <url><loc>https://mktraders.example/category/rice</loc><priority>0.9</priority></url>
+  <url><loc>https://mktraders.example/category/honey</loc><priority>0.9</priority></url>
+  <url><loc>https://mktraders.example/category/spices-masala</loc><priority>0.9</priority></url>
+  <url><loc>https://mktraders.example/category/clothing</loc><priority>0.9</priority></url>
+  <url><loc>https://mktraders.example/category/copper-brass</loc><priority>0.9</priority></url>
+  <url><loc>https://mktraders.example/category/gate-hardware</loc><priority>0.9</priority></url>
+  <!-- Rice Collection -->
+  <url><loc>https://mktraders.example/product/premium-basmati-rice-1121</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/traditional-basmati-rice</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/sona-masoori-rice</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/kolam-raw-rice-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/golden-sella-parboiled-basmati-rice</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/non-basmati-parboiled-steam-rice</loc><priority>0.8</priority></url>
+  <!-- Honey Collection -->
+  <url><loc>https://mktraders.example/product/raw-natural-honey-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/multifloral-honey-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/forest-wild-honey-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/mustard-blossom-honey-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/acacia-honey-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/eucalyptus-honey-bulk</loc><priority>0.8</priority></url>
+  <!-- Spices & Masala Collection -->
+  <url><loc>https://mktraders.example/product/turmeric-powder-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/red-chilli-powder-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/coriander-powder-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/cumin-seeds-jeera-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/black-pepper-whole-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/green-cardamom-cloves-whole-spices-bulk</loc><priority>0.8</priority></url>
+  <!-- Clothing Collection -->
+  <url><loc>https://mktraders.example/product/handloom-cotton-mandarin-kurta</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/tailored-cotton-linen-everyday-shirt</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/cream-embroidered-festive-cotton-kurta</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/indigo-striped-woven-cotton-shirt</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/artisan-woven-cotton-ethnic-stole</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/everyday-handloom-cotton-kurta-pack</loc><priority>0.8</priority></url>
+  <!-- Copper & Brass Utensils Collection -->
+  <url><loc>https://mktraders.example/product/hammered-pure-copper-water-jug-tumbler-set</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/hammered-pure-copper-water-bottle-1l</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/pure-hammered-copper-tumbler-glasses-set</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/brass-thali-wholesale</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/brass-bowls-katori-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/brass-water-lota-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/brass-water-jugs-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/brass-plates-and-glasses-bulk</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/brass-kadhai-and-utensil-sets-bulk</loc><priority>0.8</priority></url>
+  <!-- Gate Hardware & Fittings Collection -->
+  <url><loc>https://mktraders.example/product/heavy-duty-forged-iron-gate-kundi-latch</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/galvanized-structural-metal-l-angles</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/heavy-duty-welded-steel-gate-hinges</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/solid-iron-heavy-gate-tower-bolt</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/brushed-stainless-steel-door-hinges-pair</loc><priority>0.8</priority></url>
+  <url><loc>https://mktraders.example/product/forged-steel-padlock-hasp-kundi-set</loc><priority>0.8</priority></url>
+  <!-- Info & Policy Pages -->
+  <url><loc>https://mktraders.example/about</loc><priority>0.7</priority></url>
+  <url><loc>https://mktraders.example/contact</loc><priority>0.7</priority></url>
+  <url><loc>https://mktraders.example/faq</loc><priority>0.6</priority></url>
+  <url><loc>https://mktraders.example/shipping-policy</loc><priority>0.5</priority></url>
+  <url><loc>https://mktraders.example/returns-policy</loc><priority>0.5</priority></url>
+  <url><loc>https://mktraders.example/privacy-policy</loc><priority>0.4</priority></url>
+  <url><loc>https://mktraders.example/terms</loc><priority>0.4</priority></url>
+</urlset>

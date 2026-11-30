@@ -1,0 +1,399 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import {
+  AlertCircle,
+  CheckCircle2,
+  KeyRound,
+  MapPin,
+  Package,
+  Search,
+  ShieldCheck,
+  Truck,
+} from 'lucide-react';
+import { ResilientImage } from '../components/ResilientImage';
+import { useAuth } from '../context/AuthContext';
+import { useStore } from '../context/StoreContext';
+import { usePageMeta } from '../hooks/usePageMeta';
+import { fetchGuestOrderTracking, type TrackedOrderDetails } from '../services/paymentGateway';
+
+const FULFILLMENT_STEPS = [
+  { key: 'pending', label: 'Placed' },
+  { key: 'confirmed', label: 'Confirmed' },
+  { key: 'packed', label: 'Packed' },
+  { key: 'shipped', label: 'Shipped' },
+  { key: 'delivered', label: 'Delivered' },
+] as const;
+
+function getStepIndex(status: string): number {
+  const idx = FULFILLMENT_STEPS.findIndex((s) => s.key === status);
+  return idx === -1 ? 0 : idx;
+}
+
+function formatStatus(value: string): string {
+  return value.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function TrackOrderPage() {
+  usePageMeta({
+    title: 'Track Order | MK Traders',
+    description:
+      'Securely track your MK Traders order status using your order reference number and private guest access code.',
+  });
+
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const { formatPrice, orderHistory } = useStore();
+  const { accessToken } = useAuth();
+
+  // Read private token ONLY from in-memory router state — NEVER from URL query params
+  const routerState = (location.state as { orderNumber?: string; guestAccessToken?: string } | null) || null;
+  const urlOrderParam = searchParams.get('order') || '';
+
+  const [orderNumber, setOrderNumber] = useState(routerState?.orderNumber || urlOrderParam || '');
+  const [guestToken, setGuestToken] = useState(routerState?.guestAccessToken || '');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [tracked, setTracked] = useState<TrackedOrderDetails | null>(null);
+
+  // Security hygiene: immediately strip any accidentally pasted ?token= parameter from the browser URL
+  useEffect(() => {
+    if (searchParams.has('token')) {
+      const cleanOrder = searchParams.get('order');
+      navigate(cleanOrder ? `/track-order?order=${encodeURIComponent(cleanOrder)}` : '/track-order', {
+        replace: true,
+      });
+    }
+  }, [searchParams, navigate]);
+
+  const performLookup = useCallback(
+    async (ordNum: string, token: string) => {
+      const trimmedOrd = ordNum.trim();
+      const trimmedTok = token.trim();
+      if (!trimmedOrd) {
+        setError('Please enter your Order Reference (e.g. MKT-2026-A1B2C3).');
+        return;
+      }
+      if (!trimmedTok && !accessToken) {
+        setError(
+          'Enter the Private Access Code from your order confirmation to view protected order details.',
+        );
+        return;
+      }
+
+      setLoading(true);
+      setError('');
+      const res = await fetchGuestOrderTracking(trimmedOrd, trimmedTok, accessToken || undefined);
+      setLoading(false);
+
+      if (!res.ok) {
+        setTracked(null);
+        setError(res.error);
+        return;
+      }
+      setTracked(res.order);
+    },
+    [accessToken],
+  );
+
+  // Auto-lookup when arriving directly from OrderConfirmation via in-memory router state
+  useEffect(() => {
+    if (routerState?.orderNumber && routerState?.guestAccessToken) {
+      performLookup(routerState.orderNumber, routerState.guestAccessToken);
+    } else if (urlOrderParam && accessToken) {
+      performLookup(urlOrderParam, '');
+    }
+  }, [routerState?.orderNumber, routerState?.guestAccessToken, urlOrderParam, accessToken, performLookup]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    performLookup(orderNumber, guestToken);
+  };
+
+  const localRecentOrders = orderHistory.filter((o) => Boolean(o.guestAccessToken)).slice(0, 3);
+
+  return (
+    <div className="bg-[#F8F6F1] min-h-[75vh] py-8 sm:py-14 pb-24 md:pb-16">
+      <div className="mx-auto max-w-3xl px-4 sm:px-6 space-y-6">
+        <div className="bg-white border border-[#DED6C6] rounded-xl p-5 sm:p-8 shadow-sm">
+          <div className="flex items-start justify-between gap-4 flex-wrap mb-6">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#8A6A34]">
+                Protected Guest &amp; Customer Order Tracking
+              </p>
+              <h1 className="font-serif text-2xl sm:text-3xl text-[#141914] mt-1">
+                Track Your Order
+              </h1>
+              <p className="text-xs sm:text-sm text-[#4A5248] mt-1">
+                Every guest order is protected by a private access code so unauthorized visitors cannot inspect your order details using only an order number.
+              </p>
+            </div>
+            <ShieldCheck className="w-7 h-7 text-[#173F32] shrink-0" />
+          </div>
+
+          <form onSubmit={handleSubmit} className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+            <div className="sm:col-span-5">
+              <label htmlFor="track-order-num" className="block text-xs font-semibold text-[#232A22] mb-1">
+                Order Reference
+              </label>
+              <div className="relative">
+                <Package className="w-4 h-4 text-[#626A60] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  id="track-order-num"
+                  type="text"
+                  required
+                  value={orderNumber}
+                  onChange={(e) => setOrderNumber(e.target.value)}
+                  placeholder="MKT-2026-A1B2C3"
+                  className="w-full h-11 pl-9 pr-3 rounded-lg border border-[#D4CBB8] text-sm font-mono text-[#141914] focus:outline-none focus:border-[#173F32]"
+                />
+              </div>
+            </div>
+
+            <div className="sm:col-span-5">
+              <label htmlFor="track-order-token" className="block text-xs font-semibold text-[#232A22] mb-1">
+                Private Access Code
+              </label>
+              <div className="relative">
+                <KeyRound className="w-4 h-4 text-[#626A60] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  id="track-order-token"
+                  type="password"
+                  autoComplete="off"
+                  value={guestToken}
+                  onChange={(e) => setGuestToken(e.target.value)}
+                  placeholder="Paste private access code"
+                  className="w-full h-11 pl-9 pr-3 rounded-lg border border-[#D4CBB8] text-sm font-mono text-[#141914] focus:outline-none focus:border-[#173F32]"
+                />
+              </div>
+            </div>
+
+            <div className="sm:col-span-2 flex items-end">
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                <Search className="w-4 h-4" />
+                <span>{loading ? '...' : 'Track'}</span>
+              </button>
+            </div>
+          </form>
+
+          {error && (
+            <div
+              role="alert"
+              className="mt-4 p-3.5 rounded-lg bg-[#FDF2F2] border border-[#F2C6C6] text-xs text-[#9E2A2B] flex items-start gap-2.5"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {localRecentOrders.length > 0 && !tracked && (
+            <div className="mt-5 pt-4 border-t border-[#E8E1D3]">
+              <p className="text-xs font-semibold text-[#4A5248] mb-2">
+                Recent orders placed on this browser:
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {localRecentOrders.map((ord) => (
+                  <button
+                    key={ord.orderNumber}
+                    type="button"
+                    onClick={() => {
+                      setOrderNumber(ord.orderNumber);
+                      setGuestToken(ord.guestAccessToken || '');
+                      performLookup(ord.orderNumber, ord.guestAccessToken || '');
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-[#D4CBB8] bg-[#FAF7F0] hover:bg-[#F1EAD9] text-xs font-mono text-[#173F32] font-semibold transition-colors cursor-pointer"
+                  >
+                    {ord.orderNumber}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {tracked && (
+          <div className="bg-white border border-[#DED6C6] rounded-xl p-5 sm:p-8 shadow-sm space-y-6">
+            <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-[#E8E1D3]">
+              <div>
+                <p className="text-xs uppercase tracking-wider text-[#5B6158] font-semibold">
+                  Verified Order Status
+                </p>
+                <h2 className="font-mono text-xl font-bold text-[#141914] mt-0.5">
+                  {tracked.orderNumber}
+                </h2>
+                <p className="text-xs text-[#5B6158] mt-1">
+                  {tracked.isGuestOrder ? 'Guest Checkout Order' : 'Registered Account Order'}
+                  {tracked.createdAt
+                    ? ` · Placed ${new Date(tracked.createdAt).toLocaleDateString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        year: 'numeric',
+                      })}`
+                    : ''}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <span className="px-2.5 py-1 rounded text-xs font-semibold bg-[#EFF7F1] text-[#173F32] border border-[#C6E2CE]">
+                  Fulfilment: {formatStatus(tracked.fulfillmentStatus)}
+                </span>
+                <span className="px-2.5 py-1 rounded text-xs font-semibold bg-[#FBF5E8] text-[#7A591C] border border-[#E6D4AA]">
+                  Payment: {formatStatus(tracked.paymentStatus)}
+                </span>
+              </div>
+            </div>
+
+            {tracked.fulfillmentStatus === 'cancelled' ? (
+              <div className="p-4 rounded-lg bg-[#FDF2F2] border border-[#F2C6C6] text-sm text-[#9E2A2B] font-medium">
+                This order has been cancelled. Contact MK Traders support if you need assistance.
+              </div>
+            ) : (
+              <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
+                {FULFILLMENT_STEPS.map((step, idx) => {
+                  const activeIdx = getStepIndex(tracked.fulfillmentStatus);
+                  const reached = idx <= activeIdx;
+                  return (
+                    <div key={step.key} className="text-center">
+                      <div
+                        className={`h-2 rounded-full mb-2 ${
+                          reached ? 'bg-[#173F32]' : 'bg-[#E5DEC9]'
+                        }`}
+                      />
+                      <p
+                        className={`text-[10.5px] sm:text-[11px] font-semibold ${
+                          reached ? 'text-[#173F32]' : 'text-[#7A8077]'
+                        }`}
+                      >
+                        {step.label}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="p-4 rounded-lg bg-[#FAF8F3] border border-[#E8E1D3]">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#173F32] mb-1.5">
+                  <Truck className="w-4 h-4" />
+                  Courier &amp; Payment Details
+                </div>
+                {tracked.paymentLabel && (
+                  <p className="text-xs text-[#141914] font-medium mb-1">{tracked.paymentLabel}</p>
+                )}
+                {tracked.courierName || tracked.trackingNumber ? (
+                  <div className="text-xs text-[#141914] space-y-1">
+                    {tracked.courierName && (
+                      <p>
+                        Courier: <strong>{tracked.courierName}</strong>
+                      </p>
+                    )}
+                    {tracked.trackingNumber && (
+                      <p className="font-mono">
+                        Tracking #: <strong>{tracked.trackingNumber}</strong>
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#5B6158]">
+                    Courier tracking details will appear here once MK Traders dispatches your parcel.
+                  </p>
+                )}
+              </div>
+
+              <div className="p-4 rounded-lg bg-[#FAF8F3] border border-[#E8E1D3]">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#173F32] mb-1.5">
+                  <MapPin className="w-4 h-4" />
+                  Delivery Destination
+                </div>
+                {tracked.customerName && (
+                  <p className="text-xs font-bold text-[#141914]">{tracked.customerName}</p>
+                )}
+                {(tracked.deliveryDestination.houseBuilding || tracked.deliveryDestination.streetArea) && (
+                  <p className="text-xs text-[#262D25] mt-0.5">
+                    {[tracked.deliveryDestination.houseBuilding, tracked.deliveryDestination.streetArea]
+                      .filter(Boolean)
+                      .join(', ')}
+                  </p>
+                )}
+                <p className="text-xs text-[#141914] font-medium mt-0.5">
+                  {[
+                    tracked.deliveryDestination.city,
+                    tracked.deliveryDestination.state,
+                    tracked.deliveryDestination.postalCode,
+                    tracked.deliveryDestination.country,
+                  ]
+                    .filter(Boolean)
+                    .join(', ') || 'Destination recorded'}
+                </p>
+                {tracked.shippingLabel && (
+                  <p className="text-[11px] text-[#5B6158] mt-1">{tracked.shippingLabel}</p>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#5B6158] mb-3">
+                Order Items ({tracked.items.length})
+              </h3>
+              <div className="divide-y divide-[#EAE4D6] border border-[#EAE4D6] rounded-lg overflow-hidden">
+                {tracked.items.map((item) => (
+                  <div
+                    key={`${item.productId}-${item.variantId}`}
+                    className="p-3.5 flex items-center gap-3 text-sm bg-white"
+                  >
+                    {item.imageSrc && (
+                      <div className="w-12 h-12 shrink-0 rounded bg-[#ECE4D5] border border-[#DED6C6] overflow-hidden">
+                        <ResilientImage
+                          src={item.imageSrc}
+                          alt={item.imageAlt || item.productName}
+                          className="w-full h-full object-cover"
+                        />
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold text-[#141914] truncate">{item.productName}</p>
+                      <p className="text-xs text-[#5B6158]">
+                        {item.variantLabel}
+                        {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
+                        {item.selectedColor ? ` · ${item.selectedColor}` : ''} · {formatPrice(item.unitPriceINR)} × {item.quantity}
+                      </p>
+                    </div>
+                    <span className="font-semibold text-[#141914] tabular-nums shrink-0">
+                      {formatPrice(item.unitPriceINR * item.quantity)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-4 border-t border-[#E8E1D3] text-sm">
+              <div className="flex items-center gap-2 text-xs text-[#4A5248]">
+                <CheckCircle2 className="w-4 h-4 text-[#173F32]" />
+                <span>Server-verified total</span>
+              </div>
+              <div className="text-right">
+                <p className="text-xs text-[#5B6158]">Order Total</p>
+                <p className="text-lg font-bold text-[#141914] tabular-nums">
+                  {formatPrice(tracked.totalINR)}
+                </p>
+              </div>
+            </div>
+
+            <div className="pt-2 flex flex-wrap gap-3 justify-between items-center text-xs text-[#5B6158]">
+              <Link to="/products" className="text-[#173F32] font-semibold hover:underline">
+                Continue Shopping
+              </Link>
+              <Link to="/contact" className="text-[#173F32] font-semibold hover:underline">
+                Need help with this order? Contact Support
+              </Link>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

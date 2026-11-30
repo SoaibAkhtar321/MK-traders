@@ -1,0 +1,6 @@
+{
+  "name": "MK Traders",
+  "description": "Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, and handcrafted brass utensils for retail, wholesale, and international buyers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

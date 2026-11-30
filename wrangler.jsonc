@@ -1,0 +1,54 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mk-traders",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-11-29",
+  // Zero Node.js polyfills required — all Worker APIs use Web Standards (Web Crypto, Fetch, R2).
+  "compatibility_flags": [],
+  "observability": {
+    "enabled": true
+  },
+  // Cloudflare Workers Static Assets + SPA routing.
+  // @cloudflare/vite-plugin automatically resolves the built client asset directory during `vite build`.
+  "assets": {
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  // Cloudflare R2 bucket binding for product, category, and banner media.
+  // Create the bucket in Cloudflare Dashboard or via `wrangler r2 bucket create mk-traders-media`.
+  "r2_buckets": [
+    {
+      "binding": "MEDIA_BUCKET",
+      "bucket_name": "mk-traders-media",
+      "preview_bucket_name": "mk-traders-media-preview"
+    }
+  ],
+  // Local / preview non-secret environment variables.
+  // Store all private secrets (ADMIN_PASSCODE, SUPABASE_SERVICE_ROLE_KEY, RAZORPAY_KEY_SECRET, etc.)
+  // in `.dev.vars` locally and via `wrangler secret put <NAME>` in production.
+  "vars": {
+    "APP_ENV": "development",
+    "PAYMENT_PROVIDER": "auto",
+    "CASHFREE_ENV": "sandbox"
+  },
+  "env": {
+    "production": {
+      "name": "mk-traders",
+      "observability": {
+        "enabled": true
+      },
+      "r2_buckets": [
+        {
+          "binding": "MEDIA_BUCKET",
+          "bucket_name": "mk-traders-media"
+        }
+      ],
+      "vars": {
+        "APP_ENV": "production",
+        "PAYMENT_PROVIDER": "razorpay",
+        "CASHFREE_ENV": "production"
+      }
+    }
+  }
+}

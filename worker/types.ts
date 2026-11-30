@@ -1,0 +1,90 @@
+export type PaymentMethodKey =
+  | 'cod'
+  | 'upi'
+  | 'card'
+  | 'netbanking'
+  | 'international_card'
+  | 'bank_transfer';
+
+export type FulfillmentStatusValue =
+  | 'pending'
+  | 'confirmed'
+  | 'packed'
+  | 'shipped'
+  | 'delivered'
+  | 'cancelled';
+
+export type PaymentStatusValue =
+  | 'paid'
+  | 'sandbox_paid'
+  | 'pending'
+  | 'failed'
+  | 'refunded';
+
+export type EnquiryStatusValue = 'new' | 'contacted' | 'quoted' | 'closed';
+
+export interface Env {
+  // Cloudflare bindings
+  ASSETS: Fetcher;
+  MEDIA_BUCKET?: R2Bucket;
+
+  // Non-secret Worker environment variables
+  APP_ENV?: string;
+  APP_URL?: string;
+  R2_PUBLIC_BASE_URL?: string;
+  PAYMENT_PROVIDER?: string;
+  ENABLE_COD?: string;
+  CASHFREE_ENV?: string;
+  SUPABASE_URL?: string;
+  SUPABASE_ANON_KEY?: string;
+  RAZORPAY_KEY_ID?: string;
+  STRIPE_PUBLISHABLE_KEY?: string;
+  EMAIL_FROM?: string;
+
+  // Server-only Secrets (stored in Cloudflare Secrets / local .dev.vars — NEVER in VITE_*)
+  ADMIN_PASSCODE?: string;
+  SESSION_SECRET?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  RAZORPAY_KEY_SECRET?: string;
+  RAZORPAY_WEBHOOK_SECRET?: string;
+  STRIPE_SECRET_KEY?: string;
+  STRIPE_WEBHOOK_SECRET?: string;
+  CASHFREE_CLIENT_ID?: string;
+  CASHFREE_CLIENT_SECRET?: string;
+  CASHFREE_WEBHOOK_SECRET?: string;
+  R2_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  EMAIL_API_KEY?: string;
+  SHIPROCKET_EMAIL?: string;
+  SHIPROCKET_PASSWORD?: string;
+}
+
+export interface AdminAuthRecord {
+  salt: string;
+  hash: string;
+  createdAt: string;
+}
+
+export interface GatewayPrefs {
+  preferredProvider: 'auto' | 'razorpay' | 'stripe' | 'cashfree';
+  enabledMethods: Record<PaymentMethodKey, boolean>;
+}
+
+export interface PendingPaymentSession {
+  orderNumber: string;
+  provider: 'razorpay' | 'stripe' | 'cashfree' | 'sandbox';
+  gatewayOrderId: string;
+  amountSubunits: number;
+  currency: string;
+  method: PaymentMethodKey;
+  createdAt: number;
+  guestAccessToken: string;
+  draftOrder: Record<string, unknown>;
+}
+
+export interface IdempotentOrderRecord {
+  orderNumber: string;
+  guestAccessToken: string;
+  createdAt: number;
+}

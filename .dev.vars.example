@@ -1,0 +1,38 @@
+# =============================================================================
+# MK TRADERS — LOCAL CLOUDFLARE WORKER SECRETS (.dev.vars.example)
+# =============================================================================
+# Copy this file to `.dev.vars` for local Cloudflare Vite / Wrangler development.
+# `.dev.vars` is gitignored — NEVER commit real credentials to version control.
+# In production, set these using `wrangler secret put <NAME> --env production`
+# or the Cloudflare Dashboard (Workers & Pages -> mk-traders -> Settings -> Variables and Secrets).
+# =============================================================================
+
+# Admin Panel login password (min 6 chars). If empty, /admin shows first-time setup.
+ADMIN_PASSCODE=""
+
+# Supabase PostgreSQL + Auth (server-only)
+SUPABASE_URL=""
+SUPABASE_ANON_KEY=""
+SUPABASE_SERVICE_ROLE_KEY=""
+
+# Cloudflare R2 optional custom CDN base URL (if unset, Worker serves /api/media/<key>)
+R2_PUBLIC_BASE_URL=""
+
+# Razorpay (Primary Payment Gateway)
+RAZORPAY_KEY_ID=""
+RAZORPAY_KEY_SECRET=""
+RAZORPAY_WEBHOOK_SECRET=""
+
+# Stripe (Optional)
+STRIPE_PUBLISHABLE_KEY=""
+STRIPE_SECRET_KEY=""
+STRIPE_WEBHOOK_SECRET=""
+
+# Cashfree (Optional)
+CASHFREE_CLIENT_ID=""
+CASHFREE_CLIENT_SECRET=""
+CASHFREE_WEBHOOK_SECRET=""
+
+# Transactional Email (Optional)
+EMAIL_API_KEY=""
+EMAIL_FROM=""

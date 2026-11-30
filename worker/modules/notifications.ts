@@ -1,0 +1,157 @@
+import type { Env } from '../types';
+
+export type OrderEmailEvent =
+  | 'order_received'
+  | 'payment_confirmed'
+  | 'order_shipped'
+  | 'order_delivered'
+  | 'order_cancelled'
+  | 'refund_update';
+
+export interface NotificationResult {
+  sent: boolean;
+  provider: 'resend' | 'none';
+  messageId?: string;
+  reason?: string;
+}
+
+export function isEmailConfigured(env: Env): boolean {
+  return Boolean(env.EMAIL_API_KEY?.trim() && env.EMAIL_FROM?.trim());
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildOrderEmailTemplate(
+  event: OrderEmailEvent,
+  data: {
+    orderNumber: string;
+    customerName: string;
+    totalINR: number;
+    trackingUrl?: string;
+    courierName?: string;
+    trackingNumber?: string;
+  },
+): { subject: string; html: string; text: string } {
+  const name = escapeHtml(data.customerName || 'Customer');
+  const ord = escapeHtml(data.orderNumber);
+  const amount = `₹${Math.round(data.totalINR).toLocaleString('en-IN')}`;
+
+  const titles: Record<OrderEmailEvent, string> = {
+    order_received: `Order ${ord} Received — MK Traders`,
+    payment_confirmed: `Payment Confirmed for Order ${ord} — MK Traders`,
+    order_shipped: `Order ${ord} Has Been Shipped — MK Traders`,
+    order_delivered: `Order ${ord} Delivered — MK Traders`,
+    order_cancelled: `Order ${ord} Cancelled — MK Traders`,
+    refund_update: `Refund Update for Order ${ord} — MK Traders`,
+  };
+
+  const summaries: Record<OrderEmailEvent, string> = {
+    order_received: `Thank you, ${name}. We have received your order ${ord} totaling ${amount}.`,
+    payment_confirmed: `Your payment of ${amount} for order ${ord} has been verified. Our team is preparing your items for dispatch.`,
+    order_shipped: `Your order ${ord} has been dispatched${data.courierName ? ` via ${escapeHtml(data.courierName)}` : ''}${data.trackingNumber ? ` (Tracking: ${escapeHtml(data.trackingNumber)})` : ''}.`,
+    order_delivered: `Your MK Traders order ${ord} has been marked as delivered.`,
+    order_cancelled: `Your order ${ord} has been cancelled as requested.`,
+    refund_update: `A verified refund update has been recorded for your order ${ord}.`,
+  };
+
+  const trackingBlock = data.trackingUrl
+    ? `<p style="margin-top:16px;"><a href="${escapeHtml(data.trackingUrl)}" style="display:inline-block;padding:10px 18px;background:#173F32;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">Track Order</a></p>`
+    : '';
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;padding:24px;background:#F8F6F1;color:#1F241E;">
+      <div style="background:#102B24;color:#F0D89B;padding:16px 20px;border-radius:8px 8px 0 0;">
+        <strong style="font-size:18px;">MK Traders</strong>
+      </div>
+      <div style="background:#ffffff;padding:24px;border:1px solid #DED6C6;border-top:none;border-radius:0 0 8px 8px;">
+        <h2 style="margin:0 0 12px;color:#141914;font-size:18px;">${titles[event]}</h2>
+        <p style="font-size:14px;line-height:1.6;color:#2E352D;">${summaries[event]}</p>
+        ${trackingBlock}
+        <p style="margin-top:24px;font-size:12px;color:#5B6158;">Order Reference: ${ord}</p>
+      </div>
+    </div>
+  `.trim();
+
+  const text = `${titles[event]}\n\n${summaries[event]}${data.trackingUrl ? `\nTrack Order: ${data.trackingUrl}` : ''}`;
+  return { subject: titles[event], html, text };
+}
+
+/**
+ * Sends a real transactional email via Resend when EMAIL_API_KEY + EMAIL_FROM are set.
+ * Never fabricates email delivery when credentials are absent.
+ */
+export async function sendOrderNotification(
+  env: Env,
+  event: OrderEmailEvent,
+  recipientEmail: string,
+  data: {
+    orderNumber: string;
+    customerName: string;
+    totalINR: number;
+    trackingUrl?: string;
+    courierName?: string;
+    trackingNumber?: string;
+  },
+): Promise<NotificationResult> {
+  if (!isEmailConfigured(env)) {
+    return {
+      sent: false,
+      provider: 'none',
+      reason: 'EMAIL_NOT_CONFIGURED',
+    };
+  }
+
+  const to = recipientEmail.trim();
+  if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+    return {
+      sent: false,
+      provider: 'none',
+      reason: 'INVALID_RECIPIENT',
+    };
+  }
+
+  const template = buildOrderEmailTemplate(event, data);
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.EMAIL_API_KEY!.trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: env.EMAIL_FROM!.trim(),
+        to: [to],
+        subject: template.subject,
+        html: template.html,
+        text: template.text,
+      }),
+    });
+
+    if (!res.ok) {
+      return {
+        sent: false,
+        provider: 'resend',
+        reason: `RESEND_HTTP_${res.status}`,
+      };
+    }
+
+    const body = (await res.json()) as { id?: string };
+    return {
+      sent: true,
+      provider: 'resend',
+      messageId: body.id,
+    };
+  } catch {
+    return {
+      sent: false,
+      provider: 'resend',
+      reason: 'NETWORK_ERROR',
+    };
+  }
+}

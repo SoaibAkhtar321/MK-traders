@@ -1,0 +1,369 @@
+export type CategorySlug =
+  | 'rice'
+  | 'honey'
+  | 'spices-masala'
+  | 'clothing'
+  | 'copper-brass'
+  | 'gate-hardware';
+
+export type CurrencyCode = 'INR' | 'USD' | 'GBP' | 'EUR' | 'AED' | 'SGD';
+
+export interface RegionOption {
+  countryCode: string;
+  countryName: string;
+  currency: CurrencyCode;
+  symbol: string;
+  /** Illustrative conversion rate relative to 1 INR for storefront display only */
+  rateFromINR: number;
+  isDomestic: boolean;
+}
+
+export interface VolumeDiscountTier {
+  minQty: number;
+  percentOff: number;
+  label: string;
+}
+
+export interface ProductVariant {
+  id: string;
+  /** Display label for packaging or pack option (e.g. "5 kg Pack", "50 kg Bag", "Single Piece", "Box of 12") */
+  label: string;
+  /** Short selling unit shown beside price (e.g. "5 kg pack", "50 kg bag", "piece", "pair", "set") */
+  sellingUnit: string;
+  weightOrSize: string;
+  /** Editable demo price per selling unit in INR */
+  priceINR: number;
+  /** Optional previous price in INR — shown ONLY when a genuine discount is configured */
+  compareAtPriceINR?: number;
+  sku: string;
+  /** Minimum order quantity in units for this option */
+  minOrderQty: number;
+  /** Optional wholesale volume discount tiers for multi-unit orders */
+  volumeDiscounts?: VolumeDiscountTier[];
+  isBulkPack?: boolean;
+  inStock: boolean;
+}
+
+export interface ProductGalleryImage {
+  src: string;
+  alt: string;
+  caption: string;
+  cropClass?: string;
+}
+
+export interface ProductColorOption {
+  name: string;
+  hex: string;
+}
+
+export interface Product {
+  id: string;
+  slug: string;
+  name: string;
+  shortSubtitle: string;
+  category: CategorySlug;
+  categoryName: string;
+  /** Subcategory label used for category-page filtering and mega-menu navigation */
+  subcategory?: string;
+  bestseller: boolean;
+  isNewArrival?: boolean;
+  isPopular?: boolean;
+  availability: 'in_stock' | 'bulk_enquiry' | 'out_of_stock';
+  /** Publishing lifecycle state: storefront displays published products; admin sees all */
+  status?: 'draft' | 'published' | 'archived';
+  /** Editable stock status label */
+  stockStatusLabel: string;
+  /** Optional numeric inventory count */
+  stockQuantity?: number;
+  /** Low stock warning threshold for Admin Inventory view */
+  lowStockThreshold?: number;
+  /** Allow direct Buy Now purchasing on cards and product detail page (default: true) */
+  enableBuyNow?: boolean;
+  /** Show Bulk Enquiry / Contact Seller section on product detail page (default: true) */
+  enableBulkEnquiry?: boolean;
+  /** Short packaging summary for cards/specs */
+  packagingSummary: string;
+  /** Optional apparel/product sizes (e.g. S, M, L, XL, XXL) */
+  sizes?: string[];
+  /** Optional color variants */
+  colors?: ProductColorOption[];
+  description: string;
+  highlights: string[];
+  images: ProductGalleryImage[];
+  variants: ProductVariant[];
+  specifications: { label: string; value: string }[];
+  packagingInfo: {
+    retail: string;
+    wholesaleExport: string;
+    shelfLifeOrCare: string;
+  };
+  shippingInfo: {
+    domestic: string;
+    international: string;
+  };
+  seoTitle: string;
+  seoDescription: string;
+}
+
+export interface CategoryInfo {
+  slug: CategorySlug;
+  name: string;
+  shortName: string;
+  tagline: string;
+  subcategories: string[];
+  heroImage: string;
+  heroImageAlt: string;
+  introHeading: string;
+  introParagraph: string;
+  sourcingFocus: string[];
+  exportFormats: string;
+  seoTitle: string;
+  seoDescription: string;
+  seoContentHeading: string;
+  seoContentBody: string[];
+}
+
+export interface ManagedCategory extends CategoryInfo {
+  isActive: boolean;
+  sortOrder: number;
+}
+
+export interface PromoBanner {
+  id: string;
+  title: string;
+  subtitle: string;
+  ctaText: string;
+  ctaLink: string;
+  imageSrc: string;
+  imageAlt: string;
+  isActive: boolean;
+  sortOrder: number;
+}
+
+export interface CartItem {
+  productId: string;
+  productSlug: string;
+  productName: string;
+  categoryName: string;
+  imageSrc: string;
+  imageAlt: string;
+  variantId: string;
+  variantLabel: string;
+  sellingUnit: string;
+  selectedSize?: string;
+  selectedColor?: string;
+  sku: string;
+  /** Base listed unit price before volume discount */
+  baseUnitPriceINR: number;
+  /** Effective unit price after any applicable volume discount */
+  unitPriceINR: number;
+  volumeDiscountPercent: number;
+  minOrderQty: number;
+  volumeDiscounts?: VolumeDiscountTier[];
+  quantity: number;
+}
+
+export interface CustomerAddress {
+  fullName: string;
+  email: string;
+  phone: string;
+  companyName: string;
+  gstOrTaxId: string;
+  /** House / building number (also synced into addressLine1 for backward compatibility) */
+  houseBuilding?: string;
+  /** Street / area / locality (also synced into addressLine2 for backward compatibility) */
+  streetArea?: string;
+  addressLine1: string;
+  addressLine2: string;
+  landmark?: string;
+  deliveryInstructions?: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  countryCode: string;
+  countryName: string;
+}
+
+export interface SavedAddressRecord {
+  id: string;
+  label: string;
+  fullName: string;
+  phone: string;
+  email?: string;
+  companyName?: string;
+  gstOrTaxId?: string;
+  addressLine1: string;
+  addressLine2?: string;
+  landmark?: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  countryCode: string;
+  countryName: string;
+  isDefault?: boolean;
+}
+
+export interface DemoAccount {
+  fullName: string;
+  email: string;
+  phone: string;
+  companyName?: string;
+  accountType?: 'retail' | 'business';
+  signedInAt: string;
+}
+
+export type ShippingMethodId = 'domestic_standard' | 'domestic_express' | 'international_quote';
+
+export type PaymentMethodId =
+  | 'cod'
+  | 'upi'
+  | 'card'
+  | 'netbanking'
+  | 'international_card'
+  | 'bank_transfer';
+
+export interface CheckoutDraft {
+  customer: CustomerAddress;
+  shippingMethod: ShippingMethodId;
+  orderNotes: string;
+  isGuestOrder?: boolean;
+}
+
+export type FulfillmentStatus =
+  | 'pending'
+  | 'confirmed'
+  | 'packed'
+  | 'shipped'
+  | 'delivered'
+  | 'cancelled';
+
+export type PaymentStatus =
+  | 'paid'
+  | 'sandbox_paid'
+  | 'pending'
+  | 'failed'
+  | 'refunded';
+
+export type PaymentProviderId = 'cod' | 'razorpay' | 'stripe' | 'cashfree' | 'sandbox' | 'bank_transfer';
+
+export interface DemoOrderRecord {
+  orderNumber: string;
+  guestAccessToken?: string;
+  isGuestOrder?: boolean;
+  userId?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+  status: 'order_placed' | 'confirmed_demo' | 'confirmed_live' | 'export_enquiry_logged';
+  fulfillmentStatus?: FulfillmentStatus;
+  paymentStatus?: PaymentStatus;
+  paymentProvider?: PaymentProviderId;
+  gatewayOrderId?: string;
+  gatewayPaymentId?: string;
+  transactionRef?: string;
+  courierName?: string;
+  trackingNumber?: string;
+  fulfillmentNotes?: string;
+  orderNotes?: string;
+  currency: CurrencyCode;
+  items: CartItem[];
+  customer: CustomerAddress;
+  shippingMethod: ShippingMethodId;
+  shippingLabel: string;
+  paymentMethod: PaymentMethodId;
+  paymentLabel: string;
+  subtotalINR: number;
+  discountINR: number;
+  promoCode: string | null;
+  shippingINR: number | null; // null indicates quote required (international)
+  taxINR: number;
+  totalINR: number;
+}
+
+export type EnquiryStatus = 'new' | 'contacted' | 'quoted' | 'closed';
+
+export interface TradeEnquiryRecord {
+  referenceId: string;
+  submittedAt: string;
+  updatedAt?: string;
+  type: 'general' | 'wholesale' | 'international';
+  status: EnquiryStatus;
+  adminNotes?: string;
+  payload: {
+    type: 'general' | 'wholesale' | 'international';
+    name: string;
+    email: string;
+    phone: string;
+    company?: string;
+    country?: string;
+    destinationPort?: string;
+    incoterms?: string;
+    categoryInterest?: string;
+    estimatedQuantity?: string;
+    packagingPreference?: string;
+    message: string;
+  };
+}
+
+export interface PaymentGatewayPublicConfig {
+  mode: 'live' | 'sandbox';
+  activeProvider: 'razorpay' | 'stripe' | 'cashfree' | 'sandbox';
+  preferredProvider: 'auto' | 'razorpay' | 'stripe' | 'cashfree';
+  codEnabled?: boolean;
+  codMaxOrderINR?: number;
+  onlinePaymentsConfigured?: boolean;
+  providers: {
+    razorpay: { configured: boolean; keyId: string | null; webhookConfigured: boolean };
+    stripe: { configured: boolean; publishableKey: string | null; webhookConfigured: boolean };
+    cashfree: { configured: boolean; env: 'sandbox' | 'production'; webhookConfigured: boolean };
+  };
+  enabledMethods: Record<PaymentMethodId, boolean>;
+  webhookPaths: {
+    razorpay: string;
+    stripe: string;
+    cashfree: string;
+  };
+}
+
+export interface AuditLogRecord {
+  id: string;
+  actorRole: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  changes: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface ShippingProviderStatus {
+  activeProvider: 'manual' | 'shiprocket';
+  shiprocketConfigured: boolean;
+  supportedCapabilities: {
+    rateCalculation: boolean;
+    manualTrackingUpdates: boolean;
+    automatedShipmentCreation: boolean;
+    automatedCancellation: boolean;
+  };
+}
+
+export interface BusinessSettings {
+  brandName: string;
+  phoneNumber: string;
+  whatsappNumber: string;
+  salesEmail: string;
+  exportEmail: string;
+  address: string;
+  businessHours: string;
+  bulkEnquiryHeading: string;
+  bulkEnquiryDescription: string;
+  announcementMessages?: string[];
+  freeShippingThresholdINR?: number;
+  standardShippingINR?: number;
+  expressShippingINR?: number;
+  gstPercent?: number;
+  enabledPaymentMethods?: Record<PaymentMethodId, boolean>;
+  socialLinks?: {
+    instagram?: string;
+    facebook?: string;
+    youtube?: string;
+  };
+}
