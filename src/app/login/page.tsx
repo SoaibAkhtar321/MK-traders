@@ -1,6 +1,6 @@
 import { Suspense } from 'react';
 import type { Metadata } from 'next';
-import { LoginPage } from '../../pages/LoginPage';
+import { LoginPage } from '../../views/auth/LoginPage';
 import { buildPageMetadata } from '../../lib/seo';
 
 export const dynamic = 'force-dynamic';

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, Copy, CreditCard, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { patchAdminGatewaySettings } from '../../services/paymentGateway';
@@ -33,8 +33,11 @@ export function AdminPaymentsTab({
   const { showToast } = useStore();
   const [saving, setSaving] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [origin, setOrigin] = useState('');
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  useEffect(() => {
+    setOrigin(window.location.origin);
+  }, []);
 
   const handleToggleMethod = async (methodId: PaymentMethodId) => {
     const nextMethods = {

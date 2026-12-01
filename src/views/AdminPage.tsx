@@ -1383,7 +1383,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     'Royal 1121 Steam Basmati Rice',
     {
       variantLabel: '25 kg Sack',
-      productUrl: typeof window !== 'undefined' ? window.location.origin : '',
+      productUrl: (process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in')
+        .trim()
+        .replace(/\/+$/, ''),
     },
   );
 

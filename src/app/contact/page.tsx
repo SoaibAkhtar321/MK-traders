@@ -1,7 +1,7 @@
 import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { JsonLd } from '../../components/JsonLd';
-import { ContactPage } from '../../pages/ContactPage';
+import { ContactPage } from '../../views/ContactPage';
 import { buildBreadcrumbJsonLd, buildPageMetadata } from '../../lib/seo';
 
 export const revalidate = 3600;

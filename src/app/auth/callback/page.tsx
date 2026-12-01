@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
-import { AuthCallbackPage } from '../../pages/AuthCallbackPage';
-import { buildPageMetadata } from '../../lib/seo';
+import { AuthCallbackPage } from '../../../views/auth/AuthCallbackPage';
+import { buildPageMetadata } from '../../../lib/seo';
 
 export const dynamic = 'force-dynamic';
 

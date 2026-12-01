@@ -207,10 +207,10 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
     ? `?variant=${encodeURIComponent(activeVariant.id)}`
     : '';
 
-  const currentProductUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/product/${product.slug}${variantQuerySuffix}`
-      : `/product/${product.slug}${variantQuerySuffix}`;
+  const siteOrigin = (process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in')
+    .trim()
+    .replace(/\/+$/, '');
+  const currentProductUrl = `${siteOrigin}/product/${product.slug}${variantQuerySuffix}`;
 
   const variantSummary = [
     activeVariant.label,

@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { OrderConfirmationPage } from '../../pages/OrderConfirmationPage';
+import { OrderConfirmationPage } from '../../views/OrderConfirmationPage';
 import { buildPageMetadata } from '../../lib/seo';
 
 export const dynamic = 'force-dynamic';

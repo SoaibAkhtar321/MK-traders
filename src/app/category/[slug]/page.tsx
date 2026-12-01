@@ -2,7 +2,7 @@ import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { notFound, permanentRedirect } from 'next/navigation';
 import { JsonLd } from '../../../components/JsonLd';
-import { CategoryPage } from '../../../pages/CategoryPage';
+import { CategoryPage } from '../../../views/CategoryPage';
 import {
   buildBreadcrumbJsonLd,
   buildCollectionJsonLd,
@@ -31,12 +31,7 @@ export async function generateMetadata({
   const category = await getServerCategoryBySlug(resolvedSlug);
 
   if (!category) {
-    return buildPageMetadata({
-      title: 'Category Not Found | MK Traders',
-      description: 'The requested product category could not be found on MK Traders.',
-      path: `/category/${slug}`,
-      noIndex: true,
-    });
+    notFound();
   }
 
   return buildPageMetadata({

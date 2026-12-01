@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { JsonLd } from '../../components/JsonLd';
-import { FAQ_GROUPS, FaqPage } from '../../pages/FaqPage';
+import { FAQ_GROUPS } from '../../data/faqs';
+import { FaqPage } from '../../views/FaqPage';
 import {
   buildBreadcrumbJsonLd,
   buildFaqJsonLd,

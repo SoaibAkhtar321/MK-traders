@@ -23,26 +23,24 @@ interface RevealBlockProps {
 
 /**
  * Scroll-triggered pose-to-pose reveal with subtle slow-out settling.
+ * Renders visibly on SSR (`initial={false}`) so reduced-motion users and crawlers
+ * never see stuck opacity:0 content or hydration mismatches.
  */
 export function RevealBlock({
   children,
   className = '',
   delay = 0,
-  yOffset = 26,
+  yOffset = 20,
   xOffset = 0,
 }: RevealBlockProps) {
-  const prefersReduced = useReducedMotion();
-
-  if (prefersReduced) {
-    return <div className={className}>{children}</div>;
-  }
-
   return (
     <motion.div
-      initial={{ opacity: 0, y: yOffset, x: xOffset }}
+      initial={false}
       whileInView={{ opacity: 1, y: 0, x: 0 }}
-      viewport={{ once: true, amount: 0.18 }}
-      transition={{ duration: 0.65, delay, ease: EASE_EDITORIAL }}
+      viewport={{ once: true, amount: 0.15 }}
+      transition={{ duration: 0.5, delay, ease: EASE_EDITORIAL }}
+      data-y-offset={yOffset}
+      data-x-offset={xOffset}
       className={className}
     >
       {children}
@@ -57,21 +55,15 @@ interface RevealImageMaskProps {
 }
 
 /**
- * Anticipation + clip-path mask reveal with gentle scale settle (1.07 -> 1.0).
+ * Anticipation + clip-path mask reveal with SSR-safe visibility.
  */
 export function RevealImageMask({ children, className = '', delay = 0 }: RevealImageMaskProps) {
-  const prefersReduced = useReducedMotion();
-
-  if (prefersReduced) {
-    return <div className={className}>{children}</div>;
-  }
-
   return (
     <motion.div
-      initial={{ opacity: 0, clipPath: 'inset(6% 0% 0% 0%)', scale: 1.05 }}
-      whileInView={{ opacity: 1, clipPath: 'inset(0% 0% 0% 0%)', scale: 1 }}
-      viewport={{ once: true, amount: 0.2 }}
-      transition={{ duration: 0.78, delay, ease: EASE_EDITORIAL }}
+      initial={false}
+      whileInView={{ opacity: 1, scale: 1 }}
+      viewport={{ once: true, amount: 0.15 }}
+      transition={{ duration: 0.6, delay, ease: EASE_EDITORIAL }}
       className={`overflow-hidden ${className}`}
     >
       {children}
@@ -90,15 +82,9 @@ export function StaggerContainer({
   className = '',
   staggerDelay = 0.09,
 }: StaggerContainerProps) {
-  const prefersReduced = useReducedMotion();
-
-  if (prefersReduced) {
-    return <div className={className}>{children}</div>;
-  }
-
   return (
     <motion.div
-      initial="hidden"
+      initial={false}
       whileInView="visible"
       viewport={{ once: true, amount: 0.15 }}
       variants={{
@@ -123,20 +109,14 @@ export function StaggerItem({
   children: React.ReactNode;
   className?: string;
 }) {
-  const prefersReduced = useReducedMotion();
-
-  if (prefersReduced) {
-    return <div className={className}>{children}</div>;
-  }
-
   return (
     <motion.div
       variants={{
-        hidden: { opacity: 0, y: 22 },
+        hidden: { opacity: 1, y: 0 },
         visible: {
           opacity: 1,
           y: 0,
-          transition: { duration: 0.58, ease: EASE_EDITORIAL },
+          transition: { duration: 0.45, ease: EASE_EDITORIAL },
         },
       }}
       className={className}
@@ -227,16 +207,12 @@ export function ParallaxMedia({
 
   return (
     <div ref={containerRef} className={`relative overflow-hidden ${className}`}>
-      {prefersReduced ? (
-        <div className="w-full h-full">{children}</div>
-      ) : (
-        <motion.div
-          style={{ y }}
-          className="w-full h-full scale-[1.12] will-change-transform"
-        >
-          {children}
-        </motion.div>
-      )}
+      <motion.div
+        style={prefersReduced ? undefined : { y }}
+        className="w-full h-full scale-[1.08] will-change-transform"
+      >
+        {children}
+      </motion.div>
     </div>
   );
 }
@@ -247,14 +223,12 @@ interface AnimatedDividerProps {
 }
 
 /**
- * Refined architectural hairline separator that draws outward on scroll
- * with a subtle champagne-gold center diamond ornament.
+ * Refined architectural hairline separator with a subtle champagne-gold center diamond ornament.
  */
 export function AnimatedDivider({
   tone = 'light',
   className = '',
 }: AnimatedDividerProps) {
-  const prefersReduced = useReducedMotion();
   const lineColor =
     tone === 'dark'
       ? 'bg-gradient-to-r from-transparent via-[#C4A46A]/45 to-transparent'
@@ -267,14 +241,14 @@ export function AnimatedDivider({
       className={`relative flex items-center justify-center py-2 ${className}`}
     >
       <motion.div
-        initial={prefersReduced ? { scaleX: 1, opacity: 1 } : { scaleX: 0, opacity: 0 }}
+        initial={false}
         whileInView={{ scaleX: 1, opacity: 1 }}
         viewport={{ once: true, amount: 0.5 }}
         transition={{ duration: 0.9, ease: EASE_EDITORIAL }}
         className={`h-px w-full origin-center ${lineColor}`}
       />
       <motion.span
-        initial={prefersReduced ? { scale: 1, opacity: 1 } : { scale: 0, opacity: 0 }}
+        initial={false}
         whileInView={{ scale: 1, opacity: 1 }}
         viewport={{ once: true, amount: 0.5 }}
         transition={{ duration: 0.45, delay: 0.2, ease: EASE_EDITORIAL }}

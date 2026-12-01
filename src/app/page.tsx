@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { HomePage } from '../pages/HomePage';
+import { HomePage } from '../views/HomePage';
 import { buildPageMetadata } from '../lib/seo';
 
 export const revalidate = 300;

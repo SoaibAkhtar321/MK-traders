@@ -19,6 +19,7 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { CurrencyCode } from '../types/store';
 import { AnnouncementBar } from './AnnouncementBar';
+import { BrandLogo } from './BrandLogo';
 import { CartDrawer } from './CartDrawer';
 import { DesktopSearchBar } from './DesktopSearchBar';
 import { MobileBottomNav } from './MobileBottomNav';
@@ -108,17 +109,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
             {/* Brand Wordmark */}
             <Link
               href="/"
-              className="inline-flex items-center gap-2.5 text-[#173F32] hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+              aria-label={`${businessSettings.brandName || BUSINESS_CONFIG.brandName} Home`}
+              className="inline-flex items-center hover:opacity-95 transition-opacity whitespace-nowrap shrink-0"
             >
-              <span
-                aria-hidden="true"
-                className="w-9 h-9 rounded-lg bg-[#173F32] text-[#F0D89B] font-serif text-base font-bold inline-flex items-center justify-center"
-              >
-                MK
-              </span>
-              <span className="font-serif text-[1.55rem] font-bold tracking-tight text-[#173F32]">
-                {businessSettings.brandName || BUSINESS_CONFIG.brandName}
-              </span>
+              <BrandLogo
+                brandName={businessSettings.brandName || BUSINESS_CONFIG.brandName}
+                size="md"
+                tone="light"
+                showTagline
+              />
             </Link>
 
             {/* Large Prominent Marketplace Search Bar */}
@@ -338,20 +337,17 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
         {/* MOBILE APP-STYLE COMPACT HEADER (Logo left · Profile & Cart right · Full-width Search Bar below) */}
         <div className="md:hidden">
-          <div className="px-2.5 h-11 flex items-center justify-between gap-2">
+          <div className="px-2.5 h-12 flex items-center justify-between gap-2">
             <Link
               href="/"
-              className="inline-flex items-center gap-2 text-[#173F32] whitespace-nowrap shrink-0 min-w-0"
+              aria-label={`${businessSettings.brandName || BUSINESS_CONFIG.brandName} Home`}
+              className="inline-flex items-center whitespace-nowrap shrink-0 min-w-0"
             >
-              <span
-                aria-hidden="true"
-                className="w-7 h-7 rounded-md bg-[#173F32] text-[#F0D89B] font-serif text-xs font-bold inline-flex items-center justify-center shrink-0"
-              >
-                MK
-              </span>
-              <span className="font-serif text-[1.15rem] font-bold tracking-tight text-[#173F32] truncate">
-                {businessSettings.brandName || BUSINESS_CONFIG.brandName}
-              </span>
+              <BrandLogo
+                brandName={businessSettings.brandName || BUSINESS_CONFIG.brandName}
+                size="sm"
+                tone="light"
+              />
             </Link>
 
             <div className="flex items-center gap-0.5 shrink-0">
@@ -405,16 +401,17 @@ export function Layout({ children }: { children: React.ReactNode }) {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-8 lg:gap-10 pb-10 border-b border-[#F6F1E7]/12">
             {/* Brand Column */}
             <div className="lg:col-span-4 space-y-3.5">
-              <Link href="/" className="inline-flex items-center gap-2.5">
-                <span
-                  aria-hidden="true"
-                  className="w-8 h-8 rounded-lg bg-[#173F32] text-[#F0D89B] font-serif text-sm font-bold inline-flex items-center justify-center border border-[#C4A46A]/50"
-                >
-                  MK
-                </span>
-                <span className="font-serif text-2xl sm:text-3xl font-bold text-white">
-                  {BUSINESS_CONFIG.brandName}
-                </span>
+              <Link
+                href="/"
+                aria-label={`${businessSettings.brandName || BUSINESS_CONFIG.brandName} Home`}
+                className="inline-flex items-center hover:opacity-95 transition-opacity"
+              >
+                <BrandLogo
+                  brandName={businessSettings.brandName || BUSINESS_CONFIG.brandName}
+                  size="lg"
+                  tone="dark"
+                  showTagline
+                />
               </Link>
               <p className="text-sm text-[#F8F5EE] leading-relaxed max-w-sm">
                 Indian multi-category shopping marketplace for Rice &amp; Grains, Natural Honey, Spices &amp; Masala, Clothing, Copper &amp; Brass Utensils, and Gate Hardware &amp; Fittings — for both retail and bulk orders.

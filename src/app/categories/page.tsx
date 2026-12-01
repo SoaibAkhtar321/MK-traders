@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import { JsonLd } from '../../components/JsonLd';
-import { CategoriesPage } from '../../pages/CategoriesPage';
+import { CategoriesPage } from '../../views/CategoriesPage';
 import { buildBreadcrumbJsonLd, buildPageMetadata } from '../../lib/seo';
 
 export const revalidate = 300;

@@ -66,10 +66,10 @@ export function ProductBulkEnquiryCard({
   ]
     .filter(Boolean)
     .join(' | ');
-  const productUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/product/${product.slug}`
-      : `/product/${product.slug}`;
+  const siteOrigin = (process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in')
+    .trim()
+    .replace(/\/+$/, '');
+  const productUrl = `${siteOrigin}/product/${product.slug}`;
   const whatsappHref = buildWhatsAppEnquiryUrl(
     businessSettings.whatsappNumber,
     product.name,

@@ -2,7 +2,7 @@ import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { JsonLd } from '../../../components/JsonLd';
-import { ProductDetailPage } from '../../../pages/ProductDetailPage';
+import { ProductDetailPage } from '../../../views/ProductDetailPage';
 import {
   buildBreadcrumbJsonLd,
   buildPageMetadata,
@@ -29,12 +29,7 @@ export async function generateMetadata({
   const product = await getServerProductBySlug(slug);
 
   if (!product) {
-    return buildPageMetadata({
-      title: 'Product Not Found | MK Traders',
-      description: 'The requested product could not be found in the MK Traders catalog.',
-      path: `/product/${slug}`,
-      noIndex: true,
-    });
+    notFound();
   }
 
   return buildPageMetadata({

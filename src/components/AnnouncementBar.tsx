@@ -1,7 +1,6 @@
 'use client';
 
 import React from 'react';
-import { useReducedMotion } from 'motion/react';
 import { Globe } from 'lucide-react';
 import { REGIONS } from '../config/business';
 import { useStore } from '../context/StoreContext';
@@ -17,11 +16,10 @@ const DEFAULT_ANNOUNCEMENT_MESSAGES = [
 /**
  * Slim deep forest-green announcement bar above the main navigation.
  * Compact 28px height, crisp readable typography, slow GPU-composited marquee
- * that pauses on hover/focus and respects prefers-reduced-motion.
+ * that pauses on hover/focus and respects prefers-reduced-motion via CSS.
  */
 export function AnnouncementBar() {
   const { region, setRegionByCurrency, businessSettings } = useStore();
-  const prefersReduced = useReducedMotion();
 
   const messages =
     businessSettings.announcementMessages && businessSettings.announcementMessages.length > 0
@@ -67,7 +65,7 @@ export function AnnouncementBar() {
 
       {/* Tablet & Desktop Strip with Slow Marquee & Currency Switcher */}
       <div className="hidden md:flex mk-container h-7 items-center justify-between gap-4">
-        {/* Slow Seamless Announcement Marquee */}
+        {/* Slow Seamless Announcement Marquee (automatically disabled by CSS under prefers-reduced-motion) */}
         <div className="relative flex-1 min-w-0 overflow-hidden mk-marquee-wrapper">
           <div
             aria-hidden="true"
@@ -78,19 +76,13 @@ export function AnnouncementBar() {
             className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-[#102B24] to-transparent z-10"
           />
 
-          {prefersReduced ? (
-            <p className="text-[11.5px] tracking-[0.04em] text-[#FFFFFF] truncate">
-              {messages.join(' · ')}
-            </p>
-          ) : (
-            <div
-              className="mk-marquee-track items-center"
-              style={{ '--marquee-duration': '52s' } as React.CSSProperties}
-            >
-              {renderMessageSet('set-a', false)}
-              {renderMessageSet('set-b', true)}
-            </div>
-          )}
+          <div
+            className="mk-marquee-track items-center"
+            style={{ '--marquee-duration': '52s' } as React.CSSProperties}
+          >
+            {renderMessageSet('set-a', false)}
+            {renderMessageSet('set-b', true)}
+          </div>
         </div>
 
         {/* Compact Country / Currency Control */}

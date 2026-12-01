@@ -1,7 +1,7 @@
 import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { JsonLd } from '../../components/JsonLd';
-import { ShopPage } from '../../pages/ShopPage';
+import { ShopPage } from '../../views/ShopPage';
 import { buildBreadcrumbJsonLd, buildPageMetadata } from '../../lib/seo';
 
 export const dynamic = 'force-dynamic';

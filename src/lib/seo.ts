@@ -91,6 +91,7 @@ export function buildOrganizationJsonLd(): Record<string, unknown> {
     '@type': 'Organization',
     name: BUSINESS_CONFIG.brandName,
     url: siteUrl,
+    logo: toAbsoluteUrl('/assets/images/mk_traders_emblem_1796147041374.jpg'),
     description: BUSINESS_CONFIG.tagline,
     contactPoint: {
       '@type': 'ContactPoint',

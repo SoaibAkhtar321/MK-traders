@@ -18,7 +18,7 @@ export function VerifyEmailPage() {
 
   const { isConfigured } = useAuth();
   const searchParams = useSearchParams();
-  const [email, setEmail] = useState(searchParams.get('email') || '');
+  const [email, setEmail] = useState(searchParams?.get('email') || '');
   const [resending, setResending] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState('');

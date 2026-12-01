@@ -20,7 +20,7 @@ import type { Env } from './types';
  * - Delegates all non-API requests to Cloudflare Workers Static Assets (`env.ASSETS`)
  *   configured with `not_found_handling: "single-page-application"`.
  */
-export default {
+const workerHandler = {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
@@ -77,4 +77,6 @@ export default {
 
     return jsonError('Static assets binding is not available.', 503, 'ASSETS_UNAVAILABLE');
   },
-} satisfies ExportedHandler<Env>;
+};
+
+export default workerHandler;

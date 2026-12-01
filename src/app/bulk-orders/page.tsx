@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import { JsonLd } from '../../components/JsonLd';
-import { PolicyPage } from '../../pages/PolicyPage';
+import { PolicyPage } from '../../views/PolicyPage';
 import { buildBreadcrumbJsonLd, buildPageMetadata } from '../../lib/seo';
 
 export const revalidate = 3600;

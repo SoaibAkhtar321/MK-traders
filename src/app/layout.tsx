@@ -39,6 +39,11 @@ export const metadata: Metadata = {
   description:
     'Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, clothing, copper & brass utensils, and gate hardware for retail, wholesale, and international buyers.',
   applicationName: 'MK Traders',
+  icons: {
+    icon: '/assets/images/mk_traders_emblem_1796147041374.jpg',
+    shortcut: '/assets/images/mk_traders_emblem_1796147041374.jpg',
+    apple: '/assets/images/mk_traders_emblem_1796147041374.jpg',
+  },
   openGraph: {
     type: 'website',
     siteName: 'MK Traders',

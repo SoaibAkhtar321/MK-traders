@@ -1,4 +1,4 @@
-export default function Loading() {
+export default function ShopLoading() {
   return (
     <div className="min-h-[60vh] bg-[#F8F6F1] flex items-center justify-center px-4 py-20">
       <div className="flex flex-col items-center gap-3 text-center">
@@ -7,7 +7,7 @@ export default function Loading() {
           aria-hidden="true"
         />
         <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#173F32]">
-          Loading MK Traders
+          Loading MK Traders Catalog
         </p>
       </div>
     </div>

@@ -201,18 +201,18 @@ export function MarketplaceHeroBanner() {
       <div className="mk-container space-y-3">
         {/* Compact Promotional Hero Banner */}
         <div className="relative rounded-lg sm:rounded-xl overflow-hidden border border-[#DED7C8] shadow-xs">
-          <AnimatePresence mode="wait">
+          <AnimatePresence initial={false} mode="wait">
             <motion.div
               key={slide.id}
-              initial={prefersReduced ? { opacity: 1 } : { opacity: 0.25 }}
+              initial={{ opacity: 0.78 }}
               animate={{ opacity: 1 }}
-              exit={prefersReduced ? { opacity: 1 } : { opacity: 0.25 }}
-              transition={{ duration: 0.24 }}
+              exit={{ opacity: 0.78 }}
+              transition={{ duration: 0.22 }}
               className={`${slide.bgClass} ${slide.textClass}`}
             >
-              <div className="grid grid-cols-1 lg:grid-cols-12 items-stretch">
+              <div className="grid grid-cols-1 md:grid-cols-12 items-stretch">
                 {/* Left Copy & CTAs */}
-                <div className="lg:col-span-6 p-3.5 sm:p-6 lg:p-9 flex flex-col justify-center">
+                <div className="md:col-span-6 p-3.5 sm:p-5 md:p-6 lg:p-9 flex flex-col justify-center">
                   <p className={`text-[10.5px] sm:text-xs font-bold uppercase tracking-[0.1em] mb-1 sm:mb-2 ${slide.kickerClass}`}>
                     {slide.kicker}
                   </p>
@@ -276,14 +276,14 @@ export function MarketplaceHeroBanner() {
                 </div>
 
                 {/* Right Photo Collage (Compact 2-tile row on mobile, 4-tile collage on tablet/desktop) */}
-                <div className="lg:col-span-6 px-3.5 pb-3.5 pt-0 sm:p-4 lg:p-5 flex items-center">
+                <div className="md:col-span-6 px-3.5 pb-3.5 pt-0 sm:p-4 lg:p-5 flex items-center">
                   <div className="grid grid-cols-2 gap-2 sm:gap-2.5 w-full">
                     {slide.images.map((img, idx) => (
                       <Link
                         key={img.label}
                         href={img.to}
                         className={`group relative aspect-[16/9.5] rounded-md sm:rounded-lg overflow-hidden bg-[#102B24] ${
-                          idx >= 2 ? 'hidden sm:block' : 'block'
+                          idx >= 2 ? 'hidden md:block' : 'block'
                         }`}
                       >
                         <ResilientImage

@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { AdminPage } from '../../../pages/AdminPage';
+import { AdminPage } from '../../../views/AdminPage';
 import { buildPageMetadata } from '../../../lib/seo';
 
 export const dynamic = 'force-dynamic';

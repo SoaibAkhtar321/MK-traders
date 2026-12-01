@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { ResetPasswordPage } from '../../pages/ResetPasswordPage';
+import { ResetPasswordPage } from '../../views/auth/ResetPasswordPage';
 import { buildPageMetadata } from '../../lib/seo';
 
 export const dynamic = 'force-dynamic';

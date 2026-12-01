@@ -1,3 +1,26 @@
+export interface WorkerAssetsFetcher {
+  fetch(request: Request): Promise<Response>;
+}
+
+export interface WorkerR2ObjectBody {
+  body: ReadableStream<Uint8Array> | null;
+  httpEtag: string;
+  writeHttpMetadata(headers: Headers): void;
+}
+
+export interface WorkerR2Bucket {
+  get(key: string): Promise<WorkerR2ObjectBody | null>;
+  put(
+    key: string,
+    value: ArrayBuffer | ArrayBufferView | ReadableStream | string | Blob | null,
+    options?: {
+      httpMetadata?: { contentType?: string; cacheControl?: string };
+      customMetadata?: Record<string, string>;
+    },
+  ): Promise<unknown>;
+  delete(keys: string | string[]): Promise<void>;
+}
+
 export type PaymentMethodKey =
   | 'cod'
   | 'upi'
@@ -25,8 +48,8 @@ export type EnquiryStatusValue = 'new' | 'contacted' | 'quoted' | 'closed';
 
 export interface Env {
   // Cloudflare bindings
-  ASSETS: Fetcher;
-  MEDIA_BUCKET?: R2Bucket;
+  ASSETS?: WorkerAssetsFetcher;
+  MEDIA_BUCKET?: WorkerR2Bucket;
 
   // Non-secret Worker environment variables
   APP_ENV?: string;

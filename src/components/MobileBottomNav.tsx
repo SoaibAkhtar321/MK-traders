@@ -44,7 +44,7 @@ export function MobileBottomNav({
 }: MobileBottomNavProps) {
   const pathname = usePathname() || '/';
   const searchParams = useSearchParams();
-  const searchString = searchParams.toString();
+  const searchString = searchParams?.toString() || '';
   const router = useRouter();
   const prefersReduced = useReducedMotion();
   const { products, managedCategories, likedCount, formatPrice } = useStore();
@@ -114,8 +114,8 @@ export function MobileBottomNav({
     inputRef.current?.focus();
   };
 
-  const isWishlistPage = pathname === '/shop' && searchParams.get('saved') === '1';
-  const isSearchResultPage = pathname === '/shop' && Boolean(searchParams.get('q'));
+  const isWishlistPage = pathname === '/shop' && searchParams?.get('saved') === '1';
+  const isSearchResultPage = pathname === '/shop' && Boolean(searchParams?.get('q'));
 
   const isHomeActive = pathname === '/' && !searchOpen;
   const isCategoriesActive =

@@ -58,7 +58,7 @@ function generateOrderNumber(): string {
 function findAuthoritativeProduct(productId: string): Product | null {
   const runtimeMatch = runtimeState.products.find(
     (p) => String(p.id) === productId,
-  ) as Product | undefined;
+  ) as unknown as Product | undefined;
   if (runtimeMatch && Array.isArray(runtimeMatch.variants)) {
     return runtimeMatch;
   }
