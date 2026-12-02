@@ -1,19 +1,21 @@
+import { decodeJwtClaims, sha256Hex, type SignedAdminRole } from '../lib/crypto';
+import { assertProductionPersistence, isAdminMfaEnforced, isProductionEnv } from '../lib/env';
+import { isValidEmail, jsonError, jsonResponse, parseJsonBody } from '../lib/http';
 import {
-  createAdminToken,
-  getSigningSecret,
-  hashPasscode,
-  randomHex,
-  timingSafeEqualString,
-  verifyAdminToken,
-  type SignedAdminRole,
-} from '../lib/crypto';
-import { jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+  buildRateLimitedResponse,
+  checkLockoutStatus,
+  consumeRateLimitKey,
+  enforceRateLimit,
+  getClientIp,
+} from '../lib/rateLimit';
 import {
+  isAdminSessionRevoked,
   isSupabaseConfigured,
   recordAuditLog,
-  runtimeState,
+  revokeAdminSession,
   supabaseAdminFetch,
 } from '../lib/state';
+import { verifyTurnstileToken } from '../lib/turnstile';
 import type { Env } from '../types';
 
 export type CustomerRole = 'customer' | 'admin' | 'super_admin';
@@ -72,25 +74,49 @@ export interface AuthenticatedCustomer {
   companyName: string;
   provider: string;
   role: CustomerRole;
+  aal: string | null;
+  tokenKey: string;
+  expiresAt: number | null;
 }
 
 export interface AdminActor {
-  id: string | null;
-  email: string | null;
+  id: string;
+  email: string;
   role: SignedAdminRole;
-  authMethod: 'supabase_jwt' | 'admin_passcode';
+  authMethod: 'supabase_jwt';
   permissions: readonly AdminPermission[];
-  expiresAt?: number;
-  jti?: string;
+  aal: string | null;
+  expiresAt: number | null;
+  tokenKey: string;
 }
 
 export function hasRolePermission(role: CustomerRole, permission: AdminPermission): boolean {
   return ROLE_PERMISSIONS[role]?.includes(permission) ?? false;
 }
 
-function getEnvAdminPasscode(env: Env): string | null {
-  const val = env.ADMIN_PASSCODE?.trim();
-  return val && val.length >= 4 ? val : null;
+async function resolveTokenKey(token: string, claims: Record<string, unknown> | null): Promise<string> {
+  const jti = typeof claims?.jti === 'string' && claims.jti.trim() ? claims.jti.trim() : null;
+  const sessionId =
+    typeof claims?.session_id === 'string' && claims.session_id.trim()
+      ? `sid:${claims.session_id.trim()}`
+      : null;
+  if (jti) return `jti:${jti}`;
+  if (sessionId) return sessionId;
+  return `tok:${await sha256Hex(token)}`;
+}
+
+async function resolveUserRoleFromDatabase(env: Env, userId: string): Promise<CustomerRole> {
+  if (!isSupabaseConfigured(env)) return 'customer';
+  const roleRes = await supabaseAdminFetch(
+    env,
+    `user_roles?user_id=eq.${encodeURIComponent(userId)}&select=role&limit=10`,
+    { method: 'GET' },
+  );
+  if (!roleRes || !roleRes.ok) return 'customer';
+  const rows = (await roleRes.json()) as { role?: string }[];
+  if (rows.some((r) => r.role === 'super_admin')) return 'super_admin';
+  if (rows.some((r) => r.role === 'admin')) return 'admin';
+  return 'customer';
 }
 
 /**
@@ -124,43 +150,18 @@ export async function verifySupabaseCustomerJwt(
       id?: string;
       email?: string;
       email_confirmed_at?: string | null;
-      app_metadata?: { provider?: string; role?: string; roles?: string[] };
+      app_metadata?: { provider?: string };
       user_metadata?: { full_name?: string; name?: string; phone?: string; company_name?: string };
     };
     if (!user?.id || !user?.email) return null;
 
-    // Database-backed `public.user_roles` is the authoritative source of truth.
-    // Never read `user_metadata` (which users can self-edit via supabase.auth.updateUser).
-    let resolvedRole: CustomerRole = 'customer';
-    let checkedDbRoles = false;
+    // Authoritative role resolution from public.user_roles ONLY
+    const resolvedRole = await resolveUserRoleFromDatabase(env, user.id);
 
-    if (isSupabaseConfigured(env)) {
-      const roleRes = await supabaseAdminFetch(
-        env,
-        `user_roles?user_id=eq.${encodeURIComponent(user.id)}&select=role&limit=10`,
-        { method: 'GET' },
-      );
-      if (roleRes && roleRes.ok) {
-        checkedDbRoles = true;
-        const rows = (await roleRes.json()) as { role?: string }[];
-        if (rows.some((r) => r.role === 'super_admin')) {
-          resolvedRole = 'super_admin';
-        } else if (rows.some((r) => r.role === 'admin')) {
-          resolvedRole = 'admin';
-        }
-      }
-    }
-
-    // Fallback to server-only Supabase `app_metadata` ONLY if DB role table lookup was unavailable
-    if (!checkedDbRoles) {
-      const appRole = user.app_metadata?.role;
-      const appRoles = user.app_metadata?.roles;
-      if (appRole === 'super_admin' || (Array.isArray(appRoles) && appRoles.includes('super_admin'))) {
-        resolvedRole = 'super_admin';
-      } else if (appRole === 'admin' || (Array.isArray(appRoles) && appRoles.includes('admin'))) {
-        resolvedRole = 'admin';
-      }
-    }
+    const claims = decodeJwtClaims(token);
+    const aal = typeof claims?.aal === 'string' ? claims.aal : null;
+    const expSec = typeof claims?.exp === 'number' ? claims.exp : null;
+    const tokenKey = await resolveTokenKey(token, claims);
 
     const meta = user.user_metadata || {};
     return {
@@ -174,6 +175,9 @@ export async function verifySupabaseCustomerJwt(
       companyName: String(meta.company_name || '').slice(0, 120),
       provider: typeof user.app_metadata?.provider === 'string' ? user.app_metadata.provider : 'email',
       role: resolvedRole,
+      aal,
+      tokenKey,
+      expiresAt: expSec ? expSec * 1000 : null,
     };
   } catch {
     return null;
@@ -219,91 +223,86 @@ export async function requireCustomer(
 /**
  * Authoritative server-side Admin & RBAC guard for every `/api/admin/*` endpoint.
  *
- * Verifies:
- *  1. Valid Bearer token (either verified Supabase Auth JWT or signed server admin token).
- *  2. Session has not expired or been revoked via logout.
- *  3. Authoritative admin role (`admin` or `super_admin`) — rejects valid `customer` JWTs with `403`.
- *  4. Granular action permission (`requiredPermission`) — rejects `admin` on `super_admin`-only
- *     operations (such as `roles:manage`) with `403 INSUFFICIENT_PERMISSIONS`.
+ * Strictly requires:
+ *  1. Verified Supabase Auth JWT (NO shared passcodes, NO first-run passcode setup).
+ *  2. Session has not been revoked in `public.revoked_admin_sessions`.
+ *  3. Authoritative role row in `public.user_roles` (`admin` or `super_admin`).
+ *  4. TOTP/MFA assurance level `aal2` when MFA enforcement is active (default ON in production).
+ *  5. Required granular RBAC permission.
  */
 export async function requireAdmin(
   request: Request,
   env: Env,
   requiredPermission?: AdminPermission,
+  options?: { allowAal1ForLogout?: boolean },
 ): Promise<{ authorized: true; actor: AdminActor } | { authorized: false; response: Response }> {
+  const prodGuard = assertProductionPersistence(env);
+  if (prodGuard) {
+    return { authorized: false, response: prodGuard };
+  }
+
   const authHeader = request.headers.get('authorization') || '';
-  if (!authHeader.startsWith('Bearer ')) {
+  if (!authHeader.startsWith('Bearer ') || !authHeader.slice(7).trim()) {
     return {
       authorized: false,
-      response: jsonError('Admin authentication required.', 401, 'AUTH_REQUIRED'),
+      response: jsonError('Administrator authentication required.', 401, 'AUTH_REQUIRED'),
     };
   }
 
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    return {
-      authorized: false,
-      response: jsonError('Admin authentication required.', 401, 'AUTH_REQUIRED'),
-    };
-  }
-
-  let actor: AdminActor | null = null;
-
-  // Path 1: Signed Worker admin token (issued by server passcode auth / first-run setup)
-  const secret = getSigningSecret(env.SESSION_SECRET);
-  const signedClaims = await verifyAdminToken(token, secret);
-  if (signedClaims) {
-    if (runtimeState.revokedAdminJtis.has(signedClaims.jti)) {
-      return {
-        authorized: false,
-        response: jsonError(
-          'This admin session has been signed out. Please sign in again.',
-          401,
-          'SESSION_REVOKED',
-        ),
-      };
-    }
-    actor = {
-      id: null,
-      email: null,
-      role: signedClaims.role,
-      authMethod: 'admin_passcode',
-      permissions: ROLE_PERMISSIONS[signedClaims.role],
-      expiresAt: signedClaims.exp,
-      jti: signedClaims.jti,
-    };
-  }
-
-  // Path 2: Verified Supabase Auth JWT backed by `public.user_roles`
-  if (!actor) {
-    const supaUser = await verifySupabaseCustomerJwt(request, env);
-    if (supaUser) {
-      if (supaUser.role !== 'admin' && supaUser.role !== 'super_admin') {
-        return {
-          authorized: false,
-          response: jsonError(
-            'Administrator privileges are required to access this resource.',
-            403,
-            'ADMIN_ACCESS_REQUIRED',
-          ),
-        };
-      }
-      actor = {
-        id: supaUser.id,
-        email: supaUser.email,
-        role: supaUser.role,
-        authMethod: 'supabase_jwt',
-        permissions: ROLE_PERMISSIONS[supaUser.role],
-      };
-    }
-  }
-
-  if (!actor) {
+  const supaUser = await verifySupabaseCustomerJwt(request, env);
+  if (!supaUser) {
     return {
       authorized: false,
       response: jsonError('Admin session expired or invalid. Please sign in again.', 401, 'AUTH_INVALID'),
     };
   }
+
+  // Check persisted session revocation table
+  if (await isAdminSessionRevoked(env, supaUser.tokenKey)) {
+    return {
+      authorized: false,
+      response: jsonError(
+        'This admin session has been signed out. Please sign in again.',
+        401,
+        'SESSION_REVOKED',
+      ),
+    };
+  }
+
+  // Enforce DB-backed admin / super_admin role
+  if (supaUser.role !== 'admin' && supaUser.role !== 'super_admin') {
+    return {
+      authorized: false,
+      response: jsonError(
+        'Administrator privileges are required to access this resource.',
+        403,
+        'ADMIN_ACCESS_REQUIRED',
+      ),
+    };
+  }
+
+  // Enforce Supabase TOTP MFA (AAL2) in production or whenever REQUIRE_ADMIN_MFA=true
+  if (!options?.allowAal1ForLogout && isAdminMfaEnforced(env) && supaUser.aal !== 'aal2') {
+    return {
+      authorized: false,
+      response: jsonError(
+        'Multi-factor authentication (TOTP) verification is required for administrator access.',
+        403,
+        'MFA_REQUIRED',
+      ),
+    };
+  }
+
+  const actor: AdminActor = {
+    id: supaUser.id,
+    email: supaUser.email,
+    role: supaUser.role,
+    authMethod: 'supabase_jwt',
+    permissions: ROLE_PERMISSIONS[supaUser.role],
+    aal: supaUser.aal,
+    expiresAt: supaUser.expiresAt,
+    tokenKey: supaUser.tokenKey,
+  };
 
   if (requiredPermission && !hasRolePermission(actor.role, requiredPermission)) {
     return {
@@ -319,144 +318,456 @@ export async function requireAdmin(
   return { authorized: true, actor };
 }
 
+function getSupabaseAuthConfig(env: Env): { url: string; anonKey: string } | null {
+  const url = env.SUPABASE_URL?.trim().replace(/\/+$/, '') || '';
+  const anonKey = env.SUPABASE_ANON_KEY?.trim() || '';
+  if (!url || !anonKey) return null;
+  return { url, anonKey };
+}
+
+function resolveSafeRedirectUrl(env: Env, rawRedirect: unknown): string | undefined {
+  if (typeof rawRedirect !== 'string' || !rawRedirect.trim()) return undefined;
+  const appUrl = env.APP_URL?.trim();
+  try {
+    const parsed = new URL(rawRedirect.trim());
+    if (appUrl) {
+      const allowedOrigin = new URL(appUrl).origin;
+      if (parsed.origin !== allowedOrigin) return undefined;
+    } else if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return undefined;
+    }
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
 export async function handleAuthRoutes(
   request: Request,
   env: Env,
   pathname: string,
 ): Promise<Response | null> {
+  // 1. Public Admin Auth Status (Supabase JWT + RBAC only; passcode auth removed)
   if (pathname === '/api/admin/auth/status' && request.method === 'GET') {
-    const envPass = getEnvAdminPasscode(env);
     return jsonResponse({
-      configured: Boolean(envPass || runtimeState.adminAuth),
-      envManaged: Boolean(envPass),
+      authMethod: 'supabase_jwt',
       supabaseAuthEnabled: Boolean(env.SUPABASE_URL?.trim() && env.SUPABASE_ANON_KEY?.trim()),
+      mfaEnforced: isAdminMfaEnforced(env),
+      turnstileRequired: Boolean(env.TURNSTILE_SECRET_KEY?.trim()) || isProductionEnv(env),
     });
   }
 
-  if (pathname === '/api/admin/auth/setup' && request.method === 'POST') {
-    const envPass = getEnvAdminPasscode(env);
-    if (envPass) {
-      return jsonError(
-        'Admin password is managed by server environment secret (ADMIN_PASSCODE). Please sign in.',
-        409,
-        'AUTH_ENV_MANAGED',
-      );
-    }
-    if (runtimeState.adminAuth) {
-      return jsonError(
-        'Admin password has already been configured. Please sign in.',
-        409,
-        'AUTH_ALREADY_CONFIGURED',
-      );
-    }
-
-    const parsed = await parseJsonBody<{ passcode?: unknown }>(request);
-    if (!parsed.ok) return parsed.response;
-
-    const passcode = typeof parsed.data.passcode === 'string' ? parsed.data.passcode.trim() : '';
-    if (passcode.length < 6 || passcode.length > 128) {
-      return jsonError('Choose an admin password between 6 and 128 characters.', 400, 'INVALID_PASSCODE');
-    }
-
-    const salt = randomHex(16);
-    const hash = await hashPasscode(passcode, salt);
-    runtimeState.adminAuth = {
-      salt,
-      hash,
-      createdAt: new Date().toISOString(),
-    };
-
-    const issued = await createAdminToken(getSigningSecret(env.SESSION_SECRET), 'super_admin');
-    await recordAuditLog(env, {
-      actorRole: 'super_admin',
-      action: 'admin_first_run_setup_completed',
-      entityType: 'auth',
-      entityId: 'admin_passcode',
-      changes: { method: 'first_run_setup' },
-    });
-
-    return jsonResponse(
-      {
-        token: issued.token,
-        expiresAt: issued.exp,
-        role: 'super_admin',
-        permissions: ROLE_PERMISSIONS.super_admin,
-        configured: true,
-      },
-      201,
-    );
-  }
-
+  // 2. Rate-limited Admin Login Proxy (Supabase JWT + public.user_roles + 5-failure 15-min lockout)
   if (pathname === '/api/admin/auth/login' && request.method === 'POST') {
-    const parsed = await parseJsonBody<{ passcode?: unknown }>(request);
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const parsed = await parseJsonBody<{ email?: unknown; password?: unknown }>(request, 16_384);
     if (!parsed.ok) return parsed.response;
 
-    const passcode = typeof parsed.data.passcode === 'string' ? parsed.data.passcode.trim() : '';
-    if (!passcode) {
-      return jsonError('Please enter the admin password.', 400, 'MISSING_PASSCODE');
+    const email = typeof parsed.data.email === 'string' ? parsed.data.email.trim().toLowerCase() : '';
+    const password = typeof parsed.data.password === 'string' ? parsed.data.password : '';
+
+    const ipLimit = await enforceRateLimit(request, env, {
+      scope: 'admin_login_req',
+      limit: 15,
+      windowSeconds: 300,
+      identifier: email || null,
+      identifierLimit: 10,
+    });
+    if (ipLimit) return ipLimit;
+
+    if (!isValidEmail(email) || password.length < 6 || password.length > 256) {
+      return jsonError('Please enter a valid admin email and password.', 400, 'INVALID_CREDENTIALS');
     }
 
-    const envPass = getEnvAdminPasscode(env);
-    let valid = false;
+    // Check progressive failure lockout BEFORE calling Supabase Auth
+    const ip = getClientIp(request);
+    const activeLockout = await checkLockoutStatus(env, `admin_login_fail:${ip}:${email}`);
+    if (activeLockout.locked) {
+      return buildRateLimitedResponse(activeLockout.retryAfterSeconds, true);
+    }
 
-    if (envPass) {
-      valid = timingSafeEqualString(passcode, envPass);
-    } else if (runtimeState.adminAuth) {
-      const candidateHash = await hashPasscode(passcode, runtimeState.adminAuth.salt);
-      valid = timingSafeEqualString(candidateHash, runtimeState.adminAuth.hash);
-    } else {
+    const supaCfg = getSupabaseAuthConfig(env);
+    if (!supaCfg) {
       return jsonError(
-        'Admin password not set up yet. Complete first-time setup.',
-        409,
-        'AUTH_NOT_CONFIGURED',
+        'Administrator authentication requires Supabase to be configured.',
+        503,
+        'AUTH_CONFIG_PENDING',
       );
     }
 
-    if (!valid) {
-      return jsonError('Incorrect admin password.', 401, 'INVALID_CREDENTIALS');
+    try {
+      const authRes = await fetch(`${supaCfg.url}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        headers: {
+          apikey: supaCfg.anonKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email, password }),
+      });
+
+      if (!authRes.ok) {
+        // Record failed attempt with progressive 5-failure -> 15-minute lockout
+        const failDecision = await consumeRateLimitKey(
+          env,
+          `admin_login_fail:${ip}:${email}`,
+          4,
+          900,
+          5,
+          900,
+        );
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'admin_login_failed',
+          entityType: 'auth',
+          entityId: email,
+          changes: { locked: failDecision.locked, attempts: failDecision.count },
+        });
+        if (!failDecision.allowed) {
+          return buildRateLimitedResponse(failDecision.retryAfterSeconds, failDecision.locked);
+        }
+        return jsonError('Invalid administrator email or password.', 401, 'INVALID_CREDENTIALS');
+      }
+
+      const tokenPayload = (await authRes.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        expires_at?: number;
+        user?: { id?: string; email?: string };
+      };
+
+      const userId = tokenPayload.user?.id;
+      if (!userId || !tokenPayload.access_token) {
+        return jsonError('Unable to establish administrator session.', 502, 'AUTH_UPSTREAM_ERROR');
+      }
+
+      const role = await resolveUserRoleFromDatabase(env, userId);
+      if (role !== 'admin' && role !== 'super_admin') {
+        const failDecision = await consumeRateLimitKey(
+          env,
+          `admin_login_fail:${ip}:${email}`,
+          4,
+          900,
+          5,
+          900,
+        );
+        await recordAuditLog(env, {
+          actorUserId: userId,
+          actorRole: 'system',
+          action: 'admin_login_unauthorized_role',
+          entityType: 'auth',
+          entityId: userId,
+          changes: { role },
+        });
+        if (!failDecision.allowed) {
+          return buildRateLimitedResponse(failDecision.retryAfterSeconds, failDecision.locked);
+        }
+        return jsonError(
+          'Your account does not have administrator access. Contact a super administrator.',
+          403,
+          'ADMIN_ACCESS_REQUIRED',
+        );
+      }
+
+      const claims = decodeJwtClaims(tokenPayload.access_token);
+      const aal = typeof claims?.aal === 'string' ? claims.aal : 'aal1';
+      const mfaRequired = isAdminMfaEnforced(env) && aal !== 'aal2';
+
+      await recordAuditLog(env, {
+        actorUserId: userId,
+        actorRole: role,
+        action: 'admin_session_started',
+        entityType: 'auth',
+        entityId: userId,
+        changes: { authMethod: 'supabase_jwt', aal, mfaRequired },
+      });
+
+      return jsonResponse({
+        ok: true,
+        access_token: tokenPayload.access_token,
+        refresh_token: tokenPayload.refresh_token,
+        expires_in: tokenPayload.expires_in,
+        expires_at: tokenPayload.expires_at,
+        role,
+        permissions: ROLE_PERMISSIONS[role],
+        mfaRequired,
+      });
+    } catch {
+      return jsonError('Authentication service temporarily unavailable.', 502, 'AUTH_UNAVAILABLE');
     }
-
-    const issued = await createAdminToken(getSigningSecret(env.SESSION_SECRET), 'super_admin');
-    await recordAuditLog(env, {
-      actorRole: 'super_admin',
-      action: 'admin_session_started',
-      entityType: 'auth',
-      entityId: 'admin_passcode',
-      changes: { method: envPass ? 'env_passcode' : 'local_setup_passcode' },
-    });
-
-    return jsonResponse({
-      token: issued.token,
-      expiresAt: issued.exp,
-      role: 'super_admin',
-      permissions: ROLE_PERMISSIONS.super_admin,
-    });
   }
 
+  // 3. Rate-limited Customer Login Proxy
+  if (pathname === '/api/auth/login' && request.method === 'POST') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const parsed = await parseJsonBody<{ email?: unknown; password?: unknown }>(request, 16_384);
+    if (!parsed.ok) return parsed.response;
+
+    const email = typeof parsed.data.email === 'string' ? parsed.data.email.trim().toLowerCase() : '';
+    const password = typeof parsed.data.password === 'string' ? parsed.data.password : '';
+
+    const limited = await enforceRateLimit(request, env, {
+      scope: 'customer_login',
+      limit: 15,
+      windowSeconds: 300,
+      identifier: email || null,
+      identifierLimit: 8,
+      lockoutThreshold: 12,
+      lockoutSeconds: 900,
+    });
+    if (limited) return limited;
+
+    if (!isValidEmail(email) || !password || password.length > 256) {
+      return jsonError('Please enter a valid email address and password.', 400, 'INVALID_CREDENTIALS');
+    }
+
+    const supaCfg = getSupabaseAuthConfig(env);
+    if (!supaCfg) {
+      return jsonError('Customer login is temporarily unavailable.', 503, 'AUTH_CONFIG_PENDING');
+    }
+
+    try {
+      const authRes = await fetch(`${supaCfg.url}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        headers: {
+          apikey: supaCfg.anonKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email, password }),
+      });
+
+      if (!authRes.ok) {
+        const errBody = (await authRes.json().catch(() => ({}))) as {
+          error_code?: string;
+          msg?: string;
+        };
+        if (errBody.error_code === 'email_not_confirmed') {
+          return jsonError(
+            'Please verify your email address using the link sent to your inbox before signing in.',
+            403,
+            'EMAIL_NOT_CONFIRMED',
+          );
+        }
+        return jsonError('Incorrect email address or password.', 401, 'INVALID_CREDENTIALS');
+      }
+
+      const sessionData = (await authRes.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        expires_at?: number;
+      };
+
+      return jsonResponse({
+        ok: true,
+        access_token: sessionData.access_token,
+        refresh_token: sessionData.refresh_token,
+        expires_in: sessionData.expires_in,
+        expires_at: sessionData.expires_at,
+      });
+    } catch {
+      return jsonError('Authentication service temporarily unavailable.', 502, 'AUTH_UNAVAILABLE');
+    }
+  }
+
+  // 4. Rate-limited + Turnstile-verified Customer Signup Proxy
+  if (pathname === '/api/auth/signup' && request.method === 'POST') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const parsed = await parseJsonBody<{
+      email?: unknown;
+      password?: unknown;
+      fullName?: unknown;
+      phone?: unknown;
+      companyName?: unknown;
+      emailRedirectTo?: unknown;
+      turnstileToken?: unknown;
+    }>(request, 16_384);
+    if (!parsed.ok) return parsed.response;
+
+    const email = typeof parsed.data.email === 'string' ? parsed.data.email.trim().toLowerCase() : '';
+    const password = typeof parsed.data.password === 'string' ? parsed.data.password : '';
+    const fullName =
+      typeof parsed.data.fullName === 'string' ? parsed.data.fullName.trim().slice(0, 120) : '';
+    const phone =
+      typeof parsed.data.phone === 'string' ? parsed.data.phone.trim().slice(0, 32) : '';
+    const companyName =
+      typeof parsed.data.companyName === 'string' ? parsed.data.companyName.trim().slice(0, 120) : '';
+
+    const limited = await enforceRateLimit(request, env, {
+      scope: 'customer_signup',
+      limit: 6,
+      windowSeconds: 600,
+      identifier: email || null,
+      identifierLimit: 3,
+    });
+    if (limited) return limited;
+
+    const turnstile = await verifyTurnstileToken(request, env, parsed.data.turnstileToken);
+    if (!turnstile.ok) return turnstile.response;
+
+    if (!isValidEmail(email)) {
+      return jsonError('Please enter a valid email address.', 400, 'INVALID_EMAIL');
+    }
+    if (password.length < 8 || password.length > 128) {
+      return jsonError('Password must be between 8 and 128 characters.', 400, 'WEAK_PASSWORD');
+    }
+    if (fullName.length < 2) {
+      return jsonError('Please enter your full name.', 400, 'INVALID_NAME');
+    }
+
+    const supaCfg = getSupabaseAuthConfig(env);
+    if (!supaCfg) {
+      return jsonError('Account registration is temporarily unavailable.', 503, 'AUTH_CONFIG_PENDING');
+    }
+
+    const redirectTo = resolveSafeRedirectUrl(env, parsed.data.emailRedirectTo);
+
+    const signupUrl = redirectTo
+      ? `${supaCfg.url}/auth/v1/signup?redirect_to=${encodeURIComponent(redirectTo)}`
+      : `${supaCfg.url}/auth/v1/signup`;
+
+    try {
+      const signupRes = await fetch(signupUrl, {
+        method: 'POST',
+        headers: {
+          apikey: supaCfg.anonKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          email,
+          password,
+          data: {
+            full_name: fullName,
+            phone: phone || undefined,
+            company_name: companyName || undefined,
+          },
+        }),
+      });
+
+      if (!signupRes.ok) {
+        const errBody = (await signupRes.json().catch(() => ({}))) as { error_code?: string };
+        if (errBody.error_code === 'user_already_exists') {
+          return jsonError(
+            'An account with this email already exists. Please sign in or reset your password.',
+            409,
+            'USER_EXISTS',
+          );
+        }
+        return jsonError('Unable to create account right now. Please check your details.', 400, 'SIGNUP_FAILED');
+      }
+
+      const data = (await signupRes.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        user?: { id?: string };
+      };
+
+      return jsonResponse(
+        {
+          ok: true,
+          access_token: data.access_token || null,
+          refresh_token: data.refresh_token || null,
+          requiresEmailVerification: !data.access_token,
+        },
+        201,
+      );
+    } catch {
+      return jsonError('Registration service temporarily unavailable.', 502, 'AUTH_UNAVAILABLE');
+    }
+  }
+
+  // 5. Rate-limited + Turnstile-verified Forgot Password Proxy
+  if (pathname === '/api/auth/forgot-password' && request.method === 'POST') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const parsed = await parseJsonBody<{
+      email?: unknown;
+      redirectTo?: unknown;
+      turnstileToken?: unknown;
+    }>(request, 16_384);
+    if (!parsed.ok) return parsed.response;
+
+    const email = typeof parsed.data.email === 'string' ? parsed.data.email.trim().toLowerCase() : '';
+
+    const limited = await enforceRateLimit(request, env, {
+      scope: 'forgot_password',
+      limit: 5,
+      windowSeconds: 900,
+      identifier: email || null,
+      identifierLimit: 3,
+    });
+    if (limited) return limited;
+
+    const turnstile = await verifyTurnstileToken(request, env, parsed.data.turnstileToken);
+    if (!turnstile.ok) return turnstile.response;
+
+    if (!isValidEmail(email)) {
+      return jsonError('Please enter a valid email address.', 400, 'INVALID_EMAIL');
+    }
+
+    const supaCfg = getSupabaseAuthConfig(env);
+    if (!supaCfg) {
+      return jsonError('Password recovery is temporarily unavailable.', 503, 'AUTH_CONFIG_PENDING');
+    }
+
+    const redirectTo = resolveSafeRedirectUrl(env, parsed.data.redirectTo);
+    const recoverUrl = redirectTo
+      ? `${supaCfg.url}/auth/v1/recover?redirect_to=${encodeURIComponent(redirectTo)}`
+      : `${supaCfg.url}/auth/v1/recover`;
+
+    try {
+      await fetch(recoverUrl, {
+        method: 'POST',
+        headers: {
+          apikey: supaCfg.anonKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email }),
+      });
+
+      // Always return generic success to prevent account enumeration
+      return jsonResponse({
+        ok: true,
+        message: 'If an account matches this email, a password reset link has been sent.',
+      });
+    } catch {
+      return jsonError('Password recovery service temporarily unavailable.', 502, 'AUTH_UNAVAILABLE');
+    }
+  }
+
+  // 6. Admin Session Logout (persisted revocation in public.revoked_admin_sessions)
   if (pathname === '/api/admin/auth/logout' && request.method === 'POST') {
-    const guard = await requireAdmin(request, env);
+    const guard = await requireAdmin(request, env, undefined, { allowAal1ForLogout: true });
     if (!guard.authorized) return guard.response;
 
-    if (guard.actor.jti) {
-      runtimeState.revokedAdminJtis.add(guard.actor.jti);
-      if (runtimeState.revokedAdminJtis.size > 1000) {
-        const recent = Array.from(runtimeState.revokedAdminJtis).slice(-500);
-        runtimeState.revokedAdminJtis = new Set(recent);
-      }
-    }
+    const expiresAtIso = new Date(
+      guard.actor.expiresAt && guard.actor.expiresAt > Date.now()
+        ? guard.actor.expiresAt
+        : Date.now() + 1000 * 60 * 60 * 24,
+    ).toISOString();
+
+    await revokeAdminSession(env, guard.actor.tokenKey, guard.actor.id, expiresAtIso);
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
       actorRole: guard.actor.role,
       action: 'admin_session_logged_out',
       entityType: 'auth',
-      entityId: guard.actor.id || 'admin_passcode',
-      changes: { authMethod: guard.actor.authMethod },
+      entityId: guard.actor.id,
+      changes: { authMethod: 'supabase_jwt' },
     });
 
     return jsonResponse({ ok: true, signedOut: true });
   }
 
+  // 7. Verify Admin Session + RBAC Permissions + AAL2 Status
   if (pathname === '/api/admin/auth/verify' && request.method === 'GET') {
     const guard = await requireAdmin(request, env, 'dashboard:read');
     if (!guard.authorized) return guard.response;
@@ -467,6 +778,7 @@ export async function handleAuthRoutes(
         email: guard.actor.email,
         role: guard.actor.role,
         authMethod: guard.actor.authMethod,
+        aal: guard.actor.aal,
         permissions: guard.actor.permissions,
         expiresAt: guard.actor.expiresAt ?? null,
       },

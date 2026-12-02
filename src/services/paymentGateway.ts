@@ -1,4 +1,5 @@
 import {
+  AdminAnalyticsPayload,
   AuditLogRecord,
   CartItem,
   CurrencyCode,
@@ -6,11 +7,16 @@ import {
   DemoOrderRecord,
   EnquiryStatus,
   FulfillmentStatus,
+  OrderInternalNote,
+  OrderRefundRecord,
+  OrderTimelineEvent,
+  PaginationMeta,
   PaymentGatewayPublicConfig,
   PaymentMethodId,
   PaymentStatus,
   ShippingMethodId,
   ShippingProviderStatus,
+  StockMovementRecord,
   TradeEnquiryRecord,
 } from '../types/store';
 
@@ -29,6 +35,7 @@ export interface CreatePaymentOrderPayload {
   taxINR: number;
   isGuestOrder?: boolean;
   userId?: string | null;
+  turnstileToken?: string | null;
 }
 
 export interface CreatePaymentOrderResponse {
@@ -102,6 +109,7 @@ export interface CreateGuestOrderPayload {
   orderNotes?: string;
   isGuestOrder?: boolean;
   userId?: string | null;
+  turnstileToken?: string | null;
 }
 
 export interface CreateGuestOrderResponse {
@@ -425,7 +433,8 @@ export interface AdminActorSummary {
   id: string | null;
   email: string | null;
   role: 'admin' | 'super_admin';
-  authMethod: 'supabase_jwt' | 'admin_passcode';
+  authMethod: 'supabase_jwt';
+  aal?: string | null;
   permissions: string[];
   expiresAt?: number | null;
 }
@@ -440,16 +449,18 @@ export interface AdminRoleAssignmentRecord {
 }
 
 export async function fetchAdminAuthStatus(): Promise<{
-  configured: boolean;
-  envManaged: boolean;
-  supabaseAuthEnabled?: boolean;
+  authMethod: 'supabase_jwt';
+  supabaseAuthEnabled: boolean;
+  mfaEnforced: boolean;
+  turnstileRequired: boolean;
 }> {
   const res = await fetch('/api/admin/auth/status');
   if (!res.ok) throw new Error('Unable to check admin authentication status.');
   return (await res.json()) as {
-    configured: boolean;
-    envManaged: boolean;
-    supabaseAuthEnabled?: boolean;
+    authMethod: 'supabase_jwt';
+    supabaseAuthEnabled: boolean;
+    mfaEnforced: boolean;
+    turnstileRequired: boolean;
   };
 }
 
@@ -485,50 +496,6 @@ export async function logoutAdminSession(token: string): Promise<void> {
   } catch {
     // Best-effort server token revocation; caller always clears local session memory
   }
-}
-
-export async function setupAdminPasscode(
-  passcode: string,
-): Promise<
-  | { ok: true; token: string; role: 'admin' | 'super_admin'; permissions: string[]; expiresAt?: number }
-  | { ok: false; error: string }
-> {
-  const res = await fetch('/api/admin/auth/setup', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passcode }),
-  });
-  const data = await res.json();
-  if (!res.ok) return { ok: false, error: data?.error || 'Could not save admin password.' };
-  return {
-    ok: true,
-    token: data.token,
-    role: data.role === 'admin' ? 'admin' : 'super_admin',
-    permissions: Array.isArray(data.permissions) ? data.permissions : [],
-    expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
-  };
-}
-
-export async function loginAdminPasscode(
-  passcode: string,
-): Promise<
-  | { ok: true; token: string; role: 'admin' | 'super_admin'; permissions: string[]; expiresAt?: number }
-  | { ok: false; error: string }
-> {
-  const res = await fetch('/api/admin/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ passcode }),
-  });
-  const data = await res.json();
-  if (!res.ok) return { ok: false, error: data?.error || 'Invalid password.' };
-  return {
-    ok: true,
-    token: data.token,
-    role: data.role === 'admin' ? 'admin' : 'super_admin',
-    permissions: Array.isArray(data.permissions) ? data.permissions : [],
-    expiresAt: typeof data.expiresAt === 'number' ? data.expiresAt : undefined,
-  };
 }
 
 export async function fetchAdminOrders(token: string): Promise<DemoOrderRecord[] | null> {
@@ -920,4 +887,640 @@ export async function revokeAdminRole(
     return { ok: false, status: 0, error: 'Network error while revoking role.' };
   }
 }
+
+// =========================================================================
+// PART 2 ADMIN API HELPERS (ANALYTICS, EXPORTS, INVENTORY, PRODUCTS, ORDERS)
+// =========================================================================
+
+export async function fetchAdminAnalytics(
+  token: string,
+  params: { from?: string; to?: string; granularity?: 'day' | 'week' | 'month' },
+): Promise<
+  | { ok: true; analytics: AdminAnalyticsPayload }
+  | { ok: false; status: number; error: string }
+> {
+  try {
+    const qs = new URLSearchParams();
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    if (params.granularity) qs.set('granularity', params.granularity);
+    const res = await fetch(`/api/admin/analytics?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.analytics) {
+      return { ok: false, status: res.status, error: data?.error || 'Could not load analytics.' };
+    }
+    return { ok: true, analytics: data.analytics as AdminAnalyticsPayload };
+  } catch {
+    return { ok: false, status: 0, error: 'Network error while loading analytics.' };
+  }
+}
+
+export async function downloadAdminCsvExport(
+  token: string,
+  resource: 'orders' | 'customers' | 'products' | 'inventory' | 'revenue',
+  queryParams?: Record<string, string>,
+): Promise<{ ok: true; filename: string } | { ok: false; error: string }> {
+  try {
+    const qs = new URLSearchParams(queryParams || {});
+    const url = `/api/admin/exports/${resource}${qs.toString() ? `?${qs.toString()}` : ''}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      return { ok: false, error: data?.error || `Could not export ${resource} CSV.` };
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('content-disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/i);
+    const filename = match?.[1] || `mk-traders-${resource}.csv`;
+
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+    return { ok: true, filename };
+  } catch {
+    return { ok: false, error: 'Network error while downloading CSV export.' };
+  }
+}
+
+export async function adjustAdminInventory(
+  token: string,
+  payload: {
+    productId: string;
+    variantId?: string;
+    sku?: string;
+    delta: number;
+    reason: string;
+    lowStockThreshold?: number;
+  },
+): Promise<
+  | {
+      ok: true;
+      previousQty: number | null;
+      newQty: number | null;
+      lowStockThreshold: number;
+      crossedLowStock: boolean;
+      lowStockAlertSent: boolean;
+    }
+  | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch('/api/admin/inventory/adjust', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: data?.error || 'Could not adjust stock.' };
+    }
+    return {
+      ok: true,
+      previousQty: data.previousQty ?? null,
+      newQty: data.newQty ?? null,
+      lowStockThreshold: Number(data.lowStockThreshold ?? 10),
+      crossedLowStock: Boolean(data.crossedLowStock),
+      lowStockAlertSent: Boolean(data.lowStockAlertSent),
+    };
+  } catch {
+    return { ok: false, error: 'Network error while adjusting stock.' };
+  }
+}
+
+export async function fetchStockMovements(
+  token: string,
+  params?: { page?: number; limit?: number; productId?: string },
+): Promise<{ movements: StockMovementRecord[]; pagination: PaginationMeta } | null> {
+  try {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.productId) qs.set('productId', params.productId);
+    const res = await fetch(`/api/admin/inventory/movements?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return {
+      movements: Array.isArray(data?.movements) ? (data.movements as StockMovementRecord[]) : [],
+      pagination: (data?.pagination || {
+        page: 1,
+        limit: 30,
+        total: 0,
+        totalPages: 1,
+      }) as PaginationMeta,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function bulkImportInventoryCsv(
+  token: string,
+  csvText: string,
+  dryRun: boolean,
+): Promise<
+  | {
+      ok: true;
+      dryRun: boolean;
+      totalRows?: number;
+      validCount?: number;
+      appliedCount?: number;
+      errorCount: number;
+      errors: Array<{ row: number; message: string }>;
+      preview?: Array<{
+        row: number;
+        productId: string;
+        productName: string;
+        sku: string;
+        previousQty: number;
+        delta: number;
+        newQty: number;
+        reason: string;
+      }>;
+    }
+  | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch('/api/admin/inventory/bulk-import', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ csvText, dryRun }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: data?.error || 'Could not process inventory CSV.' };
+    }
+    return { ok: true, ...data };
+  } catch {
+    return { ok: false, error: 'Network error while uploading inventory CSV.' };
+  }
+}
+
+export async function releaseExpiredStockReservations(
+  token: string,
+): Promise<{ ok: true; releasedCount: number } | { ok: false; error: string }> {
+  try {
+    const res = await fetch('/api/admin/inventory/release-expired', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Could not release reservations.' };
+    return { ok: true, releasedCount: Number(data?.releasedCount || 0) };
+  } catch {
+    return { ok: false, error: 'Network error while releasing stock reservations.' };
+  }
+}
+
+export async function duplicateAdminProduct(
+  token: string,
+  productId: string,
+): Promise<{ ok: true; product: Record<string, unknown> } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`/api/admin/products/${encodeURIComponent(productId)}/duplicate`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.product) {
+      return { ok: false, error: data?.error || 'Could not duplicate product.' };
+    }
+    return { ok: true, product: data.product as Record<string, unknown> };
+  } catch {
+    return { ok: false, error: 'Network error while duplicating product.' };
+  }
+}
+
+export async function bulkUpdateAdminProductStatus(
+  token: string,
+  ids: string[],
+  status: 'draft' | 'published' | 'archived',
+): Promise<{ ok: true; updatedCount: number } | { ok: false; error: string }> {
+  try {
+    const res = await fetch('/api/admin/products/bulk-status', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ ids, status }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Could not update product statuses.' };
+    return { ok: true, updatedCount: Number(data?.updatedCount || ids.length) };
+  } catch {
+    return { ok: false, error: 'Network error during bulk status update.' };
+  }
+}
+
+export async function bulkImportProductsCsv(
+  token: string,
+  csvText: string,
+  dryRun: boolean,
+): Promise<
+  | {
+      ok: true;
+      dryRun: boolean;
+      totalRows?: number;
+      validCount?: number;
+      importedCount?: number;
+      errorCount: number;
+      errors: Array<{ row: number; message: string }>;
+      preview?: Array<{
+        id: string;
+        slug: string;
+        name: string;
+        category: string;
+        status: string;
+        availability: string;
+        priceINR: number;
+        stockQuantity: number | null;
+      }>;
+    }
+  | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch('/api/admin/products/bulk-import', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ csvText, dryRun }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Could not process product CSV.' };
+    return { ok: true, ...data };
+  } catch {
+    return { ok: false, error: 'Network error while importing product CSV.' };
+  }
+}
+
+export async function fetchAdminOrderDetails(
+  token: string,
+  orderNumber: string,
+): Promise<
+  | {
+      ok: true;
+      order: DemoOrderRecord;
+      events: OrderTimelineEvent[];
+      notes: OrderInternalNote[];
+      refunds: OrderRefundRecord[];
+    }
+  | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderNumber)}/details`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Could not load order details.' };
+    return {
+      ok: true,
+      order: data.order as DemoOrderRecord,
+      events: Array.isArray(data.events) ? (data.events as OrderTimelineEvent[]) : [],
+      notes: Array.isArray(data.notes) ? (data.notes as OrderInternalNote[]) : [],
+      refunds: Array.isArray(data.refunds) ? (data.refunds as OrderRefundRecord[]) : [],
+    };
+  } catch {
+    return { ok: false, error: 'Network error while loading order timeline.' };
+  }
+}
+
+export async function addAdminOrderNote(
+  token: string,
+  orderNumber: string,
+  note: string,
+): Promise<{ ok: true; note: OrderInternalNote } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderNumber)}/notes`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ note }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Could not save order note.' };
+    return { ok: true, note: data.note as OrderInternalNote };
+  } catch {
+    return { ok: false, error: 'Network error while saving order note.' };
+  }
+}
+
+export async function bulkUpdateAdminOrderStatus(
+  token: string,
+  orderNumbers: string[],
+  fulfillmentStatus: FulfillmentStatus,
+): Promise<{ ok: true; updatedCount: number } | { ok: false; error: string }> {
+  try {
+    const res = await fetch('/api/admin/orders/bulk-status', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ orderNumbers, fulfillmentStatus }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Could not bulk update orders.' };
+    return { ok: true, updatedCount: Number(data?.updatedCount || 0) };
+  } catch {
+    return { ok: false, error: 'Network error during bulk order status update.' };
+  }
+}
+
+export async function processAdminOrderRefund(
+  token: string,
+  orderNumber: string,
+  payload: { amountINR?: number; reason: string; restock?: boolean },
+): Promise<
+  | { ok: true; refund: OrderRefundRecord; order: DemoOrderRecord }
+  | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderNumber)}/refund`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Refund request failed.' };
+    return {
+      ok: true,
+      refund: data.refund as OrderRefundRecord,
+      order: data.order as DemoOrderRecord,
+    };
+  } catch {
+    return { ok: false, error: 'Network error while processing refund.' };
+  }
+}
+
+export async function fetchAdminCustomersPaginated(
+  token: string,
+  params?: { page?: number; limit?: number; q?: string; accountType?: string },
+): Promise<{
+  customers: Array<Record<string, unknown>>;
+  pagination: PaginationMeta;
+  source: string;
+} | null> {
+  try {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.q) qs.set('q', params.q);
+    if (params?.accountType) qs.set('accountType', params.accountType);
+    const res = await fetch(`/api/admin/customers?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return {
+      customers: Array.isArray(data?.customers) ? data.customers : [],
+      pagination: (data?.pagination || {
+        page: 1,
+        limit: 25,
+        total: 0,
+        totalPages: 1,
+      }) as PaginationMeta,
+      source: String(data?.source || 'worker-memory'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// =========================================================================
+// PART 3 & PART 4 API HELPERS (PAYMENTS CHECKLIST/RECONCILE, WISHLIST, RESTOCK, REVIEWS)
+// =========================================================================
+
+export async function fetchAdminPaymentChecklist(
+  token: string,
+): Promise<import('../types/store').PaymentSetupChecklist | null> {
+  try {
+    const res = await fetch('/api/admin/payments/checklist', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as import('../types/store').PaymentSetupChecklist;
+  } catch {
+    return null;
+  }
+}
+
+export async function triggerAdminPaymentReconcile(
+  token: string,
+): Promise<
+  | { ok: true; result: import('../types/store').PaymentReconcileResult }
+  | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch('/api/admin/payments/reconcile', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.result) {
+      return { ok: false, error: data?.error || 'Could not run payment reconciliation.' };
+    }
+    return { ok: true, result: data.result as import('../types/store').PaymentReconcileResult };
+  } catch {
+    return { ok: false, error: 'Network error while running payment reconciliation.' };
+  }
+}
+
+export async function fetchCustomerWishlist(token: string): Promise<string[] | null> {
+  try {
+    const res = await fetch('/api/customer/wishlist', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return Array.isArray(data?.productIds) ? (data.productIds as string[]) : [];
+  } catch {
+    return null;
+  }
+}
+
+export async function addCustomerWishlistItem(token: string, productId: string): Promise<boolean> {
+  try {
+    const res = await fetch('/api/customer/wishlist', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ productId }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function removeCustomerWishlistItem(
+  token: string,
+  productId: string,
+): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/customer/wishlist/${encodeURIComponent(productId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function subscribeBackInStock(
+  productId: string,
+  payload: { email: string; phone?: string; variantId?: string },
+): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`/api/products/${encodeURIComponent(productId)}/notify-restock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: data?.error || 'Could not save restock alert.' };
+    }
+    return {
+      ok: true,
+      message: data?.message || 'We will notify you when this item is back in stock.',
+    };
+  } catch {
+    return { ok: false, error: 'Network error while subscribing for restock alert.' };
+  }
+}
+
+export async function fetchProductReviews(productId: string): Promise<{
+  reviews: import('../types/store').ProductReviewRecord[];
+  reviewCount: number;
+  averageRating: number | null;
+}> {
+  try {
+    const res = await fetch(`/api/products/${encodeURIComponent(productId)}/reviews`);
+    if (!res.ok) return { reviews: [], reviewCount: 0, averageRating: null };
+    const data = await res.json();
+    return {
+      reviews: Array.isArray(data?.reviews)
+        ? (data.reviews as import('../types/store').ProductReviewRecord[])
+        : [],
+      reviewCount: Number(data?.reviewCount || 0),
+      averageRating: typeof data?.averageRating === 'number' ? data.averageRating : null,
+    };
+  } catch {
+    return { reviews: [], reviewCount: 0, averageRating: null };
+  }
+}
+
+export async function submitVerifiedProductReview(
+  customerToken: string,
+  productId: string,
+  payload: { rating: number; title: string; body: string; reviewerName?: string },
+): Promise<{ ok: true; message: string } | { ok: false; status: number; error: string }> {
+  try {
+    const res = await fetch(`/api/products/${encodeURIComponent(productId)}/reviews`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${customerToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: data?.error || 'Could not submit your review.',
+      };
+    }
+    return {
+      ok: true,
+      message: data?.message || 'Your verified review has been submitted for moderation.',
+    };
+  } catch {
+    return { ok: false, status: 0, error: 'Network error while submitting review.' };
+  }
+}
+
+export async function fetchAdminReviews(
+  adminToken: string,
+  params?: { page?: number; limit?: number; status?: string },
+): Promise<{
+  reviews: import('../types/store').ProductReviewRecord[];
+  pagination: PaginationMeta;
+} | null> {
+  try {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.status) qs.set('status', params.status);
+    const res = await fetch(`/api/admin/reviews?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return {
+      reviews: Array.isArray(data?.reviews)
+        ? (data.reviews as import('../types/store').ProductReviewRecord[])
+        : [],
+      pagination: (data?.pagination || {
+        page: 1,
+        limit: 25,
+        total: 0,
+        totalPages: 1,
+      }) as PaginationMeta,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function moderateAdminReview(
+  adminToken: string,
+  reviewId: string,
+  payload: { status: 'approved' | 'rejected' | 'pending'; moderationNote?: string },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`/api/admin/reviews/${encodeURIComponent(reviewId)}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Could not moderate review.' };
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Network error while moderating review.' };
+  }
+}
+
+
 

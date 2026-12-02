@@ -5,7 +5,9 @@ import Link from 'next/link';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import {
   ArrowLeft,
+  Bell,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Heart,
@@ -14,7 +16,9 @@ import {
   Minus,
   Plus,
   Share2,
+  ShieldCheck,
   ShoppingCart,
+  Star,
   X,
   Zap,
   ZoomIn,
@@ -25,6 +29,7 @@ import { ProductCard } from '../components/ProductCard';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
 import { buildWhatsAppEnquiryUrl } from '../config/business';
+import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import {
   getEffectiveUnitPriceINR,
@@ -32,6 +37,12 @@ import {
   getRelatedProducts,
 } from '../data/products';
 import { useSearchParamUpdater } from '../lib/navigation';
+import {
+  fetchProductReviews,
+  subscribeBackInStock,
+  submitVerifiedProductReview,
+} from '../services/paymentGateway';
+import type { ProductReviewRecord } from '../types/store';
 
 type DetailTab = 'specifications' | 'packaging' | 'shipping';
 
@@ -76,7 +87,10 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
     setDeliveryPincode,
     isProductLiked,
     toggleLikeProduct,
+    recentlyViewedIds,
+    recordRecentlyViewed,
   } = useStore();
+  const { isAuthenticated, accessToken, profile } = useAuth();
 
   const product = slug ? getProductBySlug(slug, products) : undefined;
   const requestedVariantId = searchParams?.get('variant');
@@ -95,6 +109,33 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
   const [pinInput, setPinInput] = useState(deliveryPincode);
   const [pinChecked, setPinChecked] = useState(Boolean(deliveryPincode));
 
+  // Back-in-stock notification state
+  const [restockEmail, setRestockEmail] = useState('');
+  const [restockPhone, setRestockPhone] = useState('');
+  const [restockSubmitting, setRestockSubmitting] = useState(false);
+  const [restockMessage, setRestockMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Verified customer reviews state
+  const [reviews, setReviews] = useState<ProductReviewRecord[]>([]);
+  const [reviewCount, setReviewCount] = useState(0);
+  const [averageRating, setAverageRating] = useState<number | null>(null);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [showReviewForm, setShowReviewForm] = useState(false);
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewTitle, setReviewTitle] = useState('');
+  const [reviewBody, setReviewBody] = useState('');
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
+  const [reviewFeedback, setReviewFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Product FAQ accordion state
+  const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
+
+  useEffect(() => {
+    if (profile?.email && !restockEmail) {
+      setRestockEmail(profile.email);
+    }
+  }, [profile?.email, restockEmail]);
+
   useEffect(() => {
     if (product) {
       const matchedVariant =
@@ -108,8 +149,32 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
       setSelectedColor(product.colors?.[0]?.name || '');
       setQuantity(matchedVariant.minOrderQty || 1);
       setActiveTab('specifications');
+      setRestockMessage(null);
+      setReviewFeedback(null);
+      setShowReviewForm(false);
+      setOpenFaqIdx(0);
+      recordRecentlyViewed(product.id);
     }
-  }, [product?.id, requestedVariantId]);
+  }, [product?.id, requestedVariantId, recordRecentlyViewed]);
+
+  useEffect(() => {
+    if (!product?.id) return;
+    let active = true;
+    setReviewsLoading(true);
+    fetchProductReviews(product.id)
+      .then((res) => {
+        if (!active) return;
+        setReviews(res.reviews);
+        setReviewCount(res.reviewCount);
+        setAverageRating(res.averageRating);
+      })
+      .finally(() => {
+        if (active) setReviewsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [product?.id]);
 
   useEffect(() => {
     if (isBuyFocus && buySectionRef.current && window.innerWidth < 1024) {
@@ -166,6 +231,14 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
   const images = product.images.length > 0 ? product.images : [];
   const activeImage = images[activeImageIdx] || images[0];
   const relatedProducts = getRelatedProducts(product, 4, products);
+  const recentlyViewedProducts = recentlyViewedIds
+    .filter((id) => id !== product.id)
+    .map((id) => products.find((p) => p.id === id))
+    .filter((p): p is NonNullable<typeof p> => Boolean(p))
+    .slice(0, 4);
+  const productFaqs = Array.isArray(product.faqEntries)
+    ? product.faqEntries.filter((f) => f.question?.trim() && f.answer?.trim())
+    : [];
 
   const isOutOfStock = product.availability === 'out_of_stock' || !activeVariant.inStock;
   const canBuyNow = product.enableBuyNow !== false && !isOutOfStock;
@@ -328,6 +401,60 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
     if (images.length <= 1) return;
     setActiveImageIdx((prev) => (prev + 1) % images.length);
     setIsZoomed(false);
+  };
+
+  const handleRestockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedEmail = restockEmail.trim();
+    if (!trimmedEmail) {
+      setRestockMessage({ type: 'error', text: 'Please enter a valid email address.' });
+      return;
+    }
+    setRestockSubmitting(true);
+    setRestockMessage(null);
+    const result = await subscribeBackInStock(product.id, {
+      email: trimmedEmail,
+      phone: restockPhone.trim() || undefined,
+      variantId: activeVariant.id,
+    });
+    setRestockSubmitting(false);
+    if (result.ok) {
+      setRestockMessage({ type: 'success', text: result.message });
+    } else {
+      setRestockMessage({ type: 'error', text: result.error });
+    }
+  };
+
+  const handleReviewSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!accessToken) {
+      setReviewFeedback({ type: 'error', text: 'Please sign in to submit a verified buyer review.' });
+      return;
+    }
+    if (reviewBody.trim().length < 10) {
+      setReviewFeedback({
+        type: 'error',
+        text: 'Please share at least 10 characters about your product experience.',
+      });
+      return;
+    }
+    setReviewSubmitting(true);
+    setReviewFeedback(null);
+    const result = await submitVerifiedProductReview(accessToken, product.id, {
+      rating: reviewRating,
+      title: reviewTitle.trim(),
+      body: reviewBody.trim(),
+      reviewerName: profile?.fullName || undefined,
+    });
+    setReviewSubmitting(false);
+    if (result.ok) {
+      setReviewFeedback({ type: 'success', text: result.message });
+      setReviewTitle('');
+      setReviewBody('');
+      setShowReviewForm(false);
+    } else {
+      setReviewFeedback({ type: 'error', text: result.error });
+    }
   };
 
   const liked = isProductLiked(product.id);
@@ -898,8 +1025,51 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                   </div>
 
                   {isOutOfStock ? (
-                    <div className="p-3.5 rounded-xl bg-[#FDF2F2] border border-[#F2CACA] text-xs text-[#8F2424] font-medium">
-                      This item or selected pack is currently out of stock. Use the bulk enquiry options below to check restock timelines.
+                    <div className="p-4 rounded-xl bg-[#FDF7F2] border border-[#E7D4BF] space-y-3">
+                      <div className="flex items-start gap-2.5">
+                        <Bell className="w-4 h-4 text-[#8F2424] shrink-0 mt-0.5" />
+                        <div>
+                          <p className="text-xs font-bold text-[#8F2424]">
+                            Currently Out of Stock ({activeVariant.label})
+                          </p>
+                          <p className="text-xs text-[#262D25] mt-0.5">
+                            Leave your email to get notified as soon as fresh stock arrives, or use the bulk enquiry card below for restock schedules.
+                          </p>
+                        </div>
+                      </div>
+                      <form onSubmit={handleRestockSubmit} className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                        <input
+                          type="email"
+                          required
+                          value={restockEmail}
+                          onChange={(e) => setRestockEmail(e.target.value)}
+                          placeholder="Your email address"
+                          className="sm:col-span-5 h-9 px-3 rounded-lg bg-white border border-[#DFD8CA] text-xs focus:border-[#173F32] focus:outline-none"
+                        />
+                        <input
+                          type="tel"
+                          value={restockPhone}
+                          onChange={(e) => setRestockPhone(e.target.value)}
+                          placeholder="Phone / WhatsApp (optional)"
+                          className="sm:col-span-4 h-9 px-3 rounded-lg bg-white border border-[#DFD8CA] text-xs focus:border-[#173F32] focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={restockSubmitting}
+                          className="sm:col-span-3 h-9 px-3 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                        >
+                          {restockSubmitting ? 'Saving...' : 'Notify Me'}
+                        </button>
+                      </form>
+                      {restockMessage && (
+                        <p
+                          className={`text-xs font-medium ${
+                            restockMessage.type === 'success' ? 'text-[#173F32]' : 'text-[#B9382C]'
+                          }`}
+                        >
+                          {restockMessage.text}
+                        </p>
+                      )}
                     </div>
                   ) : (
                     <div className={`grid gap-2.5 ${canBuyNow ? 'grid-cols-2' : 'grid-cols-1'}`}>
@@ -1092,6 +1262,236 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                   )}
                 </div>
               </div>
+
+              {/* Card 5: Product FAQs (Rendered when configured in Admin) */}
+              {productFaqs.length > 0 && (
+                <div className="bg-white rounded-2xl border border-[#E6E0D4] p-5 sm:p-6 space-y-3">
+                  <h2 className="text-base font-bold text-[#1F241E]">Frequently Asked Questions</h2>
+                  <div className="divide-y divide-[#EFEAE0] border border-[#EFEAE0] rounded-xl overflow-hidden">
+                    {productFaqs.map((faq, idx) => {
+                      const isOpen = openFaqIdx === idx;
+                      return (
+                        <div key={`${faq.question}-${idx}`} className="bg-white">
+                          <button
+                            type="button"
+                            onClick={() => setOpenFaqIdx(isOpen ? null : idx)}
+                            aria-expanded={isOpen}
+                            className="w-full px-4 py-3 text-left flex items-center justify-between gap-3 hover:bg-[#FAF8F4] transition-colors cursor-pointer"
+                          >
+                            <span className="text-xs sm:text-sm font-semibold text-[#1F241E]">
+                              {faq.question}
+                            </span>
+                            <ChevronDown
+                              className={`w-4 h-4 text-[#173F32] shrink-0 transition-transform ${
+                                isOpen ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </button>
+                          {isOpen && (
+                            <div className="px-4 pb-3.5 text-xs sm:text-sm text-[#262D25] leading-relaxed bg-[#FAF8F4]/50">
+                              {faq.answer}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Card 6: Verified Customer Reviews */}
+              <div className="bg-white rounded-2xl border border-[#E6E0D4] p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-base font-bold text-[#1F241E]">Verified Buyer Reviews</h2>
+                    {reviewCount > 0 && averageRating !== null ? (
+                      <div className="flex items-center gap-2 mt-1">
+                        <div className="flex items-center gap-0.5 text-[#C4A46A]" aria-label={`Rated ${averageRating.toFixed(1)} out of 5`}>
+                          {[1, 2, 3, 4, 5].map((star) => (
+                            <Star
+                              key={star}
+                              className="w-3.5 h-3.5"
+                              fill={star <= Math.round(averageRating) ? 'currentColor' : 'none'}
+                            />
+                          ))}
+                        </div>
+                        <span className="text-xs font-bold text-[#1F241E] tabular-nums">
+                          {averageRating.toFixed(1)} / 5
+                        </span>
+                        <span className="text-xs text-[#262D25]">
+                          ({reviewCount} verified {reviewCount === 1 ? 'review' : 'reviews'})
+                        </span>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-[#262D25] mt-0.5">
+                        Only customers with a verified order for this product can publish a review.
+                      </p>
+                    )}
+                  </div>
+
+                  {isAuthenticated ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowReviewForm((prev) => !prev);
+                        setReviewFeedback(null);
+                      }}
+                      className="px-3.5 py-2 rounded-lg border border-[#173F32] text-[#173F32] hover:bg-[#EDF3EF] text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      {showReviewForm ? 'Close Form' : 'Write a Review'}
+                    </button>
+                  ) : (
+                    <Link
+                      href={`/login?redirect=${encodeURIComponent(`/product/${product.slug}`)}`}
+                      className="px-3.5 py-2 rounded-lg border border-[#E2DCCE] bg-[#F8F6F1] text-[#1F241E] hover:border-[#173F32] text-xs font-semibold transition-colors"
+                    >
+                      Sign in to Review
+                    </Link>
+                  )}
+                </div>
+
+                {reviewFeedback && (
+                  <div
+                    className={`p-3 rounded-xl text-xs font-medium border ${
+                      reviewFeedback.type === 'success'
+                        ? 'bg-[#EDF3EF] border-[#BFD4C6] text-[#173F32]'
+                        : 'bg-[#FDF2F2] border-[#F2CACA] text-[#8F2424]'
+                    }`}
+                  >
+                    {reviewFeedback.text}
+                  </div>
+                )}
+
+                {showReviewForm && isAuthenticated && (
+                  <form
+                    onSubmit={handleReviewSubmit}
+                    className="p-4 rounded-xl bg-[#FAF8F4] border border-[#E6E0D4] space-y-3"
+                  >
+                    <div>
+                      <span className="block text-xs font-bold text-[#1F241E] mb-1.5">
+                        Your Rating
+                      </span>
+                      <div className="flex items-center gap-1">
+                        {[1, 2, 3, 4, 5].map((star) => (
+                          <button
+                            key={star}
+                            type="button"
+                            onClick={() => setReviewRating(star)}
+                            aria-label={`Rate ${star} out of 5`}
+                            className="p-1 text-[#C4A46A] cursor-pointer"
+                          >
+                            <Star
+                              className="w-5 h-5"
+                              fill={star <= reviewRating ? 'currentColor' : 'none'}
+                            />
+                          </button>
+                        ))}
+                        <span className="ml-2 text-xs font-semibold text-[#1F241E] tabular-nums">
+                          {reviewRating} / 5
+                        </span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-[#1F241E] mb-1">
+                        Review Headline (optional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={reviewTitle}
+                        onChange={(e) => setReviewTitle(e.target.value)}
+                        placeholder="Summary of quality, packaging, or delivery"
+                        className="w-full h-9 px-3 rounded-lg bg-white border border-[#DFD8CA] text-xs focus:border-[#173F32] focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-[#1F241E] mb-1">
+                        Your Review
+                      </label>
+                      <textarea
+                        rows={3}
+                        required
+                        minLength={10}
+                        maxLength={1500}
+                        value={reviewBody}
+                        onChange={(e) => setReviewBody(e.target.value)}
+                        placeholder="Share details about the product grade, packaging, and experience."
+                        className="w-full p-3 rounded-lg bg-white border border-[#DFD8CA] text-xs focus:border-[#173F32] focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-[#3B433A]">
+                        Reviews are verified against past orders and published after moderation.
+                      </span>
+                      <button
+                        type="submit"
+                        disabled={reviewSubmitting}
+                        className="px-4 py-2 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                      >
+                        {reviewSubmitting ? 'Submitting...' : 'Submit Review'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {reviewsLoading ? (
+                  <p className="text-xs text-[#262D25]">Loading verified reviews…</p>
+                ) : reviews.length === 0 ? (
+                  <div className="p-4 rounded-xl bg-[#FAF8F4] border border-[#EFEAE0] text-xs text-[#262D25]">
+                    No verified buyer reviews yet for this product.
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {reviews.map((rev) => (
+                      <article
+                        key={rev.id}
+                        className="p-4 rounded-xl bg-[#FAF8F4] border border-[#EFEAE0] space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <div className="flex items-center gap-0.5 text-[#C4A46A]">
+                              {[1, 2, 3, 4, 5].map((star) => (
+                                <Star
+                                  key={star}
+                                  className="w-3.5 h-3.5"
+                                  fill={star <= rev.rating ? 'currentColor' : 'none'}
+                                />
+                              ))}
+                            </div>
+                            <span className="text-xs font-bold text-[#1F241E]">
+                              {rev.reviewerName}
+                            </span>
+                            {rev.verifiedPurchase && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#173F32]">
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                Verified Buyer
+                              </span>
+                            )}
+                          </div>
+                          <time className="text-[11px] text-[#3B433A]">
+                            {new Date(rev.createdAt).toLocaleDateString('en-IN', {
+                              day: 'numeric',
+                              month: 'short',
+                              year: 'numeric',
+                            })}
+                          </time>
+                        </div>
+                        {rev.title && (
+                          <h3 className="text-xs sm:text-sm font-bold text-[#1F241E]">
+                            {rev.title}
+                          </h3>
+                        )}
+                        <p className="text-xs sm:text-sm text-[#262D25] leading-relaxed">
+                          {rev.body}
+                        </p>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -1115,6 +1515,28 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2 sm:gap-4">
                 {relatedProducts.map((rel) => (
                   <ProductCard key={rel.id} product={rel} />
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Recently Viewed Products */}
+      {recentlyViewedProducts.length > 0 && (
+        <section className="pt-4">
+          <div className="mk-container">
+            <div className="bg-white rounded-2xl border border-[#E6E0D4] p-4 sm:p-5">
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="mk-section-title font-bold text-[#1F241E]">Recently Viewed</h2>
+                <Link href="/shop" className="text-xs font-semibold text-[#173F32] hover:underline">
+                  Continue Browsing
+                </Link>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2 sm:gap-4">
+                {recentlyViewedProducts.map((item) => (
+                  <ProductCard key={item.id} product={item} />
                 ))}
               </div>
             </div>

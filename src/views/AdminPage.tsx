@@ -6,8 +6,11 @@ import { useParams, useRouter } from 'next/navigation';
 import {
   ArrowDown,
   ArrowUp,
+  BarChart3,
   Check,
+  Copy,
   CreditCard,
+  Download,
   ExternalLink,
   Eye,
   FolderKanban,
@@ -38,6 +41,7 @@ import {
 } from 'lucide-react';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
+import { AdminAnalyticsTab } from '../components/admin/AdminAnalyticsTab';
 import { AdminBannersTab } from '../components/admin/AdminBannersTab';
 import { AdminCategoriesTab } from '../components/admin/AdminCategoriesTab';
 import { AdminCustomersTab } from '../components/admin/AdminCustomersTab';
@@ -45,28 +49,31 @@ import { AdminEnquiriesTab } from '../components/admin/AdminEnquiriesTab';
 import { AdminInventoryTab } from '../components/admin/AdminInventoryTab';
 import { AdminOrdersTab } from '../components/admin/AdminOrdersTab';
 import { AdminPaymentsTab } from '../components/admin/AdminPaymentsTab';
+import { AdminReviewsTab } from '../components/admin/AdminReviewsTab';
 import { AdminUsersRolesTab } from '../components/admin/AdminUsersRolesTab';
 import { buildTelHref, buildWhatsAppEnquiryUrl } from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { ASSETS } from '../data/categories';
 import { extractR2ObjectKey } from '../lib/mediaUrl';
-import { authService } from '../services/authService';
+import { authService, type TotpFactorSummary } from '../services/authService';
 import {
   type AdminActorSummary,
   DEFAULT_PAYMENT_CONFIG,
+  bulkImportProductsCsv,
+  bulkUpdateAdminProductStatus,
   deleteAdminProduct,
   deleteImageFromR2,
+  downloadAdminCsvExport,
+  duplicateAdminProduct,
   fetchAdminAuthStatus,
   fetchAdminEnquiries,
   fetchAdminOrders,
   fetchPaymentGatewayConfig,
   fetchR2UploadStatus,
-  loginAdminPasscode,
   logoutAdminSession,
   patchAdminSettings,
   saveAdminProduct,
-  setupAdminPasscode,
   uploadImageToR2,
   verifyAdminSession,
 } from '../services/paymentGateway';
@@ -81,12 +88,14 @@ import {
 
 type AdminTab =
   | 'dashboard'
+  | 'analytics'
   | 'products'
   | 'categories'
   | 'orders'
   | 'inventory'
   | 'customers'
   | 'enquiries'
+  | 'reviews'
   | 'banners'
   | 'payments'
   | 'settings'
@@ -94,12 +103,14 @@ type AdminTab =
 
 const VALID_ADMIN_TABS: AdminTab[] = [
   'dashboard',
+  'analytics',
   'products',
   'categories',
   'orders',
   'inventory',
   'customers',
   'enquiries',
+  'reviews',
   'banners',
   'payments',
   'settings',
@@ -247,6 +258,9 @@ function createBlankProduct(): Product {
     },
     seoTitle: '',
     seoDescription: '',
+    canonicalUrl: '',
+    ogImage: '',
+    faqEntries: [],
   };
 }
 
@@ -338,6 +352,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     resetBusinessSettings,
     mergeOrdersFromServer,
     mergeEnquiriesFromServer,
+    refreshCatalog,
     formatPrice,
     showToast,
   } = useStore();
@@ -351,23 +366,23 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     signOut: signOutSupabase,
   } = useAuth();
 
-  // Admin auth state (Bearer token stored strictly in React memory — never localStorage)
+  // Admin auth state (Supabase JWT verified server-side against public.user_roles + AAL2 MFA)
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminActor, setAdminActor] = useState<AdminActorSummary | null>(null);
   const [authStatusLoading, setAuthStatusLoading] = useState(true);
   const [verifyingSupabaseAdmin, setVerifyingSupabaseAdmin] = useState(false);
-  const [authConfigured, setAuthConfigured] = useState(true);
-  const [authEnvManaged, setAuthEnvManaged] = useState(false);
-  const [loginMethod, setLoginMethod] = useState<'passcode' | 'supabase'>('passcode');
+  const [serverSupabaseEnabled, setServerSupabaseEnabled] = useState(false);
+  const [mfaEnforced, setMfaEnforced] = useState(false);
+  const [mfaChallengeActive, setMfaChallengeActive] = useState(false);
+  const [mfaFactors, setMfaFactors] = useState<TotpFactorSummary[]>([]);
+  const [selectedMfaFactorId, setSelectedMfaFactorId] = useState('');
+  const [mfaCodeInput, setMfaCodeInput] = useState('');
   const [adminEmailInput, setAdminEmailInput] = useState('');
   const [adminPasswordInput, setAdminPasswordInput] = useState('');
-  const [passcodeInput, setPasscodeInput] = useState('');
-  const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [sessionExpiredReason, setSessionExpiredReason] = useState<string | null>(null);
   const [unauthorizedCustomerEmail, setUnauthorizedCustomerEmail] = useState<string | null>(null);
-  const [showPasscodeOverride, setShowPasscodeOverride] = useState(false);
 
   // Admin panel navigation & live server data (synced to /admin/:section)
   const activeTab = resolveAdminTab(section);
@@ -391,6 +406,31 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmResetCatalog, setConfirmResetCatalog] = useState(false);
+  const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
+  const [bulkProductBusy, setBulkProductBusy] = useState(false);
+  const [exportingProducts, setExportingProducts] = useState(false);
+  const [duplicatingProductId, setDuplicatingProductId] = useState<string | null>(null);
+  const [productImportOpen, setProductImportOpen] = useState(false);
+  const [productCsvText, setProductCsvText] = useState(
+    'name,category,subcategory,price_inr,variant_label,sku,stock_quantity,status\nOrganic Wildflower Honey,honey,Raw Honey,490,500 g Glass Jar,MKH-WF-500,60,draft',
+  );
+  const [productImportBusy, setProductImportBusy] = useState(false);
+  const [productImportPreview, setProductImportPreview] = useState<{
+    totalRows: number;
+    validCount: number;
+    errorCount: number;
+    errors: Array<{ row: number; message: string }>;
+    preview: Array<{
+      id: string;
+      slug: string;
+      name: string;
+      category: string;
+      status: string;
+      availability: string;
+      priceINR: number;
+      stockQuantity: number | null;
+    }>;
+  } | null>(null);
   const [previewProduct, setPreviewProduct] = useState<Product | null>(null);
   const [previewImageIdx, setPreviewImageIdx] = useState(0);
   const [previewIsUnsavedDraft, setPreviewIsUnsavedDraft] = useState(false);
@@ -431,11 +471,8 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     fetchAdminAuthStatus()
       .then((res) => {
         if (!active) return;
-        setAuthConfigured(res.configured);
-        setAuthEnvManaged(res.envManaged);
-        if (isSupabaseAuthConfigured && res.supabaseAuthEnabled) {
-          setLoginMethod('supabase');
-        }
+        setServerSupabaseEnabled(Boolean(res.supabaseAuthEnabled));
+        setMfaEnforced(Boolean(res.mfaEnforced));
       })
       .catch(() => {
         if (!active) return;
@@ -447,26 +484,43 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     return () => {
       active = false;
     };
-  }, [isSupabaseAuthConfigured]);
+  }, []);
+
+  const loadTotpFactorsForChallenge = useCallback(async () => {
+    const res = await authService.listVerifiedTotpFactors();
+    if (res.ok && res.data && res.data.length > 0) {
+      setMfaFactors(res.data);
+      setSelectedMfaFactorId(res.data[0].id);
+    } else {
+      setMfaFactors([]);
+      setSelectedMfaFactorId('');
+    }
+    setMfaChallengeActive(true);
+  }, []);
 
   // Verify any active Supabase session strictly with the backend Worker (never trust client role)
   useEffect(() => {
     if (adminToken || supabaseAuthLoading) return;
     if (!isSupabaseSignedIn || !supabaseAccessToken) {
       setUnauthorizedCustomerEmail(null);
+      setMfaChallengeActive(false);
       return;
     }
 
     let active = true;
     setVerifyingSupabaseAdmin(true);
     verifyAdminSession(supabaseAccessToken)
-      .then((res) => {
+      .then(async (res) => {
         if (!active) return;
         if (res.ok) {
           setUnauthorizedCustomerEmail(null);
+          setMfaChallengeActive(false);
           setSessionExpiredReason(null);
           setAdminToken(supabaseAccessToken);
           setAdminActor(res.actor);
+        } else if (res.code === 'MFA_REQUIRED') {
+          setUnauthorizedCustomerEmail(null);
+          await loadTotpFactorsForChallenge();
         } else if (res.status === 403) {
           setUnauthorizedCustomerEmail(supabaseProfile?.email || 'Signed-in Customer Account');
         } else if (res.status === 401) {
@@ -480,7 +534,14 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     return () => {
       active = false;
     };
-  }, [adminToken, supabaseAuthLoading, isSupabaseSignedIn, supabaseAccessToken, supabaseProfile?.email]);
+  }, [
+    adminToken,
+    supabaseAuthLoading,
+    isSupabaseSignedIn,
+    supabaseAccessToken,
+    supabaseProfile?.email,
+    loadTotpFactorsForChallenge,
+  ]);
 
   const syncServerDashboardData = useCallback(
     async (token: string) => {
@@ -546,119 +607,98 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     }
 
     setAuthSubmitting(true);
-    const loginRes = await authService.loginWithEmail(email, password);
-    if (!loginRes.ok) {
+    const loginRes = await authService.loginAdminWithEmail(email, password);
+    if (!loginRes.ok || !loginRes.data) {
       setAuthSubmitting(false);
+      if (loginRes.status === 403 && loginRes.code === 'ADMIN_ACCESS_REQUIRED') {
+        setUnauthorizedCustomerEmail(email);
+      }
       setAuthError(loginRes.error || 'Could not sign in with that administrator account.');
       return;
     }
 
-    const { session: activeSession } = await authService.getSession();
-    const accessToken = activeSession?.access_token;
-    if (!accessToken) {
+    if (loginRes.data.mfaRequired) {
+      await loadTotpFactorsForChallenge();
       setAuthSubmitting(false);
-      setAuthError('No active session token returned.');
+      setAdminPasswordInput('');
       return;
     }
 
-    const verified = await verifyAdminSession(accessToken);
+    const verified = await verifyAdminSession(loginRes.data.accessToken);
     setAuthSubmitting(false);
     if (!verified.ok) {
+      if (verified.code === 'MFA_REQUIRED') {
+        await loadTotpFactorsForChallenge();
+        setAdminPasswordInput('');
+        return;
+      }
       if (verified.status === 403) {
         setUnauthorizedCustomerEmail(email);
-        setShowPasscodeOverride(false);
       }
       setAuthError(verified.error);
       return;
     }
 
     setUnauthorizedCustomerEmail(null);
-    setAdminToken(accessToken);
+    setMfaChallengeActive(false);
+    setAdminToken(loginRes.data.accessToken);
     setAdminActor(verified.actor);
     setAdminPasswordInput('');
     if (section === 'login') router.push('/admin/dashboard');
     showToast(`Signed in as ${verified.actor.role === 'super_admin' ? 'Super Admin' : 'Admin'}.`);
   };
 
-  const handleAuthSubmit = async (e: React.FormEvent) => {
+  const handleVerifyMfaSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
-    setSessionExpiredReason(null);
-    const trimmed = passcodeInput.trim();
-    if (!trimmed) {
-      setAuthError('Please enter an admin password.');
+    const code = mfaCodeInput.replace(/\s+/g, '');
+    if (!selectedMfaFactorId) {
+      setAuthError(
+        'No verified TOTP authenticator is enrolled on this account. Enroll a TOTP factor in Supabase Auth to satisfy AAL2.',
+      );
       return;
     }
-
-    if (!authConfigured) {
-      if (trimmed.length < 6) {
-        setAuthError('Admin password must be at least 6 characters.');
-        return;
-      }
-      if (trimmed !== confirmPasscodeInput.trim()) {
-        setAuthError('Passwords do not match.');
-        return;
-      }
-      setAuthSubmitting(true);
-      const res = await setupAdminPasscode(trimmed);
-      setAuthSubmitting(false);
-      if (!res.ok) {
-        setAuthError(res.error);
-        return;
-      }
-      setAuthConfigured(true);
-      setAdminToken(res.token);
-      setAdminActor({
-        id: null,
-        email: null,
-        role: res.role,
-        authMethod: 'admin_passcode',
-        permissions: res.permissions,
-        expiresAt: res.expiresAt ?? null,
-      });
-      setUnauthorizedCustomerEmail(null);
-      setPasscodeInput('');
-      setConfirmPasscodeInput('');
-      if (section === 'login') router.push('/admin/dashboard');
-      showToast('Admin password created. Welcome to MK Traders Control Center.');
+    if (!/^\d{6}$/.test(code)) {
+      setAuthError('Enter the 6-digit verification code from your authenticator app.');
       return;
     }
 
     setAuthSubmitting(true);
-    const res = await loginAdminPasscode(trimmed);
-    setAuthSubmitting(false);
-    if (!res.ok) {
-      setAuthError(res.error);
+    const mfaRes = await authService.verifyTotpCode(selectedMfaFactorId, code);
+    if (!mfaRes.ok || !mfaRes.data) {
+      setAuthSubmitting(false);
+      setAuthError(mfaRes.error || 'Invalid authenticator code.');
       return;
     }
-    setAdminToken(res.token);
-    setAdminActor({
-      id: null,
-      email: null,
-      role: res.role,
-      authMethod: 'admin_passcode',
-      permissions: res.permissions,
-      expiresAt: res.expiresAt ?? null,
-    });
+
+    const verified = await verifyAdminSession(mfaRes.data.accessToken);
+    setAuthSubmitting(false);
+    if (!verified.ok) {
+      setAuthError(verified.error);
+      return;
+    }
+
+    setMfaChallengeActive(false);
+    setMfaCodeInput('');
     setUnauthorizedCustomerEmail(null);
-    setPasscodeInput('');
+    setAdminToken(mfaRes.data.accessToken);
+    setAdminActor(verified.actor);
     if (section === 'login') router.push('/admin/dashboard');
-    showToast('Signed in to MK Traders Admin Panel.');
+    showToast('MFA verified. Signed in to Admin Panel.');
   };
 
   const handleSignOut = async () => {
     const tokenToRevoke = adminToken;
-    const wasSupabaseAdmin = adminActor?.authMethod === 'supabase_jwt';
     setAdminToken(null);
     setAdminActor(null);
+    setMfaChallengeActive(false);
+    setMfaCodeInput('');
     setEditingMode('none');
     setSessionExpiredReason(null);
     if (tokenToRevoke) {
       await logoutAdminSession(tokenToRevoke);
     }
-    if (wasSupabaseAdmin) {
-      await signOutSupabase();
-    }
+    await signOutSupabase();
     router.push('/admin/login');
     showToast('Signed out of Admin Panel.');
   };
@@ -1045,6 +1085,11 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
         draft.seoDescription.trim() ||
         draft.shortSubtitle.trim() ||
         `Buy ${trimmedName} online or request bulk wholesale pricing from MK Traders.`,
+      canonicalUrl: (draft.canonicalUrl || '').trim() || undefined,
+      ogImage: (draft.ogImage || '').trim() || undefined,
+      faqEntries: (draft.faqEntries || [])
+        .map((f) => ({ question: f.question.trim(), answer: f.answer.trim() }))
+        .filter((f) => f.question && f.answer),
     };
 
     if (adminToken) {
@@ -1068,6 +1113,123 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       updateProduct(finalProduct);
     }
     setEditingMode('none');
+  };
+
+  const handleAddProductFaq = () => {
+    setDraft((prev) => ({
+      ...prev,
+      faqEntries: [...(prev.faqEntries || []), { question: '', answer: '' }],
+    }));
+  };
+
+  const handleUpdateProductFaq = (
+    idx: number,
+    field: 'question' | 'answer',
+    value: string,
+  ) => {
+    setDraft((prev) => {
+      const next = [...(prev.faqEntries || [])];
+      next[idx] = { ...next[idx], [field]: value };
+      return { ...prev, faqEntries: next };
+    });
+  };
+
+  const handleRemoveProductFaq = (idx: number) => {
+    setDraft((prev) => ({
+      ...prev,
+      faqEntries: (prev.faqEntries || []).filter((_, i) => i !== idx),
+    }));
+  };
+
+  const handleDuplicateProduct = async (product: Product) => {
+    if (!adminToken) return;
+    setDuplicatingProductId(product.id);
+    const res = await duplicateAdminProduct(adminToken, product.id);
+    setDuplicatingProductId(null);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    await refreshCatalog();
+    showToast(`Duplicated "${product.name}" as a draft copy.`);
+  };
+
+  const handleBulkProductStatus = async (status: 'draft' | 'published' | 'archived') => {
+    if (!adminToken || selectedProductIds.length === 0) return;
+    setBulkProductBusy(true);
+    const res = await bulkUpdateAdminProductStatus(adminToken, selectedProductIds, status);
+    setBulkProductBusy(false);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    const idSet = new Set(selectedProductIds);
+    for (const p of products) {
+      if (idSet.has(p.id)) {
+        updateProduct({ ...p, status });
+      }
+    }
+    setSelectedProductIds([]);
+    showToast(`Updated ${res.updatedCount} product(s) to "${status}".`);
+  };
+
+  const handleExportProductsCsv = async () => {
+    if (!adminToken) return;
+    setExportingProducts(true);
+    const res = await downloadAdminCsvExport(adminToken, 'products');
+    setExportingProducts(false);
+    if (res.ok) {
+      showToast(`Downloaded ${res.filename}.`);
+    } else {
+      showToast(res.error);
+    }
+  };
+
+  const handleProductCsvFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setProductCsvText(reader.result);
+        setProductImportPreview(null);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
+  const handleProductCsvDryRun = async () => {
+    if (!adminToken || !productCsvText.trim()) return;
+    setProductImportBusy(true);
+    const res = await bulkImportProductsCsv(adminToken, productCsvText, true);
+    setProductImportBusy(false);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    setProductImportPreview({
+      totalRows: res.totalRows ?? 0,
+      validCount: res.validCount ?? 0,
+      errorCount: res.errorCount ?? 0,
+      errors: res.errors || [],
+      preview: res.preview || [],
+    });
+  };
+
+  const handleProductCsvCommit = async () => {
+    if (!adminToken) return;
+    setProductImportBusy(true);
+    const res = await bulkImportProductsCsv(adminToken, productCsvText, false);
+    setProductImportBusy(false);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    await refreshCatalog();
+    showToast(`Imported ${res.importedCount ?? 0} product(s) from CSV.`);
+    setProductImportOpen(false);
+    setProductImportPreview(null);
   };
 
   const handleSaveBusinessSettings = (e: React.FormEvent) => {
@@ -1115,7 +1277,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   // =========================================================================
   if (!adminToken) {
     // Explicit Unauthorized Access view when a signed-in customer visits /admin
-    if (unauthorizedCustomerEmail && !showPasscodeOverride) {
+    if (unauthorizedCustomerEmail) {
       return (
         <div className="bg-[#F8F6F1] min-h-[82vh] flex items-center justify-center px-4 py-14">
           <SeoHead
@@ -1139,7 +1301,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
             </div>
             <div className="p-6 space-y-4">
               <p className="text-xs text-[#2E352D] leading-relaxed">
-                Admin privileges are verified exclusively by the backend server from the database role table and cannot be enabled from customer registration.
+                Admin privileges are verified exclusively by the backend server from the database role table (<code className="font-mono text-[11px]">public.user_roles</code>) and cannot be enabled from customer registration.
               </p>
               <div className="flex flex-col gap-2.5">
                 <Link
@@ -1158,26 +1320,25 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                   }}
                   className="w-full h-10 rounded-lg border border-[#CFC6B4] bg-white hover:border-[#173F32] text-[#141914] text-xs font-bold cursor-pointer"
                 >
-                  Sign Out Customer Account
+                  Sign Out &amp; Switch Account
                 </button>
               </div>
               <div className="pt-3 border-t border-[#EFEAE0] flex items-center justify-between text-xs">
                 <Link href="/" className="font-semibold text-[#173F32] hover:underline">
                   ← Return to Storefront
                 </Link>
-                <button
-                  type="button"
-                  onClick={() => setShowPasscodeOverride(true)}
-                  className="font-semibold text-[#2E352D] hover:text-[#173F32] hover:underline cursor-pointer"
-                >
-                  Admin Sign-In Form
-                </button>
+                <span className="text-[#4A5248] inline-flex items-center gap-1">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#173F32]" />
+                  <span>Supabase RBAC</span>
+                </span>
               </div>
             </div>
           </div>
         </div>
       );
     }
+
+    const canUseSupabaseAdminLogin = isSupabaseAuthConfigured && serverSupabaseEnabled;
 
     return (
       <div className="bg-[#F8F6F1] min-h-[82vh] flex items-center justify-center px-4 py-14">
@@ -1197,56 +1358,33 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
             <h1 className="font-serif text-2xl font-semibold text-white">
               {authStatusLoading || verifyingSupabaseAdmin
                 ? 'Verifying Admin Session...'
-                : loginMethod === 'supabase' && isSupabaseAuthConfigured
-                ? 'Administrator Account Sign In'
-                : authConfigured
-                ? 'Admin Sign In'
-                : 'First-Time Admin Setup'}
+                : mfaChallengeActive
+                ? 'Two-Factor Verification'
+                : 'Administrator Sign In'}
             </h1>
             <p className="text-xs text-[#E8F0EA] mt-1 leading-relaxed">
               {authStatusLoading || verifyingSupabaseAdmin
                 ? 'Checking role authorization with the backend security service.'
-                : loginMethod === 'supabase' && isSupabaseAuthConfigured
-                ? 'Sign in with an administrator account assigned in public.user_roles. Standard customer accounts are blocked.'
-                : authConfigured
-                ? authEnvManaged
-                  ? 'Enter the admin password configured in ADMIN_PASSCODE to manage products, orders, fulfillment, and payment gateways.'
-                  : 'Enter your server admin password to manage products, orders, fulfillment, and payment gateways.'
-                : 'No admin password is set yet. Create a secure password (6+ characters) to claim initial admin access for this workspace.'}
+                : mfaChallengeActive
+                ? 'Enter the 6-digit TOTP code from your authenticator app to elevate this administrator session to AAL2.'
+                : 'Sign in with a verified Supabase account assigned admin or super_admin in public.user_roles.'}
             </p>
           </div>
 
           <div className="p-6 space-y-4">
-            {isSupabaseAuthConfigured && (
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-[#F3EFE6] border border-[#DFD7C8]">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginMethod('supabase');
-                    setAuthError(null);
-                  }}
-                  className={`h-9 rounded-md text-xs font-bold transition-colors cursor-pointer ${
-                    loginMethod === 'supabase'
-                      ? 'bg-[#173F32] text-white'
-                      : 'text-[#141914] hover:bg-white'
-                  }`}
-                >
-                  Admin Account
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginMethod('passcode');
-                    setAuthError(null);
-                  }}
-                  className={`h-9 rounded-md text-xs font-bold transition-colors cursor-pointer ${
-                    loginMethod === 'passcode'
-                      ? 'bg-[#173F32] text-white'
-                      : 'text-[#141914] hover:bg-white'
-                  }`}
-                >
-                  Server Passcode
-                </button>
+            {!authStatusLoading && !canUseSupabaseAdminLogin && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-lg bg-[#FBF5E8] border border-[#E5D2A8] text-xs text-[#594318] leading-relaxed"
+              >
+                <strong className="font-semibold block mb-0.5">
+                  Supabase Auth Required for Admin Access
+                </strong>
+                Configure <code className="font-mono text-[11px]">SUPABASE_URL</code>,{' '}
+                <code className="font-mono text-[11px]">SUPABASE_ANON_KEY</code>,{' '}
+                <code className="font-mono text-[11px]">SUPABASE_SERVICE_ROLE_KEY</code>, and assign
+                your first administrator via{' '}
+                <code className="font-mono text-[11px]">bootstrap_first_super_admin(email)</code>.
               </div>
             )}
 
@@ -1268,7 +1406,84 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
               </div>
             )}
 
-            {loginMethod === 'supabase' && isSupabaseAuthConfigured ? (
+            {mfaChallengeActive ? (
+              <form onSubmit={handleVerifyMfaSubmit} className="space-y-4">
+                {mfaFactors.length > 1 && (
+                  <div>
+                    <label
+                      htmlFor="admin-mfa-factor"
+                      className="block text-xs font-bold text-[#141914] mb-1.5"
+                    >
+                      Authenticator Device
+                    </label>
+                    <select
+                      id="admin-mfa-factor"
+                      value={selectedMfaFactorId}
+                      onChange={(e) => setSelectedMfaFactorId(e.target.value)}
+                      className="w-full h-11 px-3 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914]"
+                    >
+                      {mfaFactors.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.friendlyName || 'TOTP Authenticator'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {mfaFactors.length === 0 ? (
+                  <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 leading-relaxed">
+                    Production admin access enforces AAL2 multi-factor authentication. Enroll a TOTP
+                    authenticator factor on your Supabase administrator account and sign in again.
+                  </div>
+                ) : (
+                  <div>
+                    <label
+                      htmlFor="admin-mfa-code"
+                      className="block text-xs font-bold text-[#141914] mb-1.5"
+                    >
+                      6-Digit Authenticator Code
+                    </label>
+                    <input
+                      id="admin-mfa-code"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      disabled={authSubmitting}
+                      value={mfaCodeInput}
+                      onChange={(e) => setMfaCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="123456"
+                      className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm tracking-[0.25em] font-mono text-[#141914] focus:bg-white focus:border-[#173F32] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2">
+                  {mfaFactors.length > 0 && (
+                    <button
+                      type="submit"
+                      disabled={authSubmitting}
+                      className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      {authSubmitting ? 'Verifying Code...' : 'Verify & Open Admin Panel'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await signOutSupabase();
+                      setMfaChallengeActive(false);
+                      setMfaCodeInput('');
+                      setAuthError(null);
+                    }}
+                    className="w-full h-10 rounded-lg border border-[#CFC6B4] text-xs font-bold text-[#141914] hover:border-[#173F32] cursor-pointer"
+                  >
+                    Sign Out &amp; Use Another Account
+                  </button>
+                </div>
+              </form>
+            ) : (
               <form onSubmit={handleSupabaseAdminLogin} className="space-y-4">
                 <div>
                   <label htmlFor="admin-email" className="block text-xs font-bold text-[#141914] mb-1.5">
@@ -1278,11 +1493,11 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                     id="admin-email"
                     type="email"
                     autoComplete="username"
-                    disabled={authSubmitting || verifyingSupabaseAdmin}
+                    disabled={authSubmitting || verifyingSupabaseAdmin || !canUseSupabaseAdminLogin}
                     value={adminEmailInput}
                     onChange={(e) => setAdminEmailInput(e.target.value)}
-                    placeholder="admin@mktraders.in"
-                    className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914] placeholder:text-[#454D43] focus:bg-white focus:border-[#173F32] focus:outline-none"
+                    placeholder="admin@company.com"
+                    className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914] placeholder:text-[#454D43] focus:bg-white focus:border-[#173F32] focus:outline-none disabled:opacity-60"
                   />
                 </div>
                 <div>
@@ -1293,70 +1508,19 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                     id="admin-sb-password"
                     type="password"
                     autoComplete="current-password"
-                    disabled={authSubmitting || verifyingSupabaseAdmin}
+                    disabled={authSubmitting || verifyingSupabaseAdmin || !canUseSupabaseAdminLogin}
                     value={adminPasswordInput}
                     onChange={(e) => setAdminPasswordInput(e.target.value)}
                     placeholder="Enter account password..."
-                    className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914] placeholder:text-[#454D43] focus:bg-white focus:border-[#173F32] focus:outline-none"
+                    className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914] placeholder:text-[#454D43] focus:bg-white focus:border-[#173F32] focus:outline-none disabled:opacity-60"
                   />
                 </div>
                 <button
                   type="submit"
-                  disabled={authSubmitting || verifyingSupabaseAdmin}
+                  disabled={authSubmitting || verifyingSupabaseAdmin || !canUseSupabaseAdminLogin}
                   className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-60"
                 >
                   {authSubmitting ? 'Verifying Role...' : 'Sign In as Administrator'}
-                </button>
-              </form>
-            ) : (
-              <form onSubmit={handleAuthSubmit} className="space-y-4">
-                <div>
-                  <label htmlFor="admin-passcode" className="block text-xs font-bold text-[#141914] mb-1.5">
-                    {authConfigured ? 'Admin Password' : 'Create Admin Password (min 6 characters)'}
-                  </label>
-                  <input
-                    id="admin-passcode"
-                    type="password"
-                    autoComplete={authConfigured ? 'current-password' : 'new-password'}
-                    disabled={authStatusLoading || authSubmitting}
-                    value={passcodeInput}
-                    onChange={(e) => setPasscodeInput(e.target.value)}
-                    placeholder="Enter password..."
-                    className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914] placeholder:text-[#454D43] focus:bg-white focus:border-[#173F32] focus:outline-none"
-                  />
-                </div>
-
-                {!authConfigured && !authStatusLoading && (
-                  <div>
-                    <label
-                      htmlFor="admin-passcode-confirm"
-                      className="block text-xs font-bold text-[#141914] mb-1.5"
-                    >
-                      Confirm Admin Password
-                    </label>
-                    <input
-                      id="admin-passcode-confirm"
-                      type="password"
-                      autoComplete="new-password"
-                      disabled={authSubmitting}
-                      value={confirmPasscodeInput}
-                      onChange={(e) => setConfirmPasscodeInput(e.target.value)}
-                      placeholder="Re-enter password..."
-                      className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914] placeholder:text-[#454D43] focus:bg-white focus:border-[#173F32] focus:outline-none"
-                    />
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={authStatusLoading || authSubmitting}
-                  className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  {authSubmitting
-                    ? 'Verifying...'
-                    : authConfigured
-                    ? 'Unlock Admin Panel'
-                    : 'Set Admin Password & Sign In'}
                 </button>
               </form>
             )}
@@ -1367,7 +1531,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
               </Link>
               <span className="text-[#2E352D] inline-flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5 text-[#173F32]" />
-                <span>Server RBAC Verified</span>
+                <span>{mfaEnforced ? 'RBAC + MFA (AAL2)' : 'Server RBAC Verified'}</span>
               </span>
             </div>
           </div>
@@ -1396,12 +1560,14 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     badge?: number;
   }[] = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { id: 'analytics', label: 'Analytics', icon: BarChart3 },
     { id: 'products', label: 'Products', icon: Package, badge: products.length },
     { id: 'categories', label: 'Categories', icon: FolderKanban, badge: managedCategories.length },
     { id: 'orders', label: 'Orders', icon: ShoppingBag, badge: kpis.pendingOrders || orderHistory.length },
     { id: 'inventory', label: 'Inventory', icon: Layers },
     { id: 'customers', label: 'Customers', icon: Users },
     { id: 'enquiries', label: 'Bulk Enquiries', icon: Inbox, badge: kpis.openEnquiries || enquiries.length },
+    { id: 'reviews', label: 'Reviews', icon: Star },
     { id: 'banners', label: 'Banners', icon: ImageIcon, badge: promoBanners.length },
     { id: 'payments', label: 'Payments', icon: CreditCard },
     { id: 'settings', label: 'Settings', icon: Settings },
@@ -1637,6 +1803,14 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveTab('analytics')}
+                  className="w-full h-10 px-4 rounded-lg border border-[#173F32] bg-[#EDF3EF] hover:bg-[#DFECE4] text-[#173F32] text-xs font-bold flex items-center justify-between cursor-pointer"
+                >
+                  <span>Revenue &amp; Sales Analytics</span>
+                  <BarChart3 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     setSettingsForm(businessSettings);
                     setAnnouncementsText((businessSettings.announcementMessages || []).join('\n'));
@@ -1650,6 +1824,14 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
               </div>
             </div>
           </div>
+        )}
+
+        {/* ======================== TAB: ANALYTICS ======================== */}
+        {activeTab === 'analytics' && (
+          <AdminAnalyticsTab
+            adminToken={adminToken}
+            onJumpToInventory={() => setActiveTab('inventory')}
+          />
         )}
 
         {/* ======================== TAB 2: PRODUCTS ======================== */}
@@ -2355,6 +2537,154 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                       ))}
                     </div>
                   </div>
+
+                  {/* SECTION 5: SEO Metadata, Search Snippet Preview & Product FAQs */}
+                  <div className="space-y-4">
+                    <h3 className="text-sm font-bold text-[#173F32] uppercase tracking-wider border-b border-[#EFEAE0] pb-2">
+                      5. SEO Metadata, Search Preview &amp; Product FAQs
+                    </h3>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-xs font-bold text-[#141914]">
+                            SEO Meta Title
+                          </label>
+                          <span className="text-[11px] text-[#454D43] tabular-nums">
+                            {draft.seoTitle.length}/60
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          value={draft.seoTitle}
+                          onChange={(e) =>
+                            setDraft((prev) => ({ ...prev, seoTitle: e.target.value }))
+                          }
+                          placeholder={`${draft.name || 'Product Name'} | MK Traders`}
+                          className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-[#141914] mb-1">
+                          Canonical URL (Optional override)
+                        </label>
+                        <input
+                          type="url"
+                          value={draft.canonicalUrl || ''}
+                          onChange={(e) =>
+                            setDraft((prev) => ({ ...prev, canonicalUrl: e.target.value }))
+                          }
+                          placeholder={`${(process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in').replace(/\/+$/, '')}/product/${draft.slug}`}
+                          className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
+                        />
+                      </div>
+
+                      <div className="md:col-span-2">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-xs font-bold text-[#141914]">
+                            SEO Meta Description
+                          </label>
+                          <span className="text-[11px] text-[#454D43] tabular-nums">
+                            {draft.seoDescription.length}/160
+                          </span>
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={draft.seoDescription}
+                          onChange={(e) =>
+                            setDraft((prev) => ({ ...prev, seoDescription: e.target.value }))
+                          }
+                          placeholder="Concise, keyword-rich description for search engines..."
+                          className="w-full p-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
+                        />
+                      </div>
+
+                      <div className="md:col-span-2">
+                        <label className="block text-xs font-bold text-[#141914] mb-1">
+                          OpenGraph Image URL (Optional — defaults to primary product photo)
+                        </label>
+                        <input
+                          type="text"
+                          value={draft.ogImage || ''}
+                          onChange={(e) =>
+                            setDraft((prev) => ({ ...prev, ogImage: e.target.value }))
+                          }
+                          placeholder="https://... or /images/..."
+                          className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Live Google Search Snippet Preview */}
+                    <div className="p-3.5 rounded-xl bg-[#FAF8F4] border border-[#E6E0D4] space-y-1">
+                      <p className="text-[10.5px] font-bold uppercase tracking-wider text-[#454D43]">
+                        Live Search Snippet Preview
+                      </p>
+                      <p className="text-[11.5px] text-[#173F32] truncate">
+                        {draft.canonicalUrl?.trim() ||
+                          `${(process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in').replace(/\/+$/, '')}/product/${draft.slug || 'product-slug'}`}
+                      </p>
+                      <p className="text-sm font-semibold text-[#1a0dab] line-clamp-1">
+                        {draft.seoTitle.trim() || `${draft.name || 'Product Name'} | MK Traders`}
+                      </p>
+                      <p className="text-xs text-[#2E352D] line-clamp-2">
+                        {draft.seoDescription.trim() ||
+                          draft.shortSubtitle.trim() ||
+                          `Buy ${draft.name || 'this product'} online or request bulk wholesale pricing from MK Traders.`}
+                      </p>
+                    </div>
+
+                    {/* Product FAQ Entries */}
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold text-[#141914]">
+                          Product FAQ Entries ({(draft.faqEntries || []).length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleAddProductFaq}
+                          className="text-xs font-bold text-[#173F32] hover:underline cursor-pointer"
+                        >
+                          + Add FAQ Entry
+                        </button>
+                      </div>
+                      {(draft.faqEntries || []).map((faq, idx) => (
+                        <div
+                          key={idx}
+                          className="p-3 rounded-lg bg-[#FAF8F4] border border-[#E6E0D4] space-y-2"
+                        >
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={faq.question}
+                              onChange={(e) =>
+                                handleUpdateProductFaq(idx, 'question', e.target.value)
+                              }
+                              placeholder="Question (e.g., Is bulk export packaging available?)"
+                              className="flex-1 h-9 px-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs font-semibold text-[#141914]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveProductFaq(idx)}
+                              className="w-9 h-9 rounded-lg border border-red-300 bg-white text-red-700 flex items-center justify-center cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={faq.answer}
+                            onChange={(e) =>
+                              handleUpdateProductFaq(idx, 'answer', e.target.value)
+                            }
+                            placeholder="Accurate, helpful answer..."
+                            className="w-full p-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs text-[#141914]"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
 
                 <div className="px-5 sm:px-6 py-4 bg-[#FAF8F4] border-t border-[#DFD7C8] flex flex-wrap items-center justify-between gap-3">
@@ -2415,6 +2745,28 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProductImportPreview(null);
+                        setProductImportOpen(true);
+                      }}
+                      className="h-10 px-3 rounded-lg border border-[#173F32] bg-white hover:bg-[#EDF3EF] text-xs font-bold text-[#173F32] inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Bulk CSV Import</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleExportProductsCsv}
+                      disabled={exportingProducts}
+                      className="h-10 px-3 rounded-lg border border-[#CFC6B4] bg-white hover:border-[#173F32] text-xs font-bold text-[#141914] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      <Download className="w-3.5 h-3.5 text-[#173F32]" />
+                      <span>{exportingProducts ? 'Exporting...' : 'Export CSV'}</span>
+                    </button>
+
                     {confirmResetCatalog ? (
                       <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-300 px-2.5 py-1 rounded-lg">
                         <span className="text-[11px] font-bold text-red-900">Reset catalog?</span>
@@ -2458,16 +2810,107 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                   </div>
                 </div>
 
+                {/* Product Selection & Bulk Status Toolbar */}
+                {filteredProducts.length > 0 && (
+                  <div className="bg-white rounded-xl border border-[#DFD7C8] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <label className="inline-flex items-center gap-2 font-bold text-[#141914] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={
+                          filteredProducts.length > 0 &&
+                          filteredProducts.every((p) => selectedProductIds.includes(p.id))
+                        }
+                        onChange={() => {
+                          const allSel = filteredProducts.every((p) =>
+                            selectedProductIds.includes(p.id),
+                          );
+                          if (allSel) {
+                            const visible = new Set(filteredProducts.map((p) => p.id));
+                            setSelectedProductIds((prev) => prev.filter((id) => !visible.has(id)));
+                          } else {
+                            setSelectedProductIds(
+                              Array.from(
+                                new Set([
+                                  ...selectedProductIds,
+                                  ...filteredProducts.map((p) => p.id),
+                                ]),
+                              ),
+                            );
+                          }
+                        }}
+                        className="accent-[#173F32] w-4 h-4"
+                      />
+                      <span>
+                        {selectedProductIds.length > 0
+                          ? `${selectedProductIds.length} product(s) selected`
+                          : `Select all visible (${filteredProducts.length})`}
+                      </span>
+                    </label>
+
+                    {selectedProductIds.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={bulkProductBusy}
+                          onClick={() => handleBulkProductStatus('published')}
+                          className="h-8 px-2.5 rounded-md bg-[#173F32] hover:bg-[#102B24] text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Publish Selected
+                        </button>
+                        <button
+                          type="button"
+                          disabled={bulkProductBusy}
+                          onClick={() => handleBulkProductStatus('draft')}
+                          className="h-8 px-2.5 rounded-md border border-[#CFC6B4] bg-[#FAF8F4] hover:border-[#173F32] text-[#141914] text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Set Draft
+                        </button>
+                        <button
+                          type="button"
+                          disabled={bulkProductBusy}
+                          onClick={() => handleBulkProductStatus('archived')}
+                          className="h-8 px-2.5 rounded-md border border-red-300 bg-red-50 text-red-900 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          Archive Selected
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedProductIds([])}
+                          className="h-8 px-2 rounded-md text-[#2E352D] hover:text-[#141914] text-[11px] font-bold cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="bg-white rounded-xl border border-[#DFD7C8] overflow-hidden">
                   <div className="divide-y divide-[#EFEAE0]">
                     {filteredProducts.map((product) => {
                       const firstVar = product.variants[0];
+                      const isRowSelected = selectedProductIds.includes(product.id);
                       return (
                         <div
                           key={product.id}
-                          className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-[#FAF8F4]/70"
+                          className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-[#FAF8F4]/70 ${
+                            isRowSelected ? 'bg-[#EDF3EF]/40' : ''
+                          }`}
                         >
                           <div className="flex items-center gap-3.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${product.name}`}
+                              checked={isRowSelected}
+                              onChange={() =>
+                                setSelectedProductIds((prev) =>
+                                  prev.includes(product.id)
+                                    ? prev.filter((id) => id !== product.id)
+                                    : [...prev, product.id],
+                                )
+                              }
+                              className="accent-[#173F32] w-4 h-4 shrink-0 cursor-pointer"
+                            />
                             <div className="w-16 h-16 rounded-lg overflow-hidden bg-[#F3EFE6] border border-[#DDD4C4] shrink-0">
                               <ResilientImage
                                 src={product.images[0]?.src || ''}
@@ -2530,6 +2973,18 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
 
                             <button
                               type="button"
+                              disabled={duplicatingProductId === product.id}
+                              onClick={() => handleDuplicateProduct(product)}
+                              className="h-9 px-3 rounded-lg border border-[#CFC6B4] bg-white hover:border-[#173F32] text-[#141914] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            >
+                              <Copy className="w-3.5 h-3.5 text-[#173F32]" />
+                              <span>
+                                {duplicatingProductId === product.id ? 'Copying...' : 'Duplicate'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
                               onClick={() => openEditEditor(product)}
                               className="h-9 px-3 rounded-lg border border-[#173F32] bg-white hover:bg-[#EDF3EF] text-[#173F32] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                             >
@@ -2580,6 +3035,156 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                     })}
                   </div>
                 </div>
+
+                {/* Bulk Product CSV Import Modal */}
+                {productImportOpen && (
+                  <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+                    <div className="bg-white rounded-2xl border border-[#DFD7C8] max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+                      <div className="px-5 py-4 bg-[#FAF8F4] border-b border-[#DFD7C8] flex items-center justify-between">
+                        <div>
+                          <h3 className="text-sm font-bold text-[#141914]">
+                            Bulk Product CSV Import
+                          </h3>
+                          <p className="text-[11px] text-[#2E352D]">
+                            Columns: <code className="font-mono">name</code>,{' '}
+                            <code className="font-mono">category</code>,{' '}
+                            <code className="font-mono">subcategory</code>,{' '}
+                            <code className="font-mono">price_inr</code>,{' '}
+                            <code className="font-mono">variant_label</code>,{' '}
+                            <code className="font-mono">sku</code>,{' '}
+                            <code className="font-mono">stock_quantity</code>,{' '}
+                            <code className="font-mono">status</code>.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setProductImportOpen(false)}
+                          className="w-8 h-8 rounded-lg border border-[#CFC6B4] bg-white flex items-center justify-center text-[#141914] cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+
+                      <div className="p-5 space-y-4 overflow-y-auto text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-[#141914]">
+                            Upload CSV file or paste product rows
+                          </span>
+                          <label className="h-8 px-3 rounded-lg border border-[#173F32] text-[#173F32] font-bold inline-flex items-center gap-1.5 cursor-pointer hover:bg-[#EDF3EF]">
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>Choose .csv file</span>
+                            <input
+                              type="file"
+                              accept=".csv,text/csv"
+                              onChange={handleProductCsvFile}
+                              className="sr-only"
+                            />
+                          </label>
+                        </div>
+
+                        <textarea
+                          rows={6}
+                          value={productCsvText}
+                          onChange={(e) => {
+                            setProductCsvText(e.target.value);
+                            setProductImportPreview(null);
+                          }}
+                          className="w-full p-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] font-mono text-[11.5px] text-[#141914]"
+                        />
+
+                        {productImportPreview && (
+                          <div className="space-y-3">
+                            <div className="flex flex-wrap items-center gap-3 p-3 rounded-lg bg-[#FAF8F4] border border-[#DFD7C8]">
+                              <span className="font-bold text-[#141914]">
+                                Rows: {productImportPreview.totalRows}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-[#EDF3EF] text-[#173F32] font-bold">
+                                Valid: {productImportPreview.validCount}
+                              </span>
+                              {productImportPreview.errorCount > 0 && (
+                                <span className="px-2 py-0.5 rounded bg-red-100 text-red-900 font-bold">
+                                  Errors: {productImportPreview.errorCount}
+                                </span>
+                              )}
+                            </div>
+
+                            {productImportPreview.errors.length > 0 && (
+                              <div className="p-3 rounded-lg bg-red-50 border border-red-200 space-y-1">
+                                <p className="font-bold text-red-900">Validation Issues:</p>
+                                {productImportPreview.errors.slice(0, 10).map((err, i) => (
+                                  <p key={i} className="text-red-800">
+                                    Row {err.row}: {err.message}
+                                  </p>
+                                ))}
+                              </div>
+                            )}
+
+                            {productImportPreview.preview.length > 0 && (
+                              <div className="border border-[#DFD7C8] rounded-lg overflow-x-auto max-h-56">
+                                <table className="w-full text-left border-collapse text-[11.5px]">
+                                  <thead className="bg-[#FAF8F4] border-b border-[#DFD7C8]">
+                                    <tr>
+                                      <th className="py-2 px-3 font-bold">Product</th>
+                                      <th className="py-2 px-2 font-bold">Category</th>
+                                      <th className="py-2 px-2 font-bold">Status</th>
+                                      <th className="py-2 px-3 font-bold text-right">Price</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-[#EFEAE0]">
+                                    {productImportPreview.preview.map((row) => (
+                                      <tr key={row.id}>
+                                        <td className="py-1.5 px-3 font-semibold text-[#141914]">
+                                          {row.name}
+                                        </td>
+                                        <td className="py-1.5 px-2 text-[#2E352D]">
+                                          {row.category}
+                                        </td>
+                                        <td className="py-1.5 px-2 uppercase text-[10.5px] font-bold text-[#173F32]">
+                                          {row.status}
+                                        </td>
+                                        <td className="py-1.5 px-3 text-right font-bold tabular-nums">
+                                          {formatPrice(row.priceINR)}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="px-5 py-3.5 bg-[#FAF8F4] border-t border-[#DFD7C8] flex flex-wrap items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setProductImportOpen(false)}
+                          className="h-9 px-4 rounded-lg border border-[#CFC6B4] bg-white text-xs font-bold text-[#141914] cursor-pointer"
+                        >
+                          Close
+                        </button>
+                        <button
+                          type="button"
+                          disabled={productImportBusy}
+                          onClick={handleProductCsvDryRun}
+                          className="h-9 px-4 rounded-lg border border-[#173F32] bg-white hover:bg-[#EDF3EF] text-[#173F32] text-xs font-bold cursor-pointer disabled:opacity-60"
+                        >
+                          {productImportBusy ? 'Validating...' : 'Validate CSV (Preview)'}
+                        </button>
+                        {productImportPreview && productImportPreview.validCount > 0 && (
+                          <button
+                            type="button"
+                            disabled={productImportBusy}
+                            onClick={handleProductCsvCommit}
+                            className="h-9 px-5 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                          >
+                            Import {productImportPreview.validCount} Product(s)
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -2601,7 +3206,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
         {activeTab === 'inventory' && <AdminInventoryTab adminToken={adminToken} />}
 
         {/* ======================== TAB: CUSTOMERS ======================== */}
-        {activeTab === 'customers' && <AdminCustomersTab />}
+        {activeTab === 'customers' && <AdminCustomersTab adminToken={adminToken} />}
 
         {/* ======================== TAB: BULK ENQUIRIES ======================== */}
         {activeTab === 'enquiries' && (
@@ -2611,6 +3216,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
             refreshing={syncingData}
           />
         )}
+
+        {/* ======================== TAB: REVIEWS MODERATION ======================== */}
+        {activeTab === 'reviews' && <AdminReviewsTab adminToken={adminToken} />}
 
         {/* ======================== TAB: BANNERS ======================== */}
         {activeTab === 'banners' && <AdminBannersTab adminToken={adminToken} />}

@@ -7,7 +7,7 @@ import {
   buildWebSiteJsonLd,
   getSiteUrl,
 } from '../lib/seo';
-import { getServerCatalog } from '../lib/server/catalog';
+import { getServerBusinessSettings, getServerCatalog } from '../lib/server/catalog';
 import './globals.css';
 
 const cormorantGaramond = Cormorant_Garamond({
@@ -65,7 +65,10 @@ export default async function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const initialProducts = await getServerCatalog();
+  const [initialProducts, businessSettings] = await Promise.all([
+    getServerCatalog(),
+    getServerBusinessSettings(),
+  ]);
 
   return (
     <html
@@ -73,7 +76,7 @@ export default async function RootLayout({
       className={`${cormorantGaramond.variable} ${plusJakartaSans.variable}`}
     >
       <body className="antialiased bg-[#F8F6F1] text-[#141914]">
-        <JsonLd data={[buildOrganizationJsonLd(), buildWebSiteJsonLd()]} />
+        <JsonLd data={[buildOrganizationJsonLd(businessSettings), buildWebSiteJsonLd()]} />
         <AppProviders initialProducts={initialProducts}>{children}</AppProviders>
       </body>
     </html>

@@ -26,7 +26,13 @@ const PAGE_SIZE = 16;
 export function ShopPage() {
   const searchParams = useSearchParams();
   const setSearchParams = useSearchParamUpdater();
-  const { products: allProducts, managedCategories, likedProductIds, likedCount } = useStore();
+  const {
+    products: allProducts,
+    catalogLoading,
+    managedCategories,
+    likedProductIds,
+    likedCount,
+  } = useStore();
 
   const activeCategories = useMemo(
     () =>
@@ -505,7 +511,28 @@ export function ShopPage() {
 
           {/* Product Grid */}
           <div className="flex-1 min-w-0">
-            {filteredProducts.length === 0 ? (
+            {catalogLoading && allProducts.length === 0 ? (
+              <div
+                aria-label="Loading catalog"
+                aria-busy="true"
+                className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-2 sm:gap-3.5 lg:gap-4"
+              >
+                {Array.from({ length: 8 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="bg-white rounded-xl border border-[#E2DACB] overflow-hidden animate-pulse"
+                  >
+                    <div className="aspect-[4/3.6] bg-[#EAE4D7]" />
+                    <div className="p-3 space-y-2.5">
+                      <div className="h-3 w-1/2 bg-[#EAE4D7] rounded" />
+                      <div className="h-4 w-5/6 bg-[#EAE4D7] rounded" />
+                      <div className="h-4 w-1/3 bg-[#EAE4D7] rounded" />
+                      <div className="h-8 w-full bg-[#EFEAE0] rounded-lg mt-2" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : filteredProducts.length === 0 ? (
               <div className="bg-white rounded-xl border border-[#E2DACB] p-8 sm:p-10 text-center space-y-4">
                 <div className="space-y-1.5">
                   <p className="text-base font-bold text-[#141914]">

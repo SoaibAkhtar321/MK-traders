@@ -75,6 +75,7 @@ export interface TradeEnquiryPayload {
   estimatedQuantity?: string;
   packagingPreference?: string;
   message: string;
+  turnstileToken?: string | null;
 }
 
 export interface TradeEnquiryReceipt {
@@ -116,6 +117,7 @@ export const enquiryService = {
           requestedQuantity: payload.estimatedQuantity,
           packagingRequirement: payload.packagingPreference,
           message: payload.message,
+          turnstileToken: payload.turnstileToken || undefined,
         }),
       });
 

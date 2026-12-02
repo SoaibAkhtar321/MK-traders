@@ -1,17 +1,39 @@
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-// Ephemeral isolate-level fallback signing secret when SESSION_SECRET env var is unset
-let ephemeralSigningSecret: string | null = null;
+const DEV_FALLBACK_SECRET =
+  'mk-traders-local-dev-only-session-secret-replace-in-production-32ch';
+let warnedDevFallback = false;
 
-export function getSigningSecret(envSecret?: string): string {
-  if (envSecret && envSecret.trim().length >= 16) {
-    return envSecret.trim();
+export class MissingSigningSecretError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingSigningSecretError';
   }
-  if (!ephemeralSigningSecret) {
-    ephemeralSigningSecret = randomHex(32);
+}
+
+/**
+ * Returns the server signing secret.
+ * - Production: throws MissingSigningSecretError if unset or shorter than 32 chars (never random per-isolate).
+ * - Development: logs a one-time warning and uses a fixed dev-only fallback.
+ */
+export function getSigningSecret(envSecret?: string, isProduction = false): string {
+  const trimmed = envSecret?.trim() || '';
+  if (trimmed.length >= 32) {
+    return trimmed;
   }
-  return ephemeralSigningSecret;
+  if (isProduction) {
+    throw new MissingSigningSecretError(
+      'SESSION_SECRET must be configured with at least 32 characters in production.',
+    );
+  }
+  if (!warnedDevFallback) {
+    warnedDevFallback = true;
+    console.warn(
+      '[MK Traders] SESSION_SECRET is unset or shorter than 32 chars. Using fixed development fallback secret.',
+    );
+  }
+  return DEV_FALLBACK_SECRET;
 }
 
 export function randomHex(byteLength: number): string {
@@ -45,7 +67,8 @@ export function base64UrlEncode(input: Uint8Array | string): string {
 }
 
 export function base64UrlDecodeToString(input: string): string {
-  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+  const padded =
+    input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
@@ -78,31 +101,10 @@ export function timingSafeEqualString(a: string, b: string): boolean {
   return diff === 0;
 }
 
-/**
- * Derives a password hash using Web Crypto PBKDF2-SHA256 (100,000 iterations).
- */
-export async function hashPasscode(passcode: string, saltHex: string): Promise<string> {
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    textEncoder.encode(passcode),
-    { name: 'PBKDF2' },
-    false,
-    ['deriveBits'],
-  );
-  const derivedBits = await crypto.subtle.deriveBits(
-    {
-      name: 'PBKDF2',
-      salt: textEncoder.encode(saltHex),
-      iterations: 100_000,
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    256,
-  );
-  return bytesToHex(new Uint8Array(derivedBits));
-}
-
-export async function hmacSha256Bytes(secret: string, message: string | ArrayBuffer): Promise<Uint8Array> {
+export async function hmacSha256Bytes(
+  secret: string,
+  message: string | ArrayBuffer,
+): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey(
     'raw',
     textEncoder.encode(secret),
@@ -115,11 +117,17 @@ export async function hmacSha256Bytes(secret: string, message: string | ArrayBuf
   return new Uint8Array(sig);
 }
 
-export async function hmacSha256Hex(secret: string, message: string | ArrayBuffer): Promise<string> {
+export async function hmacSha256Hex(
+  secret: string,
+  message: string | ArrayBuffer,
+): Promise<string> {
   return bytesToHex(await hmacSha256Bytes(secret, message));
 }
 
-export async function hmacSha256Base64(secret: string, message: string | ArrayBuffer): Promise<string> {
+export async function hmacSha256Base64(
+  secret: string,
+  message: string | ArrayBuffer,
+): Promise<string> {
   return bytesToBase64(await hmacSha256Bytes(secret, message));
 }
 
@@ -130,68 +138,16 @@ export async function sha256Hex(message: string): Promise<string> {
 
 export type SignedAdminRole = 'admin' | 'super_admin';
 
-export interface VerifiedAdminTokenClaims {
-  role: SignedAdminRole;
-  jti: string;
-  iat: number;
-  exp: number;
-}
-
-export async function createAdminToken(
-  secret: string,
-  role: SignedAdminRole = 'super_admin',
-): Promise<{ token: string; jti: string; exp: number }> {
-  const iat = Date.now();
-  const exp = iat + 1000 * 60 * 60 * 12; // 12 hours
-  const jti = randomHex(12);
-  const payload = JSON.stringify({
-    role,
-    iat,
-    exp,
-    jti,
-  });
-  const encoded = base64UrlEncode(payload);
-  const sigBytes = await hmacSha256Bytes(secret, encoded);
-  return {
-    token: `${encoded}.${base64UrlEncode(sigBytes)}`,
-    jti,
-    exp,
-  };
-}
-
-export async function verifyAdminToken(
-  token: string,
-  secret: string,
-): Promise<VerifiedAdminTokenClaims | null> {
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [encoded, providedSig] = parts;
-  const expectedSig = base64UrlEncode(await hmacSha256Bytes(secret, encoded));
-  if (!timingSafeEqualString(providedSig, expectedSig)) return null;
-
+/**
+ * Decodes JWT payload claims safely (caller MUST always verify signature/session via Supabase `/auth/v1/user`).
+ */
+export function decodeJwtClaims(token: string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(base64UrlDecodeToString(encoded)) as {
-      role?: string;
-      iat?: number;
-      exp?: number;
-      jti?: string;
-    };
-    const validRole = parsed.role === 'admin' || parsed.role === 'super_admin';
-    if (
-      !validRole ||
-      typeof parsed.exp !== 'number' ||
-      parsed.exp <= Date.now() ||
-      typeof parsed.jti !== 'string' ||
-      !parsed.jti
-    ) {
-      return null;
-    }
-    return {
-      role: parsed.role as SignedAdminRole,
-      jti: parsed.jti,
-      iat: typeof parsed.iat === 'number' ? parsed.iat : Date.now(),
-      exp: parsed.exp,
-    };
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const decoded = base64UrlDecodeToString(parts[1]);
+    const parsed = JSON.parse(decoded);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
   } catch {
     return null;
   }

@@ -2,17 +2,34 @@ import { BUSINESS_CONFIG } from '../../src/config/business';
 import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
 import type { Product, ProductVariant } from '../../src/types/store';
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
-import { isValidEmail, jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+import { assertProductionPersistence } from '../lib/env';
 import {
+  buildPaginationMeta,
+  isValidEmail,
+  jsonError,
+  jsonResponse,
+  parseContentRangeTotal,
+  parseJsonBody,
+  parsePaginationParams,
+} from '../lib/http';
+import { enforceRateLimit } from '../lib/rateLimit';
+import {
+  findIdempotentOrder,
   isSupabaseConfigured,
   recordAuditLog,
+  recordOrderEvent,
+  recordStockMovement,
   runtimeState,
+  saveIdempotentOrder,
   supabaseAdminFetch,
   upsertRuntimeOrder,
+  type OrderInternalNote,
+  type OrderRefundRecord,
 } from '../lib/state';
+import { verifyTurnstileToken } from '../lib/turnstile';
 import type { Env, FulfillmentStatusValue, PaymentMethodKey, PaymentStatusValue } from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
-import { sendOrderNotification } from './notifications';
+import { sendLowStockAdminNotification, sendOrderNotification } from './notifications';
 import { buildPublicTrackingUrl, detectGatewayConfig, isCodEnabled } from './payments';
 
 const VALID_FULFILLMENT_STATUSES = new Set<FulfillmentStatusValue>([
@@ -542,6 +559,119 @@ async function persistOrderAtomically(
   });
 }
 
+async function applyOrderStockDelta(
+  env: Env,
+  rawItems: unknown,
+  direction: -1 | 1,
+  reason: string,
+  orderNumber: string,
+  actor?: { id?: string | null; role?: string },
+): Promise<void> {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return;
+
+  const isUuid =
+    typeof actor?.id === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor.id);
+
+  for (const rawItem of rawItems) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+    const productId = typeof item.productId === 'string' ? item.productId.trim() : '';
+    const variantId = typeof item.variantId === 'string' ? item.variantId.trim() : null;
+    const sku = typeof item.sku === 'string' ? item.sku.trim() : null;
+    const productName = typeof item.productName === 'string' ? item.productName : productId;
+    const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
+    if (!productId) continue;
+
+    const delta = direction * qty;
+
+    if (isSupabaseConfigured(env)) {
+      const rpcRes = await supabaseAdminFetch(env, 'rpc/adjust_inventory_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_product_id: productId,
+          p_variant_id: variantId,
+          p_sku: sku,
+          p_delta: delta,
+          p_reason: reason,
+          p_reference_id: orderNumber,
+          p_actor_user_id: isUuid ? actor?.id : null,
+          p_actor_role: actor?.role || 'system',
+        }),
+      });
+      if (rpcRes && rpcRes.ok) {
+        const rows = (await rpcRes.json()) as Array<{
+          ok?: boolean;
+          new_qty?: number | null;
+          low_stock_threshold?: number;
+          crossed_low_stock?: boolean;
+        }>;
+        const res = rows[0];
+        if (direction === -1 && res?.ok && res.crossed_low_stock && typeof res.new_qty === 'number') {
+          const salesEmail =
+            typeof runtimeState.businessSettings?.salesEmail === 'string'
+              ? runtimeState.businessSettings.salesEmail
+              : BUSINESS_CONFIG.emailPlaceholder;
+          if (salesEmail && !salesEmail.includes('example.com')) {
+            await sendLowStockAdminNotification(env, salesEmail, {
+              productId,
+              productName,
+              sku,
+              newQuantity: res.new_qty,
+              threshold: res.low_stock_threshold ?? 10,
+              reason: `${reason} (${orderNumber})`,
+            });
+          }
+        }
+      }
+      continue;
+    }
+
+    // Local development fallback
+    const prod = findAuthoritativeProduct(productId);
+    const prevOverride = runtimeState.inventoryOverrides.get(productId);
+    const prevQty =
+      typeof prevOverride?.stockQuantity === 'number'
+        ? (prevOverride.stockQuantity as number)
+        : typeof prod?.stockQuantity === 'number'
+        ? prod.stockQuantity
+        : null;
+
+    if (prevQty !== null) {
+      const nextQty = Math.max(0, prevQty + delta);
+      const threshold = Number(prevOverride?.lowStockThreshold ?? prod?.lowStockThreshold ?? 10);
+      const availability =
+        nextQty === 0
+          ? 'out_of_stock'
+          : (prevOverride?.availability ?? prod?.availability) === 'out_of_stock' && nextQty > 0
+          ? 'in_stock'
+          : String(prevOverride?.availability ?? prod?.availability ?? 'in_stock');
+
+      runtimeState.inventoryOverrides.set(productId, {
+        ...(prevOverride || {}),
+        productId,
+        stockQuantity: nextQty,
+        lowStockThreshold: threshold,
+        availability,
+        updatedAt: new Date().toISOString(),
+      });
+
+      await recordStockMovement(env, {
+        productId,
+        variantId,
+        sku,
+        delta,
+        previousQty: prevQty,
+        newQty: nextQty,
+        reason,
+        referenceId: orderNumber,
+        actorUserId: actor?.id || null,
+        actorRole: actor?.role || 'system',
+      });
+    }
+  }
+}
+
 async function syncOrderToSupabase(env: Env, order: Record<string, unknown>): Promise<void> {
   await supabaseAdminFetch(env, 'orders', {
     method: 'POST',
@@ -641,7 +771,14 @@ export async function handleOrderRoutes(
 ): Promise<Response | null> {
   // 0. Authoritative Server-Side Order Quote (recalculates prices, stock, MOQ, shipping, GST)
   if (pathname === '/api/orders/quote' && request.method === 'POST') {
-    const parsed = await parseJsonBody<Record<string, unknown>>(request);
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'order_quote',
+      limit: 40,
+      windowSeconds: 60,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 65_536);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
 
@@ -711,7 +848,7 @@ export async function handleOrderRoutes(
 
   // 1. Protected Guest Order Lookup via JSON Body (never puts token in URL)
   if (pathname === '/api/orders/lookup' && request.method === 'POST') {
-    const parsed = await parseJsonBody<{ orderNumber?: unknown; accessToken?: unknown }>(request);
+    const parsed = await parseJsonBody<{ orderNumber?: unknown; accessToken?: unknown }>(request, 16_384);
     if (!parsed.ok) return parsed.response;
 
     const orderNumber =
@@ -719,6 +856,17 @@ export async function handleOrderRoutes(
     const accessToken =
       typeof parsed.data.accessToken === 'string' ? parsed.data.accessToken.trim() : '';
     const hasAuthHeader = Boolean(request.headers.get('authorization')?.startsWith('Bearer '));
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'order_lookup',
+      limit: 15,
+      windowSeconds: 300,
+      identifier: orderNumber || null,
+      identifierLimit: 10,
+      lockoutThreshold: 20,
+      lockoutSeconds: 900,
+    });
+    if (rateLimited) return rateLimited;
 
     if (!orderNumber) {
       return jsonError('Order reference number is required.', 400, 'MISSING_ORDER_NUMBER');
@@ -773,29 +921,47 @@ export async function handleOrderRoutes(
 
   // 2. Authoritative Server-Side Order Creation (Idempotent, Never Trusts Client Prices/Totals)
   if (pathname === '/api/orders' && request.method === 'POST') {
-    const parsed = await parseJsonBody<Record<string, unknown>>(request);
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 131_072);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
 
-    // 2a. Idempotency protection against accidental double-clicks or network retries
+    const rawCustomer =
+      body.customer && typeof body.customer === 'object'
+        ? (body.customer as Record<string, unknown>)
+        : null;
+    const idEmail = typeof rawCustomer?.email === 'string' ? rawCustomer.email.trim() : '';
+    const idPhone =
+      typeof rawCustomer?.phone === 'string' ? normalizePhoneDigits(rawCustomer.phone) : '';
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'order_create',
+      limit: 12,
+      windowSeconds: 300,
+      identifier: idEmail || idPhone || null,
+      identifierLimit: 8,
+    });
+    if (rateLimited) return rateLimited;
+
+    // 2a. Persisted idempotency protection against accidental double-clicks or network retries
     const rawIdempotencyKey =
       request.headers.get('idempotency-key')?.trim() ||
       (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '');
     const idempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.slice(0, 128) : '';
 
     if (idempotencyKey) {
-      const cached = runtimeState.idempotentOrders.get(idempotencyKey);
-      if (cached) {
-        const existingOrder = runtimeState.orders.find(
-          (o) => String(o.orderNumber) === cached.orderNumber,
-        );
+      const persistedIdemp = await findIdempotentOrder(env, idempotencyKey);
+      if (persistedIdemp) {
+        const existingOrder = await findOrderByNumber(env, persistedIdemp.orderNumber);
         if (existingOrder) {
           return jsonResponse(
             {
               ok: true,
               idempotentReplay: true,
-              orderNumber: cached.orderNumber,
-              guestAccessToken: cached.guestAccessToken,
+              orderNumber: persistedIdemp.orderNumber,
+              guestAccessToken: persistedIdemp.guestAccessToken,
               order: stripSensitiveOrderFields(existingOrder),
             },
             200,
@@ -827,6 +993,13 @@ export async function handleOrderRoutes(
           }
         }
       }
+    }
+
+    // Derive customer ownership strictly from verified Bearer JWT; enforce Turnstile for guests
+    const verifiedCustomer = await verifySupabaseCustomerJwt(request, env);
+    if (!verifiedCustomer) {
+      const turnstile = await verifyTurnstileToken(request, env, body.turnstileToken);
+      if (!turnstile.ok) return turnstile.response;
     }
 
     // 2b. Server-side validation of customer & delivery address
@@ -935,8 +1108,6 @@ export async function handleOrderRoutes(
     const orderNotes =
       typeof body.orderNotes === 'string' ? body.orderNotes.trim().slice(0, 600) : '';
 
-    // Derive customer ownership strictly from verified Bearer JWT (NEVER trust client body.userId)
-    const verifiedCustomer = await verifySupabaseCustomerJwt(request, env);
     const verifiedUserId = verifiedCustomer ? verifiedCustomer.id : null;
     const isGuestOrder = !verifiedUserId;
 
@@ -970,15 +1141,26 @@ export async function handleOrderRoutes(
     };
 
     upsertRuntimeOrder(record);
-    if (idempotencyKey) {
-      runtimeState.idempotentOrders.set(idempotencyKey, {
-        orderNumber,
-        guestAccessToken,
-        createdAt: Date.now(),
-      });
-    }
-
     await persistOrderAtomically(env, record, priced.items, customer, idempotencyKey || undefined);
+    await applyOrderStockDelta(env, priced.items, -1, 'Order placed — stock allocated', orderNumber, {
+      id: verifiedUserId,
+      role: verifiedUserId ? 'customer' : 'system',
+    });
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'order_created',
+      title: `Order placed via ${paymentProvider.toUpperCase()}`,
+      details: {
+        paymentMethod: requestedMethod,
+        totalINR: priced.totalINR,
+        itemCount: priced.items.length,
+      },
+      actorUserId: verifiedUserId,
+      actorRole: verifiedUserId ? 'customer' : 'system',
+    });
+    if (idempotencyKey) {
+      await saveIdempotentOrder(env, idempotencyKey, orderNumber, null, guestAccessToken);
+    }
 
     await recordAuditLog(env, {
       actorRole: 'system',
@@ -1022,6 +1204,15 @@ export async function handleOrderRoutes(
     if (!orderNumber) {
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'order_get',
+      limit: 25,
+      windowSeconds: 300,
+      identifier: orderNumber,
+      identifierLimit: 15,
+    });
+    if (rateLimited) return rateLimited;
 
     // Security: NEVER accept guest access tokens from URL query parameters
     const providedGuestToken = request.headers.get('x-order-token')?.trim() || '';
@@ -1078,33 +1269,658 @@ export async function handleOrderRoutes(
     return jsonResponse(formatTrackedOrderResponse(order));
   }
 
-  // 4. Admin list all orders (`orders:manage`)
+  // 4. Admin list orders with server-side pagination, search, and filters (`orders:manage`)
   if (pathname === '/api/admin/orders' && request.method === 'GET') {
     const guard = await requireAdmin(request, env, 'orders:manage');
     if (!guard.authorized) return guard.response;
 
+    const url = new URL(request.url);
+    const { page, limit, offset, q } = parsePaginationParams(url, 25, 100);
+    const status = (url.searchParams.get('status') || '').trim().toLowerCase();
+    const paymentStatus = (url.searchParams.get('paymentStatus') || '').trim().toLowerCase();
+    const from = (url.searchParams.get('from') || '').trim();
+    const to = (url.searchParams.get('to') || '').trim();
+
     if (isSupabaseConfigured(env)) {
-      const supaRes = await supabaseAdminFetch(
-        env,
-        'orders?select=payload&order=updated_at.desc&limit=250',
-        { method: 'GET' },
-      );
+      const filters: string[] = [];
+      if (status && VALID_FULFILLMENT_STATUSES.has(status as FulfillmentStatusValue)) {
+        filters.push(`fulfillment_status=eq.${encodeURIComponent(status)}`);
+      }
+      if (paymentStatus && VALID_PAYMENT_STATUSES.has(paymentStatus as PaymentStatusValue)) {
+        filters.push(`payment_status=eq.${encodeURIComponent(paymentStatus)}`);
+      }
+      if (from && !Number.isNaN(new Date(from).getTime())) {
+        filters.push(`created_at=gte.${encodeURIComponent(new Date(from).toISOString())}`);
+      }
+      if (to && !Number.isNaN(new Date(to).getTime())) {
+        filters.push(`created_at=lte.${encodeURIComponent(new Date(to).toISOString())}`);
+      }
+      if (q) {
+        const safeQ = q.replace(/[*(),]/g, '');
+        filters.push(
+          `or=(order_number.ilike.*${encodeURIComponent(safeQ)}*,customer_name.ilike.*${encodeURIComponent(safeQ)}*,customer_email.ilike.*${encodeURIComponent(safeQ)}*,customer_phone.ilike.*${encodeURIComponent(safeQ)}*)`,
+        );
+      }
+
+      const query = [
+        ...filters,
+        'select=payload',
+        'order=updated_at.desc',
+        `limit=${limit}`,
+        `offset=${offset}`,
+      ].join('&');
+
+      const supaRes = await supabaseAdminFetch(env, `orders?${query}`, {
+        method: 'GET',
+        headers: { Prefer: 'count=exact' },
+      });
       if (supaRes && supaRes.ok) {
         const rows = (await supaRes.json()) as { payload?: Record<string, unknown> }[];
+        const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
         const orders = rows
           .map((r) => (r.payload ? stripSensitiveOrderFields(r.payload) : null))
           .filter((p): p is Record<string, unknown> => Boolean(p));
-        return jsonResponse({ orders, source: 'supabase' });
+        return jsonResponse({
+          orders,
+          pagination: buildPaginationMeta(page, limit, total),
+          source: 'supabase',
+        });
       }
     }
 
+    let list = runtimeState.orders;
+    if (status && VALID_FULFILLMENT_STATUSES.has(status as FulfillmentStatusValue)) {
+      list = list.filter((o) => String(o.fulfillmentStatus || 'pending') === status);
+    }
+    if (paymentStatus && VALID_PAYMENT_STATUSES.has(paymentStatus as PaymentStatusValue)) {
+      list = list.filter((o) => String(o.paymentStatus || 'pending') === paymentStatus);
+    }
+    if (q) {
+      const qLower = q.toLowerCase();
+      list = list.filter((o) => {
+        const c = (o.customer || {}) as Record<string, unknown>;
+        return (
+          String(o.orderNumber || '').toLowerCase().includes(qLower) ||
+          String(c.fullName || '').toLowerCase().includes(qLower) ||
+          String(c.email || '').toLowerCase().includes(qLower) ||
+          String(c.phone || '').toLowerCase().includes(qLower)
+        );
+      });
+    }
+
     return jsonResponse({
-      orders: runtimeState.orders.map(stripSensitiveOrderFields),
+      orders: list.slice(offset, offset + limit).map(stripSensitiveOrderFields),
+      pagination: buildPaginationMeta(page, limit, list.length),
       source: 'worker-memory',
     });
   }
 
-  // 5. Admin update order fulfillment / tracking / payment status (with audit log & notifications)
+  // 4b. Admin Bulk Fulfillment Status Update (`orders:manage`)
+  if (pathname === '/api/admin/orders/bulk-status' && request.method === 'POST') {
+    const guard = await requireAdmin(request, env, 'orders:manage');
+    if (!guard.authorized) return guard.response;
+
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const parsed = await parseJsonBody<{ orderNumbers?: unknown; fulfillmentStatus?: unknown }>(
+      request,
+    );
+    if (!parsed.ok) return parsed.response;
+
+    const targetStatus =
+      typeof parsed.data.fulfillmentStatus === 'string' ? parsed.data.fulfillmentStatus.trim() : '';
+    if (!VALID_FULFILLMENT_STATUSES.has(targetStatus as FulfillmentStatusValue)) {
+      return jsonError('Invalid fulfillment status.', 400, 'INVALID_FULFILLMENT_STATUS');
+    }
+
+    const orderNumbers = Array.from(
+      new Set(
+        (Array.isArray(parsed.data.orderNumbers) ? parsed.data.orderNumbers : [])
+          .filter((n): n is string => typeof n === 'string' && n.trim().length > 0)
+          .map((n) => n.trim().slice(0, 60)),
+      ),
+    ).slice(0, 50);
+
+    if (orderNumbers.length === 0) {
+      return jsonError('Select at least one order.', 400, 'EMPTY_ORDER_NUMBERS');
+    }
+
+    let updatedCount = 0;
+    for (const orderNumber of orderNumbers) {
+      const existing = await findOrderByNumber(env, orderNumber);
+      if (!existing) continue;
+      const prevStatus = String(existing.fulfillmentStatus || 'pending');
+      if (prevStatus === targetStatus) continue;
+
+      const updated: Record<string, unknown> = {
+        ...existing,
+        fulfillmentStatus: targetStatus,
+        updatedAt: new Date().toISOString(),
+      };
+      upsertRuntimeOrder(updated);
+      await syncOrderToSupabase(env, updated);
+
+      if (targetStatus === 'cancelled' && prevStatus !== 'cancelled') {
+        await applyOrderStockDelta(
+          env,
+          existing.items,
+          1,
+          'Order cancelled — stock restocked',
+          orderNumber,
+          { id: guard.actor.id, role: guard.actor.role },
+        );
+      }
+
+      await recordOrderEvent(env, {
+        orderNumber,
+        eventType: 'status_changed',
+        title: `Bulk status update: ${prevStatus} → ${targetStatus}`,
+        details: { from: prevStatus, to: targetStatus, bulk: true },
+        actorUserId: guard.actor.id,
+        actorRole: guard.actor.role,
+      });
+
+      const customerObj = (updated.customer || {}) as Record<string, unknown>;
+      const recipient = String(customerObj.email || '');
+      const customerName = String(customerObj.fullName || 'Customer');
+      if (recipient) {
+        if (targetStatus === 'shipped') {
+          await sendOrderNotification(env, 'order_shipped', recipient, {
+            orderNumber,
+            customerName,
+            totalINR: Number(updated.totalINR) || 0,
+            courierName: String(updated.courierName || ''),
+            trackingNumber: String(updated.trackingNumber || ''),
+          });
+        } else if (targetStatus === 'delivered') {
+          await sendOrderNotification(env, 'order_delivered', recipient, {
+            orderNumber,
+            customerName,
+            totalINR: Number(updated.totalINR) || 0,
+          });
+        } else if (targetStatus === 'cancelled') {
+          await sendOrderNotification(env, 'order_cancelled', recipient, {
+            orderNumber,
+            customerName,
+            totalINR: Number(updated.totalINR) || 0,
+          });
+        }
+      }
+
+      updatedCount += 1;
+    }
+
+    await recordAuditLog(env, {
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+      action: 'orders_bulk_status_updated',
+      entityType: 'order',
+      entityId: `bulk:${updatedCount}`,
+      changes: { targetStatus, updatedCount, orderNumbers: orderNumbers.slice(0, 20) },
+    });
+
+    return jsonResponse({ ok: true, updatedCount, fulfillmentStatus: targetStatus });
+  }
+
+  // 4c. Admin Order Details: Timeline Events + Internal Notes + Refunds (`orders:manage`)
+  if (
+    pathname.startsWith('/api/admin/orders/') &&
+    pathname.endsWith('/details') &&
+    request.method === 'GET'
+  ) {
+    const guard = await requireAdmin(request, env, 'orders:manage');
+    if (!guard.authorized) return guard.response;
+
+    const orderNumber = decodeURIComponent(
+      pathname.slice('/api/admin/orders/'.length, -'/details'.length),
+    ).trim();
+    if (!orderNumber) {
+      return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
+    }
+
+    const order = await findOrderByNumber(env, orderNumber);
+    if (!order) {
+      return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    }
+
+    let events = runtimeState.orderEvents.filter((e) => e.orderNumber === orderNumber);
+    let notes = runtimeState.orderNotes.filter((n) => n.orderNumber === orderNumber);
+    let refunds = runtimeState.orderRefunds.filter((r) => r.orderNumber === orderNumber);
+
+    if (isSupabaseConfigured(env)) {
+      const [evRes, noteRes, refRes] = await Promise.all([
+        supabaseAdminFetch(
+          env,
+          `order_events?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=created_at.desc&limit=100`,
+          { method: 'GET' },
+        ),
+        supabaseAdminFetch(
+          env,
+          `order_notes?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=created_at.desc&limit=100`,
+          { method: 'GET' },
+        ),
+        supabaseAdminFetch(
+          env,
+          `order_refunds?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=created_at.desc&limit=50`,
+          { method: 'GET' },
+        ),
+      ]);
+
+      if (evRes && evRes.ok) {
+        const rows = (await evRes.json()) as Record<string, unknown>[];
+        events = rows.map((r) => ({
+          id: String(r.id),
+          orderNumber: String(r.order_number),
+          eventType: String(r.event_type),
+          title: String(r.title),
+          details: (r.details || {}) as Record<string, unknown>,
+          actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+          actorRole: String(r.actor_role || 'system'),
+          createdAt: String(r.created_at),
+        }));
+      }
+      if (noteRes && noteRes.ok) {
+        const rows = (await noteRes.json()) as Record<string, unknown>[];
+        notes = rows.map((r) => ({
+          id: String(r.id),
+          orderNumber: String(r.order_number),
+          note: String(r.note),
+          actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+          actorEmail: r.actor_email ? String(r.actor_email) : null,
+          createdAt: String(r.created_at),
+        }));
+      }
+      if (refRes && refRes.ok) {
+        const rows = (await refRes.json()) as Record<string, unknown>[];
+        refunds = rows.map((r) => ({
+          id: String(r.id),
+          orderNumber: String(r.order_number),
+          provider: String(r.provider),
+          gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
+          amountINR: Number(r.amount_inr) || 0,
+          reason: String(r.reason || ''),
+          status: (r.status as OrderRefundRecord['status']) || 'processed',
+          actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+          createdAt: String(r.created_at),
+        }));
+      }
+    }
+
+    return jsonResponse({
+      ok: true,
+      order: stripSensitiveOrderFields(order),
+      events,
+      notes,
+      refunds,
+    });
+  }
+
+  // 4d. Admin Add Internal Order Note (`orders:manage`)
+  if (
+    pathname.startsWith('/api/admin/orders/') &&
+    pathname.endsWith('/notes') &&
+    request.method === 'POST'
+  ) {
+    const guard = await requireAdmin(request, env, 'orders:manage');
+    if (!guard.authorized) return guard.response;
+
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const orderNumber = decodeURIComponent(
+      pathname.slice('/api/admin/orders/'.length, -'/notes'.length),
+    ).trim();
+    if (!orderNumber) {
+      return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
+    }
+
+    const parsed = await parseJsonBody<{ note?: unknown }>(request);
+    if (!parsed.ok) return parsed.response;
+
+    const noteText = typeof parsed.data.note === 'string' ? parsed.data.note.trim().slice(0, 1500) : '';
+    if (noteText.length < 2) {
+      return jsonError('Note must be at least 2 characters.', 400, 'INVALID_NOTE');
+    }
+
+    const order = await findOrderByNumber(env, orderNumber);
+    if (!order) {
+      return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    }
+
+    const now = new Date().toISOString();
+    const record: OrderInternalNote = {
+      id: `note_${Date.now()}_${randomHex(3)}`,
+      orderNumber,
+      note: noteText,
+      actorUserId: guard.actor.id,
+      actorEmail: guard.actor.email,
+      createdAt: now,
+    };
+
+    runtimeState.orderNotes.unshift(record);
+    const isUuid =
+      typeof guard.actor.id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.actor.id);
+
+    await supabaseAdminFetch(env, 'order_notes', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        order_number: orderNumber,
+        note: noteText,
+        ...(isUuid ? { actor_user_id: guard.actor.id } : {}),
+        actor_email: guard.actor.email || null,
+        created_at: now,
+      }),
+    });
+
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'internal_note_added',
+      title: 'Internal note added',
+      details: { preview: noteText.slice(0, 120) },
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+    });
+
+    await recordAuditLog(env, {
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+      action: 'order_note_added',
+      entityType: 'order',
+      entityId: orderNumber,
+      changes: { noteLength: noteText.length },
+    });
+
+    return jsonResponse({ ok: true, note: record }, 201);
+  }
+
+  // 4e. Admin Live Gateway Refund (`payments:manage`) — NEVER simulates gateway refunds
+  if (
+    pathname.startsWith('/api/admin/orders/') &&
+    pathname.endsWith('/refund') &&
+    request.method === 'POST'
+  ) {
+    const guard = await requireAdmin(request, env, 'payments:manage');
+    if (!guard.authorized) return guard.response;
+
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const orderNumber = decodeURIComponent(
+      pathname.slice('/api/admin/orders/'.length, -'/refund'.length),
+    ).trim();
+    if (!orderNumber) {
+      return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
+    }
+
+    const parsed = await parseJsonBody<{
+      amountINR?: unknown;
+      reason?: unknown;
+      restock?: unknown;
+    }>(request);
+    if (!parsed.ok) return parsed.response;
+
+    const existing = await findOrderByNumber(env, orderNumber);
+    if (!existing) {
+      return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    }
+
+    if (String(existing.paymentStatus || '') === 'refunded') {
+      return jsonError('This order has already been marked refunded.', 409, 'ALREADY_REFUNDED');
+    }
+
+    const orderTotal = Number(existing.totalINR) || 0;
+    const requestedAmount =
+      parsed.data.amountINR !== undefined && parsed.data.amountINR !== null
+        ? Number(parsed.data.amountINR)
+        : orderTotal;
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0 || requestedAmount > orderTotal) {
+      return jsonError(
+        `Refund amount must be between ₹1 and ₹${orderTotal.toLocaleString('en-IN')}.`,
+        400,
+        'INVALID_REFUND_AMOUNT',
+      );
+    }
+
+    const reason =
+      typeof parsed.data.reason === 'string' && parsed.data.reason.trim().length >= 3
+        ? parsed.data.reason.trim().slice(0, 300)
+        : '';
+    if (!reason) {
+      return jsonError('Refund reason is required (minimum 3 characters).', 400, 'REASON_REQUIRED');
+    }
+
+    const provider = String(existing.paymentProvider || existing.paymentMethod || 'cod').toLowerCase();
+    const gatewayPaymentId = String(existing.gatewayPaymentId || existing.transactionRef || '').trim();
+    const gatewayOrderId = String(existing.gatewayOrderId || orderNumber).trim();
+    const amountSubunits = Math.round(requestedAmount * 100);
+    let gatewayRefundId: string | null = null;
+
+    if (provider === 'razorpay') {
+      const keyId = env.RAZORPAY_KEY_ID?.trim();
+      const keySecret = env.RAZORPAY_KEY_SECRET?.trim();
+      if (!keyId || !keySecret) {
+        return jsonError(
+          'Razorpay credentials are not configured on the server; cannot execute live refund.',
+          503,
+          'GATEWAY_NOT_CONFIGURED',
+        );
+      }
+      if (!gatewayPaymentId) {
+        return jsonError(
+          'No verified Razorpay payment ID is linked to this order.',
+          400,
+          'MISSING_PAYMENT_ID',
+        );
+      }
+      const res = await fetch(
+        `https://api.razorpay.com/v1/payments/${encodeURIComponent(gatewayPaymentId)}/refund`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            amount: amountSubunits,
+            notes: { order_number: orderNumber, reason },
+          }),
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        id?: string;
+        error?: { description?: string };
+      };
+      if (!res.ok || !data.id) {
+        return jsonError(
+          data.error?.description || 'Razorpay refund request failed.',
+          502,
+          'RAZORPAY_REFUND_FAILED',
+        );
+      }
+      gatewayRefundId = data.id;
+    } else if (provider === 'stripe') {
+      const stripeSecret = env.STRIPE_SECRET_KEY?.trim();
+      if (!stripeSecret) {
+        return jsonError(
+          'Stripe secret key is not configured on the server; cannot execute live refund.',
+          503,
+          'GATEWAY_NOT_CONFIGURED',
+        );
+      }
+      if (!gatewayPaymentId) {
+        return jsonError(
+          'No verified Stripe PaymentIntent ID is linked to this order.',
+          400,
+          'MISSING_PAYMENT_ID',
+        );
+      }
+      const form = new URLSearchParams({
+        payment_intent: gatewayPaymentId,
+        amount: String(amountSubunits),
+        'metadata[order_number]': orderNumber,
+        'metadata[reason]': reason,
+      });
+      const res = await fetch('https://api.stripe.com/v1/refunds', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${stripeSecret}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: form.toString(),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        id?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !data.id) {
+        return jsonError(
+          data.error?.message || 'Stripe refund request failed.',
+          502,
+          'STRIPE_REFUND_FAILED',
+        );
+      }
+      gatewayRefundId = data.id;
+    } else if (provider === 'cashfree') {
+      const cfId = env.CASHFREE_CLIENT_ID?.trim();
+      const cfSecret = env.CASHFREE_CLIENT_SECRET?.trim();
+      if (!cfId || !cfSecret) {
+        return jsonError(
+          'Cashfree credentials are not configured on the server; cannot execute live refund.',
+          503,
+          'GATEWAY_NOT_CONFIGURED',
+        );
+      }
+      const cfBase =
+        env.CASHFREE_ENV === 'production'
+          ? 'https://api.cashfree.com/pg/orders'
+          : 'https://sandbox.cashfree.com/pg/orders';
+      const refundId = `ref_${orderNumber}_${Date.now()}`.slice(0, 40);
+      const res = await fetch(`${cfBase}/${encodeURIComponent(gatewayOrderId)}/refunds`, {
+        method: 'POST',
+        headers: {
+          'x-client-id': cfId,
+          'x-client-secret': cfSecret,
+          'x-api-version': '2023-08-01',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          refund_amount: requestedAmount,
+          refund_id: refundId,
+          refund_note: reason,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        cf_refund_id?: string;
+        refund_id?: string;
+        message?: string;
+      };
+      if (!res.ok) {
+        return jsonError(
+          data.message || 'Cashfree refund request failed.',
+          502,
+          'CASHFREE_REFUND_FAILED',
+        );
+      }
+      gatewayRefundId = data.cf_refund_id || data.refund_id || refundId;
+    } else if (provider !== 'cod' && provider !== 'bank_transfer') {
+      return jsonError(
+        `Provider "${provider}" does not support automated refunds.`,
+        400,
+        'UNSUPPORTED_REFUND_PROVIDER',
+      );
+    }
+
+    const now = new Date().toISOString();
+    const refundRecord: OrderRefundRecord = {
+      id: `rfnd_${Date.now()}_${randomHex(3)}`,
+      orderNumber,
+      provider,
+      gatewayRefundId,
+      amountINR: requestedAmount,
+      reason,
+      status: 'processed',
+      actorUserId: guard.actor.id,
+      createdAt: now,
+    };
+    runtimeState.orderRefunds.unshift(refundRecord);
+
+    const isUuid =
+      typeof guard.actor.id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.actor.id);
+
+    await supabaseAdminFetch(env, 'order_refunds', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        order_number: orderNumber,
+        provider,
+        gateway_refund_id: gatewayRefundId,
+        amount_inr: requestedAmount,
+        reason,
+        status: 'processed',
+        ...(isUuid ? { actor_user_id: guard.actor.id } : {}),
+        created_at: now,
+      }),
+    });
+
+    const updatedOrder: Record<string, unknown> = {
+      ...existing,
+      paymentStatus: 'refunded',
+      updatedAt: now,
+    };
+    upsertRuntimeOrder(updatedOrder);
+    await syncOrderToSupabase(env, updatedOrder);
+
+    if (parsed.data.restock !== false && String(existing.fulfillmentStatus || '') !== 'cancelled') {
+      await applyOrderStockDelta(
+        env,
+        existing.items,
+        1,
+        `Order refunded (${reason.slice(0, 80)}) — stock restocked`,
+        orderNumber,
+        { id: guard.actor.id, role: guard.actor.role },
+      );
+    }
+
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'order_refunded',
+      title: `Refund processed (₹${requestedAmount.toLocaleString('en-IN')}) via ${provider.toUpperCase()}`,
+      details: { amountINR: requestedAmount, provider, gatewayRefundId, reason },
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+    });
+
+    await recordAuditLog(env, {
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+      action: 'order_refunded',
+      entityType: 'payment',
+      entityId: orderNumber,
+      changes: { provider, gatewayRefundId, amountINR: requestedAmount, reason },
+    });
+
+    const customerObj = (updatedOrder.customer || {}) as Record<string, unknown>;
+    const recipient = String(customerObj.email || '');
+    if (recipient) {
+      await sendOrderNotification(env, 'refund_update', recipient, {
+        orderNumber,
+        customerName: String(customerObj.fullName || 'Customer'),
+        totalINR: requestedAmount,
+      });
+    }
+
+    return jsonResponse({
+      ok: true,
+      refund: refundRecord,
+      order: stripSensitiveOrderFields(updatedOrder),
+    });
+  }
+
+  // 5. Admin update order fulfillment / tracking / payment status (with audit log, restock & notifications)
   if (
     pathname.startsWith('/api/admin/orders/') &&
     pathname.endsWith('/fulfillment') &&
@@ -1112,6 +1928,9 @@ export async function handleOrderRoutes(
   ) {
     const guard = await requireAdmin(request, env, 'orders:manage');
     if (!guard.authorized) return guard.response;
+
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
 
     const rawSegment = pathname.slice('/api/admin/orders/'.length, -'/fulfillment'.length);
     const orderNumber = decodeURIComponent(rawSegment).trim();
@@ -1171,6 +1990,35 @@ export async function handleOrderRoutes(
     upsertRuntimeOrder(updated);
     await syncOrderToSupabase(env, updated);
 
+    const becameCancelled = updated.fulfillmentStatus === 'cancelled' && prevFulfillment !== 'cancelled';
+    const becameRefunded = updated.paymentStatus === 'refunded' && prevPayment !== 'refunded';
+    if (becameCancelled || (becameRefunded && prevFulfillment !== 'cancelled')) {
+      await applyOrderStockDelta(
+        env,
+        existing.items,
+        1,
+        becameCancelled ? 'Order cancelled — stock restocked' : 'Order refunded — stock restocked',
+        orderNumber,
+        { id: guard.actor.id, role: guard.actor.role },
+      );
+    }
+
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'fulfillment_updated',
+      title: `Order updated (${String(updated.fulfillmentStatus || prevFulfillment)} / ${String(updated.paymentStatus || prevPayment)})`,
+      details: {
+        fromFulfillment: prevFulfillment,
+        toFulfillment: updated.fulfillmentStatus,
+        fromPayment: prevPayment,
+        toPayment: updated.paymentStatus,
+        courierName: updated.courierName || null,
+        trackingNumber: updated.trackingNumber || null,
+      },
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+    });
+
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
       actorRole: guard.actor.role,
@@ -1209,14 +2057,14 @@ export async function handleOrderRoutes(
           totalINR: Number(updated.totalINR) || 0,
         });
         notificationSent = res.sent;
-      } else if (updated.fulfillmentStatus === 'cancelled' && prevFulfillment !== 'cancelled') {
+      } else if (becameCancelled) {
         const res = await sendOrderNotification(env, 'order_cancelled', recipient, {
           orderNumber,
           customerName,
           totalINR: Number(updated.totalINR) || 0,
         });
         notificationSent = res.sent;
-      } else if (updated.paymentStatus === 'refunded' && prevPayment !== 'refunded') {
+      } else if (becameRefunded) {
         const res = await sendOrderNotification(env, 'refund_update', recipient, {
           orderNumber,
           customerName,
@@ -1233,24 +2081,65 @@ export async function handleOrderRoutes(
     });
   }
 
-  // 6. Admin Audit Logs viewer (`audit:read`)
+  // 6. Admin Audit Logs viewer with server-side pagination (`audit:read`)
   if (pathname === '/api/admin/audit-logs' && request.method === 'GET') {
     const guard = await requireAdmin(request, env, 'audit:read');
     if (!guard.authorized) return guard.response;
 
+    const url = new URL(request.url);
+    const { page, limit, offset, q } = parsePaginationParams(url, 30, 100);
+    const entityType = (url.searchParams.get('entityType') || '').trim().toLowerCase();
+
     if (isSupabaseConfigured(env)) {
-      const supaRes = await supabaseAdminFetch(
-        env,
-        'audit_logs?select=*&order=created_at.desc&limit=100',
-        { method: 'GET' },
-      );
+      const filters: string[] = [];
+      if (entityType) filters.push(`entity_type=eq.${encodeURIComponent(entityType)}`);
+      if (q) {
+        const safeQ = q.replace(/[*(),]/g, '');
+        filters.push(
+          `or=(action.ilike.*${encodeURIComponent(safeQ)}*,entity_id.ilike.*${encodeURIComponent(safeQ)}*)`,
+        );
+      }
+
+      const query = [
+        ...filters,
+        'select=*',
+        'order=created_at.desc',
+        `limit=${limit}`,
+        `offset=${offset}`,
+      ].join('&');
+
+      const supaRes = await supabaseAdminFetch(env, `audit_logs?${query}`, {
+        method: 'GET',
+        headers: { Prefer: 'count=exact' },
+      });
       if (supaRes && supaRes.ok) {
-        const rows = await supaRes.json();
-        return jsonResponse({ logs: rows, source: 'supabase' });
+        const rows = (await supaRes.json()) as Record<string, unknown>[];
+        const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
+        return jsonResponse({
+          logs: rows,
+          pagination: buildPaginationMeta(page, limit, total),
+          source: 'supabase',
+        });
       }
     }
 
-    return jsonResponse({ logs: runtimeState.auditLogs, source: 'worker-memory' });
+    let logs = runtimeState.auditLogs;
+    if (entityType) logs = logs.filter((l) => l.entityType === entityType);
+    if (q) {
+      const qLower = q.toLowerCase();
+      logs = logs.filter(
+        (l) =>
+          l.action.toLowerCase().includes(qLower) ||
+          l.entityId.toLowerCase().includes(qLower) ||
+          l.entityType.toLowerCase().includes(qLower),
+      );
+    }
+
+    return jsonResponse({
+      logs: logs.slice(offset, offset + limit),
+      pagination: buildPaginationMeta(page, limit, logs.length),
+      source: 'worker-memory',
+    });
   }
 
   return null;

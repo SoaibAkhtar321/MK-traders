@@ -24,6 +24,10 @@ import { TactileButton } from '../components/MotionPrimitives';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
 import {
+  TurnstileWidget,
+  isTurnstileClientConfigured,
+} from '../components/TurnstileWidget';
+import {
   BUSINESS_CONFIG,
   INDIAN_STATES,
   INTERNATIONAL_COUNTRIES,
@@ -100,6 +104,8 @@ export function CheckoutPage() {
     Boolean(checkoutDraft?.customer.companyName || checkoutDraft?.customer.gstOrTaxId),
   );
   const [saveAddressForFuture, setSaveAddressForFuture] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   const [customer, setCustomer] = useState<CustomerAddress>(() => {
     const base = checkoutDraft?.customer;
@@ -464,6 +470,11 @@ export function CheckoutPage() {
       return;
     }
 
+    if (!isAuthenticated && isTurnstileClientConfigured() && !turnstileToken) {
+      setSubmitError('Please complete the human verification challenge before placing your guest order.');
+      return;
+    }
+
     setIsSubmitting(true);
     const res = await createGuestOrder(
       {
@@ -480,6 +491,7 @@ export function CheckoutPage() {
         paymentMethod: isIndia ? 'cod' : 'bank_transfer',
         promoCode: promoCode || null,
         orderNotes,
+        turnstileToken: !isAuthenticated ? turnstileToken : undefined,
       },
       idempotencyKeyRef.current,
       accessToken,
@@ -487,6 +499,7 @@ export function CheckoutPage() {
     setIsSubmitting(false);
 
     if (!res.ok) {
+      if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
       if (res.fieldErrors) {
         setErrors(res.fieldErrors);
         const step1Fields = ['fullName', 'phone', 'email'];
@@ -1279,6 +1292,14 @@ export function CheckoutPage() {
                     className="w-full px-3.5 py-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB8] text-sm focus:bg-white focus:border-[#173F32] focus:outline-none"
                   />
                 </div>
+
+                {!isAuthenticated && (
+                  <TurnstileWidget
+                    action="guest_checkout"
+                    resetKey={turnstileResetKey}
+                    onToken={setTurnstileToken}
+                  />
+                )}
 
                 <div className="pt-4 border-t border-[#DED6C6] hidden md:flex items-center justify-between gap-3">
                   <button

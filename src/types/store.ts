@@ -103,6 +103,9 @@ export interface Product {
   };
   seoTitle: string;
   seoDescription: string;
+  canonicalUrl?: string;
+  ogImage?: string;
+  faqEntries?: { question: string; answer: string }[];
 }
 
 export interface CategoryInfo {
@@ -119,6 +122,9 @@ export interface CategoryInfo {
   exportFormats: string;
   seoTitle: string;
   seoDescription: string;
+  canonicalUrl?: string;
+  ogImage?: string;
+  faqEntries?: { question: string; answer: string }[];
   seoContentHeading: string;
   seoContentBody: string[];
 }
@@ -242,6 +248,7 @@ export type PaymentStatus =
   | 'sandbox_paid'
   | 'pending'
   | 'failed'
+  | 'abandoned'
   | 'refunded';
 
 export type PaymentProviderId = 'cod' | 'razorpay' | 'stripe' | 'cashfree' | 'sandbox' | 'bank_transfer';
@@ -367,3 +374,155 @@ export interface BusinessSettings {
     youtube?: string;
   };
 }
+
+export interface PaginationMeta {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface AdminAnalyticsPayload {
+  timezone: 'Asia/Kolkata';
+  granularity: 'day' | 'week' | 'month';
+  from: string;
+  to: string;
+  source: 'supabase' | 'worker-memory';
+  kpis: {
+    revenueINR: number;
+    ordersCount: number;
+    aovINR: number;
+    newCustomers: number;
+    refundsCount: number;
+    refundsINR: number;
+    codOrders: number;
+    codRevenueINR: number;
+    prepaidOrders: number;
+    prepaidRevenueINR: number;
+  };
+  previousKpis: {
+    revenueINR: number;
+    ordersCount: number;
+    aovINR: number;
+    newCustomers: number;
+    refundsINR: number;
+  };
+  series: Array<{ bucket_date: string; revenue_inr: number; orders_count: number }>;
+  byCategory: Array<{
+    category_slug: string;
+    category_name: string;
+    revenue_inr: number;
+    units_sold: number;
+  }>;
+  topProducts: Array<{
+    product_id: string;
+    product_name: string;
+    revenue_inr: number;
+    units_sold: number;
+  }>;
+  byStatus: Array<{ status: string; count: number; total_inr: number }>;
+  byPaymentMethod: Array<{ method: string; orders_count: number; revenue_inr: number }>;
+  lowStock: Array<{
+    product_id: string;
+    name: string;
+    category_slug: string;
+    stock_quantity: number;
+    low_stock_threshold: number;
+    availability: string;
+  }>;
+}
+
+export interface StockMovementRecord {
+  id: string;
+  productId: string;
+  variantId?: string | null;
+  sku?: string | null;
+  delta: number;
+  previousQty: number | null;
+  newQty: number | null;
+  reason: string;
+  referenceId?: string | null;
+  actorUserId?: string | null;
+  actorRole: string;
+  createdAt: string;
+}
+
+export interface OrderTimelineEvent {
+  id: string;
+  orderNumber: string;
+  eventType: string;
+  title: string;
+  details: Record<string, unknown>;
+  actorUserId?: string | null;
+  actorRole: string;
+  createdAt: string;
+}
+
+export interface OrderInternalNote {
+  id: string;
+  orderNumber: string;
+  note: string;
+  actorUserId?: string | null;
+  actorEmail?: string | null;
+  createdAt: string;
+}
+
+export interface OrderRefundRecord {
+  id: string;
+  orderNumber: string;
+  provider: string;
+  gatewayRefundId?: string | null;
+  amountINR: number;
+  reason: string;
+  status: 'pending' | 'processed' | 'failed';
+  actorUserId?: string | null;
+  createdAt: string;
+}
+
+export interface PaymentSetupChecklist {
+  environment: string;
+  mode: 'live' | 'sandbox';
+  activeProvider: string;
+  checks: {
+    supabaseConfigured: boolean;
+    sessionSecretConfigured: boolean;
+    turnstileConfigured: boolean;
+    emailConfigured: boolean;
+    cronReconcileConfigured: boolean;
+    razorpayKeyId: boolean;
+    razorpayKeySecret: boolean;
+    razorpayWebhookSecret: boolean;
+    stripePublishableKey: boolean;
+    stripeSecretKey: boolean;
+    stripeWebhookSecret: boolean;
+    cashfreeClientId: boolean;
+    cashfreeClientSecret: boolean;
+    cashfreeWebhookSecret: boolean;
+    cashfreeProductionMode: boolean;
+  };
+}
+
+export interface PaymentReconcileResult {
+  checkedCount: number;
+  confirmedPaidCount: number;
+  markedAbandonedCount: number;
+  releasedReservationsCount: number;
+  errors: string[];
+  ranAt: string;
+}
+
+export interface ProductReviewRecord {
+  id: string;
+  productId: string;
+  orderNumber?: string;
+  reviewerName: string;
+  rating: number;
+  title: string;
+  body: string;
+  verifiedPurchase: boolean;
+  status: 'pending' | 'approved' | 'rejected';
+  moderationNote?: string | null;
+  createdAt: string;
+}
+
+

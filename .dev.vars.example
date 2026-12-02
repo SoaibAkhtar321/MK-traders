@@ -1,19 +1,28 @@
 # =============================================================================
 # MK TRADERS — LOCAL CLOUDFLARE WORKER SECRETS (.dev.vars.example)
 # =============================================================================
-# Copy this file to `.dev.vars` for local Cloudflare Vite / Wrangler development.
+# Copy this file to `.dev.vars` for local Wrangler / OpenNext development.
 # `.dev.vars` is gitignored — NEVER commit real credentials to version control.
-# In production, set these using `wrangler secret put <NAME> --env production`
-# or the Cloudflare Dashboard (Workers & Pages -> mk-traders -> Settings -> Variables and Secrets).
+# In production, set these using `wrangler secret put <NAME>` or the Cloudflare
+# Dashboard (Workers & Pages -> mk-traders -> Settings -> Variables and Secrets).
 # =============================================================================
 
-# Admin Panel login password (min 6 chars). If empty, /admin shows first-time setup.
-ADMIN_PASSCODE=""
+# Cryptographic signing secret (REQUIRED in production, min 32 random chars)
+SESSION_SECRET=""
 
-# Supabase PostgreSQL + Auth (server-only)
+# Supabase PostgreSQL + Auth (server-only; admin roles live in public.user_roles)
 SUPABASE_URL=""
 SUPABASE_ANON_KEY=""
 SUPABASE_SERVICE_ROLE_KEY=""
+
+# Cloudflare Turnstile bot protection (REQUIRED in production)
+TURNSTILE_SECRET_KEY=""
+
+# Optional: enforce Supabase TOTP MFA (AAL2) for /api/admin/* (default true in production)
+REQUIRE_ADMIN_MFA=""
+
+# Optional: shared secret for scheduled payment reconciliation jobs
+CRON_SECRET=""
 
 # Cloudflare R2 optional custom CDN base URL (if unset, Worker serves /api/media/<key>)
 R2_PUBLIC_BASE_URL=""

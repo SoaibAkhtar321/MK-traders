@@ -1,10 +1,30 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { Check, Copy, CreditCard, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  CreditCard,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
-import { patchAdminGatewaySettings } from '../../services/paymentGateway';
-import { PaymentGatewayPublicConfig, PaymentMethodId } from '../../types/store';
+import {
+  fetchAdminPaymentChecklist,
+  patchAdminGatewaySettings,
+  triggerAdminPaymentReconcile,
+} from '../../services/paymentGateway';
+import {
+  PaymentGatewayPublicConfig,
+  PaymentMethodId,
+  PaymentReconcileResult,
+  PaymentSetupChecklist,
+} from '../../types/store';
 
 interface AdminPaymentsTabProps {
   adminToken: string;
@@ -34,10 +54,19 @@ export function AdminPaymentsTab({
   const [saving, setSaving] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [origin, setOrigin] = useState('');
+  const [checklist, setChecklist] = useState<PaymentSetupChecklist | null>(null);
+  const [reconciling, setReconciling] = useState(false);
+  const [lastReconcile, setLastReconcile] = useState<PaymentReconcileResult | null>(null);
+
+  const loadChecklist = useCallback(async () => {
+    const res = await fetchAdminPaymentChecklist(adminToken);
+    if (res) setChecklist(res);
+  }, [adminToken]);
 
   useEffect(() => {
     setOrigin(window.location.origin);
-  }, []);
+    void loadChecklist();
+  }, [loadChecklist]);
 
   const handleToggleMethod = async (methodId: PaymentMethodId) => {
     const nextMethods = {
@@ -71,6 +100,24 @@ export function AdminPaymentsTab({
     }
     setCopiedKey(label);
     setTimeout(() => setCopiedKey(null), 1800);
+  };
+
+  const handleRunReconcile = async () => {
+    setReconciling(true);
+    const res = await triggerAdminPaymentReconcile(adminToken);
+    setReconciling(false);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    setLastReconcile(res.result);
+    showToast(
+      `Reconciled ${res.result.checkedCount} pending order(s): ${res.result.confirmedPaidCount} confirmed, ${res.result.markedAbandonedCount} closed, ${res.result.releasedReservationsCount} stock holds released.`,
+    );
+  };
+
+  const handleFullRefresh = async () => {
+    await Promise.all([onRefresh(), loadChecklist()]);
   };
 
   const providerCards = [
@@ -117,8 +164,43 @@ export function AdminPaymentsTab({
     },
   ];
 
+  const checklistItems = checklist
+    ? [
+        { group: 'Core Platform', label: 'Supabase Database & Auth', ok: checklist.checks.supabaseConfigured },
+        { group: 'Core Platform', label: 'SESSION_SECRET (>= 32 chars)', ok: checklist.checks.sessionSecretConfigured },
+        { group: 'Core Platform', label: 'Cloudflare Turnstile Secret', ok: checklist.checks.turnstileConfigured },
+        { group: 'Core Platform', label: 'Resend Transactional Email', ok: checklist.checks.emailConfigured },
+        { group: 'Core Platform', label: '15-min Cron Reconcile Trigger', ok: checklist.checks.cronReconcileConfigured },
+        { group: 'Razorpay', label: 'RAZORPAY_KEY_ID', ok: checklist.checks.razorpayKeyId },
+        { group: 'Razorpay', label: 'RAZORPAY_KEY_SECRET', ok: checklist.checks.razorpayKeySecret },
+        { group: 'Razorpay', label: 'RAZORPAY_WEBHOOK_SECRET', ok: checklist.checks.razorpayWebhookSecret },
+        { group: 'Stripe', label: 'STRIPE_PUBLISHABLE_KEY', ok: checklist.checks.stripePublishableKey },
+        { group: 'Stripe', label: 'STRIPE_SECRET_KEY', ok: checklist.checks.stripeSecretKey },
+        { group: 'Stripe', label: 'STRIPE_WEBHOOK_SECRET', ok: checklist.checks.stripeWebhookSecret },
+        { group: 'Cashfree', label: 'CASHFREE_CLIENT_ID', ok: checklist.checks.cashfreeClientId },
+        { group: 'Cashfree', label: 'CASHFREE_CLIENT_SECRET', ok: checklist.checks.cashfreeClientSecret },
+        { group: 'Cashfree', label: 'CASHFREE_WEBHOOK_SECRET', ok: checklist.checks.cashfreeWebhookSecret },
+        { group: 'Cashfree', label: 'CASHFREE_ENV=production', ok: checklist.checks.cashfreeProductionMode },
+      ]
+    : [];
+
   return (
     <div className="space-y-6">
+      {/* Test-Mode / Sandbox Banner when live keys are not active */}
+      {gatewayConfig.mode !== 'live' && (
+        <div className="rounded-xl border border-[#C4A46A] bg-[#FAF2E1] px-4 py-3.5 flex items-start gap-3 text-xs text-[#4E3611]">
+          <AlertTriangle className="w-4 h-4 text-[#8A5A12] shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold text-[#141914]">
+              Test / Setup Mode Active — Live Online Payment Keys Not Configured
+            </p>
+            <p className="mt-0.5 leading-relaxed">
+              No live Razorpay, Stripe, or Cashfree secret pair is active on the server. Shoppers can still place Cash on Delivery and Bank Transfer orders, while online UPI/Card orders cannot be marked paid until live gateway credentials and webhooks are configured.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Status Banner */}
       <div className="bg-white rounded-xl border border-[#DFD7C8] p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-start gap-3">
@@ -137,24 +219,113 @@ export function AdminPaymentsTab({
               >
                 {gatewayConfig.mode === 'live'
                   ? `Live: ${gatewayConfig.activeProvider}`
-                  : 'Online Gateway Pending'}
+                  : 'Test / Setup Mode'}
               </span>
             </div>
             <p className="text-xs text-[#2E352D] mt-1 max-w-2xl leading-relaxed">
-              Backend routes for order creation (<code>/api/payments/create-order</code>), cryptographic signature verification (<code>/api/payments/verify</code>), and signed webhooks are ready. Until live Razorpay, Stripe, or Cashfree keys are configured in Cloudflare secrets, online payments show as setup pending and unpaid orders are never marked paid.
+              Orders are never marked paid from client callbacks alone. Every online payment requires cryptographic server verification or a signed, idempotent provider webhook, backed by a 15-minute Cloudflare Cron reconciliation job.
             </p>
           </div>
         </div>
 
         <button
           type="button"
-          onClick={onRefresh}
+          onClick={handleFullRefresh}
           disabled={refreshing}
           className="h-9 px-3.5 rounded-lg border border-[#CFC6B4] bg-white hover:border-[#173F32] text-xs font-bold text-[#141914] inline-flex items-center gap-1.5 cursor-pointer"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
           <span>{refreshing ? 'Checking...' : 'Re-Check Server Keys'}</span>
         </button>
+      </div>
+
+      {/* Payments Setup Checklist (Booleans Only — Never Exposes Secret Values) & Reconcile Job */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-8 bg-white rounded-xl border border-[#DFD7C8] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#EFEAE0]">
+            <div>
+              <h3 className="text-sm font-bold text-[#141914]">
+                Server Secrets &amp; Webhooks Setup Checklist
+              </h3>
+              <p className="text-[11.5px] text-[#2E352D]">
+                Boolean readiness status read directly from Worker environment bindings (secret values are never exposed).
+              </p>
+            </div>
+            {checklist && (
+              <span className="px-2 py-0.5 rounded bg-[#F8F6F1] border border-[#D4CBB9] text-[11px] font-bold uppercase text-[#141914]">
+                Env: {checklist.environment}
+              </span>
+            )}
+          </div>
+
+          {checklistItems.length === 0 ? (
+            <p className="text-xs text-[#2E352D]">Loading setup checklist...</p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+              {checklistItems.map((item) => (
+                <div
+                  key={item.label}
+                  className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 ${
+                    item.ok
+                      ? 'bg-[#EDF3EF]/65 border-[#173F32]/25'
+                      : 'bg-[#FAF8F4] border-[#E6E0D4]'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-bold uppercase tracking-wider text-[#454D43]">
+                      {item.group}
+                    </p>
+                    <p className="font-semibold text-[#141914] truncate">{item.label}</p>
+                  </div>
+                  {item.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-[#173F32] shrink-0" />
+                  ) : (
+                    <XCircle className="w-4 h-4 text-[#8F2420]/70 shrink-0" />
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Reconciliation Job Control */}
+        <div className="lg:col-span-4 bg-white rounded-xl border border-[#DFD7C8] p-5 flex flex-col justify-between gap-4">
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2 pb-2 border-b border-[#EFEAE0]">
+              <Clock className="w-4 h-4 text-[#173F32]" />
+              <h3 className="text-sm font-bold text-[#141914]">Pending Payment Reconciler</h3>
+            </div>
+            <p className="text-xs text-[#2E352D] leading-relaxed">
+              Cloudflare Cron runs every 15 minutes to check stuck pending online orders (&gt;15 min old) against Razorpay/Stripe/Cashfree, confirm captured payments, mark failed/abandoned sessions (&gt;60 min), and release expired stock holds.
+            </p>
+
+            {lastReconcile && (
+              <div className="p-3 rounded-lg bg-[#FAF8F4] border border-[#E6E0D4] text-[11.5px] space-y-1 tabular-nums">
+                <p className="font-bold text-[#141914]">
+                  Last Run: {new Date(lastReconcile.ranAt).toLocaleTimeString()}
+                </p>
+                <p className="text-[#2E352D]">
+                  Checked: <strong>{lastReconcile.checkedCount}</strong> · Confirmed Paid:{' '}
+                  <strong className="text-[#173F32]">{lastReconcile.confirmedPaidCount}</strong>
+                </p>
+                <p className="text-[#2E352D]">
+                  Failed/Abandoned: <strong>{lastReconcile.markedAbandonedCount}</strong> · Holds
+                  Released: <strong>{lastReconcile.releasedReservationsCount}</strong>
+                </p>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={reconciling}
+            onClick={handleRunReconcile}
+            className="w-full h-10 px-4 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#F0D89B] ${reconciling ? 'animate-spin' : ''}`} />
+            <span>{reconciling ? 'Reconciling Pending Orders...' : 'Run Reconciliation Now'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Supported Providers Grid */}
@@ -189,14 +360,14 @@ export function AdminPaymentsTab({
               <p className="text-[#2E352D]">
                 Webhook Secret:{' '}
                 <strong className="text-[#141914]">
-                  {p.webhookConfigured ? 'Configured' : 'Optional (Set for async updates)'}
+                  {p.webhookConfigured ? 'Configured' : 'Not Configured'}
                 </strong>
               </p>
             </div>
 
             <div className="space-y-1.5">
               <p className="text-[11px] font-bold uppercase tracking-wider text-[#173F32]">
-                Required Server Secrets (.env)
+                Required Server Secrets
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {p.envVars.map((envName) => (

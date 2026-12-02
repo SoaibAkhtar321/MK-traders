@@ -1,19 +1,61 @@
 import type { Metadata } from 'next';
 import { BUSINESS_CONFIG } from '../config/business';
 import { resolveMediaUrl } from './mediaUrl';
-import type { CategoryInfo, Product } from '../types/store';
+import type { BusinessSettings, CategoryInfo, Product } from '../types/store';
+import type { ProductReviewSummary } from './server/catalog';
 
 export interface BreadcrumbItem {
   name: string;
   path: string;
 }
 
+/**
+ * Returns true if a business detail field is empty or still contains a known placeholder
+ * (e.g. example.com, +91 00000 00000, [Insert ...], [Street Address ...]).
+ * Used across JSON-LD, sitemaps, and llms.txt to ensure placeholders are NEVER emitted.
+ */
+export function isPlaceholderBusinessValue(value?: string | null): boolean {
+  if (!value || typeof value !== 'string') return true;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.includes('example.com') ||
+    lower.includes('mktraders-example') ||
+    lower.includes('placeholder') ||
+    lower.includes('your-domain') ||
+    lower.includes('your-project') ||
+    lower.includes('[insert') ||
+    lower.includes('[street address') ||
+    lower.includes('to be updated')
+  ) {
+    return true;
+  }
+
+  // Catch placeholder phone/WhatsApp numbers made of repeated zeroes (e.g. +91 00000 00000)
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length >= 6 && /^(91)?0+$/.test(digits)) {
+    return true;
+  }
+
+  return false;
+}
+
+export function sanitizeBusinessValue(value?: string | null): string | undefined {
+  if (isPlaceholderBusinessValue(value)) return undefined;
+  return (value as string).trim();
+}
+
 export function getSiteUrl(): string {
-  const raw =
-    process.env.NEXT_PUBLIC_SITE_URL ||
-    process.env.APP_URL ||
-    'https://mktraders.in';
-  return raw.trim().replace(/\/+$/, '');
+  const candidates = [process.env.NEXT_PUBLIC_SITE_URL, process.env.APP_URL];
+  for (const raw of candidates) {
+    const trimmed = (raw || '').trim().replace(/\/+$/, '');
+    if (trimmed && /^https?:\/\//i.test(trimmed) && !isPlaceholderBusinessValue(trimmed)) {
+      return trimmed;
+    }
+  }
+  return 'https://mktraders.in';
 }
 
 export function toAbsoluteUrl(pathOrUrl: string): string {
@@ -27,6 +69,7 @@ export function buildPageMetadata({
   title,
   description,
   path,
+  canonicalUrl,
   image,
   type = 'website',
   noIndex = false,
@@ -34,11 +77,13 @@ export function buildPageMetadata({
   title: string;
   description: string;
   path: string;
+  canonicalUrl?: string;
   image?: string;
   type?: 'website' | 'article';
   noIndex?: boolean;
 }): Metadata {
-  const canonical = toAbsoluteUrl(path);
+  const safeCanonicalOverride = sanitizeBusinessValue(canonicalUrl);
+  const canonical = safeCanonicalOverride ? toAbsoluteUrl(safeCanonicalOverride) : toAbsoluteUrl(path);
   const resolvedImage = image ? toAbsoluteUrl(resolveMediaUrl(image)) : undefined;
 
   return {
@@ -84,23 +129,56 @@ export function buildPageMetadata({
   };
 }
 
-export function buildOrganizationJsonLd(): Record<string, unknown> {
+/**
+ * Generates Organization JSON-LD from live business settings.
+ * Strictly omits email, telephone, address, contactPoint, and sameAs whenever values
+ * are empty or still placeholders.
+ */
+export function buildOrganizationJsonLd(
+  settings?: Partial<BusinessSettings>,
+): Record<string, unknown> {
   const siteUrl = getSiteUrl();
+  const brandName = sanitizeBusinessValue(settings?.brandName) || BUSINESS_CONFIG.brandName;
+  const salesEmail = sanitizeBusinessValue(settings?.salesEmail);
+  const phoneNumber = sanitizeBusinessValue(settings?.phoneNumber);
+  const address = sanitizeBusinessValue(settings?.address);
+
+  const sameAs = [
+    sanitizeBusinessValue(settings?.socialLinks?.instagram),
+    sanitizeBusinessValue(settings?.socialLinks?.facebook),
+    sanitizeBusinessValue(settings?.socialLinks?.youtube),
+  ].filter((url): url is string => Boolean(url && /^https?:\/\//i.test(url)));
+
+  const contactPoint: Record<string, unknown> | undefined =
+    salesEmail || phoneNumber
+      ? {
+          '@type': 'ContactPoint',
+          ...(salesEmail ? { email: salesEmail } : {}),
+          ...(phoneNumber ? { telephone: phoneNumber } : {}),
+          contactType: 'sales',
+          areaServed: ['IN', 'US', 'GB', 'AE', 'SG', 'EU'],
+          availableLanguage: ['English', 'Hindi'],
+        }
+      : undefined;
+
   return {
     '@context': 'https://schema.org',
     '@type': 'Organization',
-    name: BUSINESS_CONFIG.brandName,
+    name: brandName,
     url: siteUrl,
     logo: toAbsoluteUrl('/assets/images/mk_traders_emblem_1796147041374.jpg'),
     description: BUSINESS_CONFIG.tagline,
-    contactPoint: {
-      '@type': 'ContactPoint',
-      email: BUSINESS_CONFIG.emailPlaceholder,
-      telephone: BUSINESS_CONFIG.phonePlaceholder,
-      contactType: 'sales',
-      areaServed: ['IN', 'US', 'GB', 'AE', 'SG', 'EU'],
-      availableLanguage: ['English', 'Hindi'],
-    },
+    ...(contactPoint ? { contactPoint } : {}),
+    ...(address
+      ? {
+          address: {
+            '@type': 'PostalAddress',
+            streetAddress: address,
+            addressCountry: 'IN',
+          },
+        }
+      : {}),
+    ...(sameAs.length > 0 ? { sameAs } : {}),
   };
 }
 
@@ -133,16 +211,30 @@ export function buildBreadcrumbJsonLd(items: BreadcrumbItem[]): Record<string, u
 }
 
 /**
- * Generates strictly truthful Schema.org Product JSON-LD using ONLY real catalog fields.
- * Never invents ratings, reviews, or fake stock counts.
+ * Generates strictly truthful Schema.org Product JSON-LD using ONLY real catalog fields
+ * and real approved verified-buyer reviews (never invents ratings or reviews).
  */
-export function buildProductJsonLd(product: Product): Record<string, unknown> {
+export function buildProductJsonLd(
+  product: Product,
+  reviewSummary?: ProductReviewSummary,
+): Record<string, unknown> {
   const prices = product.variants.map((v) => v.priceINR).filter((n) => Number.isFinite(n) && n > 0);
   const lowPrice = prices.length > 0 ? Math.min(...prices) : undefined;
   const highPrice = prices.length > 0 ? Math.max(...prices) : undefined;
   const firstSku = product.variants[0]?.sku || product.id;
-  const images = product.images.map((img) => toAbsoluteUrl(resolveMediaUrl(img.src)));
-  const productUrl = toAbsoluteUrl(`/product/${product.slug}`);
+
+  const rawImages = [
+    ...(product.ogImage ? [product.ogImage] : []),
+    ...product.images.map((img) => img.src),
+  ];
+  const images = Array.from(new Set(rawImages.filter(Boolean))).map((src) =>
+    toAbsoluteUrl(resolveMediaUrl(src)),
+  );
+
+  const safeCanonical = sanitizeBusinessValue(product.canonicalUrl);
+  const productUrl = safeCanonical
+    ? toAbsoluteUrl(safeCanonical)
+    : toAbsoluteUrl(`/product/${product.slug}`);
 
   const availability =
     product.availability === 'out_of_stock'
@@ -176,11 +268,16 @@ export function buildProductJsonLd(product: Product): Record<string, unknown> {
         }
       : undefined;
 
+  const hasApprovedReviews =
+    Boolean(reviewSummary) &&
+    (reviewSummary?.reviewCount || 0) > 0 &&
+    typeof reviewSummary?.averageRating === 'number';
+
   return {
     '@context': 'https://schema.org',
     '@type': 'Product',
     name: product.name,
-    description: product.shortSubtitle || product.description,
+    description: product.seoDescription || product.shortSubtitle || product.description,
     sku: firstSku,
     image: images,
     brand: {
@@ -190,6 +287,33 @@ export function buildProductJsonLd(product: Product): Record<string, unknown> {
     category: product.categoryName,
     url: productUrl,
     ...(offers ? { offers } : {}),
+    ...(hasApprovedReviews && reviewSummary
+      ? {
+          aggregateRating: {
+            '@type': 'AggregateRating',
+            ratingValue: reviewSummary.averageRating,
+            reviewCount: reviewSummary.reviewCount,
+            bestRating: 5,
+            worstRating: 1,
+          },
+          review: reviewSummary.reviews.slice(0, 5).map((rev) => ({
+            '@type': 'Review',
+            author: {
+              '@type': 'Person',
+              name: rev.reviewerName,
+            },
+            datePublished: rev.createdAt.slice(0, 10),
+            reviewRating: {
+              '@type': 'Rating',
+              ratingValue: rev.rating,
+              bestRating: 5,
+              worstRating: 1,
+            },
+            ...(rev.title ? { name: rev.title } : {}),
+            reviewBody: rev.body,
+          })),
+        }
+      : {}),
   };
 }
 
@@ -197,12 +321,17 @@ export function buildCollectionJsonLd(
   category: CategoryInfo,
   products: Product[],
 ): Record<string, unknown> {
+  const safeCanonical = sanitizeBusinessValue(category.canonicalUrl);
+  const url = safeCanonical
+    ? toAbsoluteUrl(safeCanonical)
+    : toAbsoluteUrl(`/category/${category.slug}`);
+
   return {
     '@context': 'https://schema.org',
     '@type': 'CollectionPage',
     name: `${category.name} | ${BUSINESS_CONFIG.brandName}`,
     description: category.seoDescription || category.tagline,
-    url: toAbsoluteUrl(`/category/${category.slug}`),
+    url,
     mainEntity: {
       '@type': 'ItemList',
       numberOfItems: products.length,
@@ -219,15 +348,16 @@ export function buildCollectionJsonLd(
 export function buildFaqJsonLd(
   faqs: Array<{ question: string; answer: string }>,
 ): Record<string, unknown> {
+  const validFaqs = faqs.filter((f) => f.question?.trim() && f.answer?.trim());
   return {
     '@context': 'https://schema.org',
     '@type': 'FAQPage',
-    mainEntity: faqs.map((faq) => ({
+    mainEntity: validFaqs.map((faq) => ({
       '@type': 'Question',
-      name: faq.question,
+      name: faq.question.trim(),
       acceptedAnswer: {
         '@type': 'Answer',
-        text: faq.answer,
+        text: faq.answer.trim(),
       },
     })),
   };

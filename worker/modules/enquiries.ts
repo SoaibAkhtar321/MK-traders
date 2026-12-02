@@ -1,8 +1,19 @@
 import { PRODUCTS } from '../../src/data/products';
 import type { Product } from '../../src/types/store';
 import { randomInt } from '../lib/crypto';
-import { isValidEmail, jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+import { assertProductionPersistence } from '../lib/env';
+import {
+  buildPaginationMeta,
+  isValidEmail,
+  jsonError,
+  jsonResponse,
+  parseContentRangeTotal,
+  parseJsonBody,
+  parsePaginationParams,
+} from '../lib/http';
+import { enforceRateLimit } from '../lib/rateLimit';
 import { isSupabaseConfigured, recordAuditLog, runtimeState, supabaseAdminFetch } from '../lib/state';
+import { verifyTurnstileToken } from '../lib/turnstile';
 import type { EnquiryStatusValue, Env } from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
 
@@ -100,7 +111,10 @@ export async function handleEnquiryRoutes(
 
   // 1. Public bulk / wholesale / export / product enquiry submission (strictly validated)
   if (pathname === '/api/enquiries' && request.method === 'POST') {
-    const parsed = await parseJsonBody<Record<string, unknown>>(request);
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 65_536);
     if (!parsed.ok) return parsed.response;
 
     const body = parsed.data;
@@ -121,6 +135,23 @@ export async function handleEnquiryRoutes(
     const email = String(body.email || nested.email || '')
       .trim()
       .slice(0, 160);
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'enquiry_submit',
+      limit: 8,
+      windowSeconds: 600,
+      identifier: email || normalizePhoneDigits(phone) || null,
+      identifierLimit: 5,
+    });
+    if (rateLimited) return rateLimited;
+
+    const turnstile = await verifyTurnstileToken(
+      request,
+      env,
+      body.turnstileToken ?? nested.turnstileToken,
+    );
+    if (!turnstile.ok) return turnstile.response;
+
     const company = String(body.company || nested.company || '')
       .trim()
       .slice(0, 140);
@@ -299,23 +330,50 @@ export async function handleEnquiryRoutes(
     );
   }
 
-  // 2. Admin list all enquiries (strictly protected by requireAdmin `enquiries:manage`)
+  // 2. Admin list enquiries with server-side pagination, search, and filters (`enquiries:manage`)
   if (pathname === '/api/admin/enquiries' && request.method === 'GET') {
     const guard = await requireAdmin(request, env, 'enquiries:manage');
     if (!guard.authorized) return guard.response;
 
+    const url = new URL(request.url);
+    const { page, limit, offset, q } = parsePaginationParams(url, 25, 100);
+    const status = (url.searchParams.get('status') || '').trim().toLowerCase();
+    const type = (url.searchParams.get('type') || '').trim().toLowerCase();
+
     if (isSupabaseConfigured(env)) {
-      const supaRes = await supabaseAdminFetch(
-        env,
-        'bulk_enquiries?select=payload,status,admin_notes,reference_id,created_at,updated_at&order=updated_at.desc&limit=250',
-        { method: 'GET' },
-      );
+      const filters: string[] = [];
+      if (status && VALID_ENQUIRY_STATUSES.has(status as EnquiryStatusValue)) {
+        filters.push(`status=eq.${encodeURIComponent(status)}`);
+      }
+      if (type && VALID_ENQUIRY_TYPES.has(type)) {
+        filters.push(`enquiry_type=eq.${encodeURIComponent(type)}`);
+      }
+      if (q) {
+        const safeQ = q.replace(/[*(),]/g, '');
+        filters.push(
+          `or=(reference_id.ilike.*${encodeURIComponent(safeQ)}*,customer_name.ilike.*${encodeURIComponent(safeQ)}*,email.ilike.*${encodeURIComponent(safeQ)}*,company.ilike.*${encodeURIComponent(safeQ)}*,product_name.ilike.*${encodeURIComponent(safeQ)}*)`,
+        );
+      }
+
+      const query = [
+        ...filters,
+        'select=payload,status,admin_notes,reference_id,enquiry_type,created_at,updated_at',
+        'order=updated_at.desc',
+        `limit=${limit}`,
+        `offset=${offset}`,
+      ].join('&');
+
+      const supaRes = await supabaseAdminFetch(env, `bulk_enquiries?${query}`, {
+        method: 'GET',
+        headers: { Prefer: 'count=exact' },
+      });
       if (supaRes && supaRes.ok) {
         const rows = (await supaRes.json()) as {
           payload?: Record<string, unknown>;
           status?: string;
           admin_notes?: string | null;
         }[];
+        const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
         const enquiries = rows
           .map((r): Record<string, unknown> | null =>
             r.payload
@@ -327,11 +385,40 @@ export async function handleEnquiryRoutes(
               : null,
           )
           .filter((p): p is Record<string, unknown> => p !== null);
-        return jsonResponse({ enquiries, source: 'supabase' });
+        return jsonResponse({
+          enquiries,
+          pagination: buildPaginationMeta(page, limit, total),
+          source: 'supabase',
+        });
       }
     }
 
-    return jsonResponse({ enquiries: runtimeState.enquiries, source: 'worker-memory' });
+    let list = runtimeState.enquiries;
+    if (status && VALID_ENQUIRY_STATUSES.has(status as EnquiryStatusValue)) {
+      list = list.filter((e) => String(e.status || 'new') === status);
+    }
+    if (type && VALID_ENQUIRY_TYPES.has(type)) {
+      list = list.filter((e) => String(e.type || '') === type);
+    }
+    if (q) {
+      const qLower = q.toLowerCase();
+      list = list.filter((e) => {
+        const p = (e.payload || {}) as Record<string, unknown>;
+        return (
+          String(e.referenceId || '').toLowerCase().includes(qLower) ||
+          String(e.customerName || p.name || '').toLowerCase().includes(qLower) ||
+          String(e.email || p.email || '').toLowerCase().includes(qLower) ||
+          String(e.company || p.company || '').toLowerCase().includes(qLower) ||
+          String(e.productName || p.productName || '').toLowerCase().includes(qLower)
+        );
+      });
+    }
+
+    return jsonResponse({
+      enquiries: list.slice(offset, offset + limit),
+      pagination: buildPaginationMeta(page, limit, list.length),
+      source: 'worker-memory',
+    });
   }
 
   // 3. Admin update enquiry status / notes (strictly protected by requireAdmin `enquiries:manage`)

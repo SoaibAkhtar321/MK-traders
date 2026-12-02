@@ -11,10 +11,15 @@ import {
 } from '../components/MotionPrimitives';
 import { SeoHead } from '../components/SeoHead';
 import {
+  TurnstileWidget,
+  isTurnstileClientConfigured,
+} from '../components/TurnstileWidget';
+import {
   INTERNATIONAL_COUNTRIES,
   buildTelHref,
   buildWhatsAppEnquiryUrl,
 } from '../config/business';
+import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { CATEGORIES } from '../data/categories';
 import { useSearchParamUpdater } from '../lib/navigation';
@@ -24,6 +29,7 @@ type EnquiryTab = 'wholesale' | 'international' | 'general';
 
 export function ContactPage() {
   const { businessSettings } = useStore();
+  const { accessToken } = useAuth();
   const searchParams = useSearchParams();
   const setSearchParams = useSearchParamUpdater();
   const tabParam = searchParams?.get('tab');
@@ -54,6 +60,8 @@ export function ContactPage() {
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<TradeEnquiryReceipt | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   useEffect(() => {
     if (tabParam === 'wholesale' || tabParam === 'international' || tabParam === 'general') {
@@ -109,23 +117,32 @@ export function ContactPage() {
     e.preventDefault();
     setSubmitError('');
     if (!validate()) return;
+    if (isTurnstileClientConfigured() && !turnstileToken) {
+      setSubmitError('Please complete the human verification challenge before submitting.');
+      return;
+    }
     setSubmitting(true);
-    const res = await enquiryService.submitBulkEnquiry({
-      type: activeTab,
-      name,
-      email,
-      phone,
-      company: company || undefined,
-      country: country || undefined,
-      destinationPort: activeTab === 'international' ? destinationPort : undefined,
-      incoterms: activeTab === 'international' ? incoterms : undefined,
-      categoryInterest: activeTab !== 'general' ? categoryInterest : undefined,
-      estimatedQuantity: activeTab !== 'general' ? estimatedQuantity : undefined,
-      packagingPreference: activeTab !== 'general' ? packagingPreference : undefined,
-      message,
-    });
+    const res = await enquiryService.submitBulkEnquiry(
+      {
+        type: activeTab,
+        name,
+        email,
+        phone,
+        company: company || undefined,
+        country: country || undefined,
+        destinationPort: activeTab === 'international' ? destinationPort : undefined,
+        incoterms: activeTab === 'international' ? incoterms : undefined,
+        categoryInterest: activeTab !== 'general' ? categoryInterest : undefined,
+        estimatedQuantity: activeTab !== 'general' ? estimatedQuantity : undefined,
+        packagingPreference: activeTab !== 'general' ? packagingPreference : undefined,
+        message,
+        turnstileToken,
+      },
+      accessToken,
+    );
     setSubmitting(false);
     if (!res.ok) {
+      setTurnstileResetKey((k) => k + 1);
       if (res.fieldErrors) {
         const mapped: Record<string, string> = { ...res.fieldErrors };
         if (mapped.customerName && !mapped.name) mapped.name = mapped.customerName;
@@ -464,6 +481,12 @@ export function ContactPage() {
                     />
                     {errors.message && <p className="text-xs text-red-700 mt-1">{errors.message}</p>}
                   </div>
+
+                  <TurnstileWidget
+                    action="contact_enquiry"
+                    resetKey={turnstileResetKey}
+                    onToken={setTurnstileToken}
+                  />
 
                   <TactileButton
                     type="submit"

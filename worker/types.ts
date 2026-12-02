@@ -63,11 +63,12 @@ export interface Env {
   RAZORPAY_KEY_ID?: string;
   STRIPE_PUBLISHABLE_KEY?: string;
   EMAIL_FROM?: string;
+  REQUIRE_ADMIN_MFA?: string;
 
-  // Server-only Secrets (stored in Cloudflare Secrets / local .dev.vars — NEVER in VITE_*)
-  ADMIN_PASSCODE?: string;
+  // Server-only Secrets (Cloudflare Secrets / local .dev.vars — NEVER NEXT_PUBLIC_*)
   SESSION_SECRET?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
   RAZORPAY_KEY_SECRET?: string;
   RAZORPAY_WEBHOOK_SECRET?: string;
   STRIPE_SECRET_KEY?: string;
@@ -81,12 +82,7 @@ export interface Env {
   EMAIL_API_KEY?: string;
   SHIPROCKET_EMAIL?: string;
   SHIPROCKET_PASSWORD?: string;
-}
-
-export interface AdminAuthRecord {
-  salt: string;
-  hash: string;
-  createdAt: string;
+  CRON_SECRET?: string;
 }
 
 export interface GatewayPrefs {
@@ -102,12 +98,14 @@ export interface PendingPaymentSession {
   currency: string;
   method: PaymentMethodKey;
   createdAt: number;
-  guestAccessToken: string;
+  guestAccessToken?: string;
+  guestAccessTokenHash: string;
   draftOrder: Record<string, unknown>;
 }
 
 export interface IdempotentOrderRecord {
   orderNumber: string;
-  guestAccessToken: string;
+  orderId?: string | null;
+  guestAccessToken?: string;
   createdAt: number;
 }

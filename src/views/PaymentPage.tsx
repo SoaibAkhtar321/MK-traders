@@ -17,6 +17,10 @@ import {
 } from 'lucide-react';
 import { TactileButton } from '../components/MotionPrimitives';
 import { SeoHead } from '../components/SeoHead';
+import {
+  TurnstileWidget,
+  isTurnstileClientConfigured,
+} from '../components/TurnstileWidget';
 import { BUSINESS_CONFIG } from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
@@ -48,7 +52,7 @@ export function PaymentPage() {
   const searchParams = useSearchParams();
   const isDirectBuyNow = searchParams?.get('mode') === 'buy-now';
 
-  const { isAuthenticated, profile } = useAuth();
+  const { isAuthenticated, profile, accessToken } = useAuth();
   const {
     businessSettings,
     reconciledCartItems,
@@ -72,6 +76,8 @@ export function PaymentPage() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [wireRef, setWireRef] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -187,6 +193,11 @@ export function PaymentPage() {
       return;
     }
 
+    if (!isAuthenticated && isTurnstileClientConfigured() && !turnstileToken) {
+      setErrorBanner('Please complete the human verification challenge before continuing.');
+      return;
+    }
+
     setErrorBanner(null);
     setStatusMessage(
       selectedMethod === 'bank_transfer'
@@ -195,24 +206,29 @@ export function PaymentPage() {
     );
     setIsProcessing(true);
 
-    const createRes = await createPaymentOrder({
-      items: activeItems,
-      customer: checkoutDraft.customer,
-      currency: region.currency,
-      shippingMethod: checkoutDraft.shippingMethod,
-      shippingLabel,
-      paymentMethod: selectedMethod,
-      paymentLabel: activeTabInfo.label,
-      orderNotes: checkoutDraft.orderNotes,
-      discountINR: activeDiscountINR,
-      promoCode: activeDiscountINR > 0 ? promoCode : null,
-      shippingINR,
-      taxINR,
-      isGuestOrder: !isAuthenticated,
-      userId: profile?.id || null,
-    });
+    const createRes = await createPaymentOrder(
+      {
+        items: activeItems,
+        customer: checkoutDraft.customer,
+        currency: region.currency,
+        shippingMethod: checkoutDraft.shippingMethod,
+        shippingLabel,
+        paymentMethod: selectedMethod,
+        paymentLabel: activeTabInfo.label,
+        orderNotes: checkoutDraft.orderNotes,
+        discountINR: activeDiscountINR,
+        promoCode: activeDiscountINR > 0 ? promoCode : null,
+        shippingINR,
+        taxINR,
+        isGuestOrder: !isAuthenticated,
+        userId: profile?.id || null,
+        turnstileToken: !isAuthenticated ? turnstileToken : undefined,
+      },
+      accessToken,
+    );
 
     if (!createRes.ok) {
+      if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
       setIsProcessing(false);
       setStatusMessage(null);
       setErrorBanner(createRes.error);
@@ -348,11 +364,21 @@ export function PaymentPage() {
         noIndex
       />
 
-      {/* Honest Gateway Status Notice */}
-      <div className="bg-[#EFE9DC] border-b border-[#DDD4C2]">
+      {/* Honest Test-Mode / Live Gateway Status Banner */}
+      <div
+        className={
+          isOnlineGatewayLive
+            ? 'bg-[#EDF3EF] border-b border-[#CFE0D5]'
+            : 'bg-[#FAF2E1] border-b border-[#D7B97F]'
+        }
+      >
         <div className="mk-container py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-[#141914]">
           <div className="flex items-start sm:items-center gap-2.5">
-            <ShieldCheck className="w-4 h-4 text-[#173F32] shrink-0 mt-0.5 sm:mt-0" />
+            {isOnlineGatewayLive ? (
+              <ShieldCheck className="w-4 h-4 text-[#173F32] shrink-0 mt-0.5 sm:mt-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-[#8A5A12] shrink-0 mt-0.5 sm:mt-0" />
+            )}
             <p className="font-medium">
               {isOnlineGatewayLive ? (
                 <>
@@ -361,7 +387,7 @@ export function PaymentPage() {
                 </>
               ) : (
                 <>
-                  <strong>Online Payment Gateway Setup Pending:</strong> Live UPI, Card, and Net Banking keys are not yet configured. Unpaid orders are never marked as paid. Use Cash on Delivery on the checkout page or submit a Bank Transfer order.
+                  <strong>Test / Setup Mode:</strong> Live UPI, Card, and Net Banking keys are not active on the server. Unpaid orders are never marked as paid. Use Cash on Delivery or submit a Bank Transfer order.
                 </>
               )}
             </p>
@@ -416,17 +442,28 @@ export function PaymentPage() {
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
                 <div>
-                  <p className="text-sm font-bold">Payment Not Completed</p>
+                  <p className="text-sm font-bold">Payment Failed or Abandoned</p>
                   <p className="text-xs mt-0.5 text-red-900">{errorBanner}</p>
+                  <p className="text-[11px] mt-1 text-red-800">
+                    No charge is confirmed until verified by the payment gateway. Any temporary stock hold releases automatically if abandoned.
+                  </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setErrorBanner(null)}
-                className="px-4 py-2 bg-white border border-red-300 text-xs font-bold text-red-900 hover:bg-red-100 whitespace-nowrap cursor-pointer rounded-lg"
-              >
-                Dismiss
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Link
+                  href={checkoutPath}
+                  className="px-3.5 py-2 bg-white border border-red-300 text-xs font-bold text-red-900 hover:bg-red-100 whitespace-nowrap rounded-lg"
+                >
+                  Switch to COD
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => setErrorBanner(null)}
+                  className="px-4 py-2 bg-[#8F2420] text-white text-xs font-bold hover:bg-[#741C19] whitespace-nowrap cursor-pointer rounded-lg"
+                >
+                  Try Again
+                </button>
+              </div>
             </div>
           )}
 
@@ -562,7 +599,14 @@ export function PaymentPage() {
                 )}
 
                 {isSelectedMethodAvailable && (
-                  <div className="pt-4 border-t border-[#DED6C6]">
+                  <div className="pt-4 border-t border-[#DED6C6] space-y-4">
+                    {!isAuthenticated && (
+                      <TurnstileWidget
+                        action="guest_payment"
+                        resetKey={turnstileResetKey}
+                        onToken={setTurnstileToken}
+                      />
+                    )}
                     <TactileButton
                       type="button"
                       disabled={isProcessing}

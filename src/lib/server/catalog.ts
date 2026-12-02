@@ -1,15 +1,37 @@
+import { DEFAULT_BUSINESS_SETTINGS } from '../../config/business';
 import { CATEGORIES } from '../../data/categories';
-import { PRODUCTS, getRelatedProducts } from '../../data/products';
-import type { CategoryInfo, CategorySlug, Product } from '../../types/store';
+import { PRODUCTS } from '../../data/products';
+import type {
+  BusinessSettings,
+  CategoryInfo,
+  CategorySlug,
+  Product,
+  ProductReviewRecord,
+} from '../../types/store';
 
 /**
  * Server-side catalog data access layer for MK Traders Server Components,
  * `generateMetadata()`, `generateStaticParams()`, and dynamic `sitemap.ts`.
  *
- * Uses live Supabase REST read (public anon key, RLS-enforced) when configured,
- * and falls back seamlessly to the verified catalog dataset when Supabase env vars
- * are not yet provisioned. Never invents prices, stock, or ratings.
+ * Production uses live Supabase rows (`public.products` + `public.categories`) as the
+ * sole source of truth so products/categories created or updated in Admin appear on the
+ * storefront and sitemap immediately without redeploying.
+ *
+ * Static `PRODUCTS` is strictly a development-only seed when Supabase is unlinked locally.
  */
+
+const CATEGORY_LABELS: Record<string, string> = {
+  rice: 'Rice & Grains',
+  honey: 'Natural Honey',
+  'spices-masala': 'Spices & Masala',
+  clothing: 'Clothing & Textiles',
+  'copper-brass': 'Copper & Brass Utensils',
+  'gate-hardware': 'Gate Hardware & Fittings',
+};
+
+function isProductionRuntime(): boolean {
+  return process.env.APP_ENV === 'production' || process.env.NODE_ENV === 'production';
+}
 
 function getSupabasePublicConfig(): { url: string; anonKey: string } | null {
   const url = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
@@ -25,71 +47,253 @@ function getSupabasePublicConfig(): { url: string; anonKey: string } | null {
   return { url: url.replace(/\/+$/, ''), anonKey };
 }
 
+function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
+  const payload =
+    row.payload && typeof row.payload === 'object'
+      ? (row.payload as Partial<Product>)
+      : {};
+
+  const id = String(row.id || payload.id || '').trim();
+  const slug = String(row.slug || payload.slug || '').trim();
+  const name = String(row.name || payload.name || '').trim();
+  const category = String(row.category_slug || payload.category || '') as CategorySlug;
+  if (!id || !slug || !name || !category) return null;
+
+  const availability =
+    row.availability === 'in_stock' ||
+    row.availability === 'bulk_enquiry' ||
+    row.availability === 'out_of_stock'
+      ? row.availability
+      : payload.availability || 'in_stock';
+
+  const status =
+    row.status === 'draft' || row.status === 'published' || row.status === 'archived'
+      ? row.status
+      : payload.status || 'published';
+
+  const stockQuantity =
+    typeof row.stock_quantity === 'number'
+      ? row.stock_quantity
+      : typeof payload.stockQuantity === 'number'
+      ? payload.stockQuantity
+      : undefined;
+
+  const lowStockThreshold =
+    typeof row.low_stock_threshold === 'number'
+      ? row.low_stock_threshold
+      : typeof payload.lowStockThreshold === 'number'
+      ? payload.lowStockThreshold
+      : 10;
+
+  const variants =
+    Array.isArray(payload.variants) && payload.variants.length > 0
+      ? payload.variants
+      : [
+          {
+            id: `var-${id}-1`,
+            label: 'Standard Pack',
+            sellingUnit: 'unit',
+            weightOrSize: 'Standard',
+            priceINR: 0,
+            sku: `MKT-${id.slice(0, 8).toUpperCase()}`,
+            minOrderQty: 1,
+            inStock: availability !== 'out_of_stock',
+          },
+        ];
+
+  const images =
+    Array.isArray(payload.images) && payload.images.length > 0
+      ? payload.images
+      : [
+          {
+            src: '/assets/images/rice_basmati_premium.jpg',
+            alt: name,
+            caption: name,
+          },
+        ];
+
+  const faqEntries = Array.isArray(row.faq_entries)
+    ? (row.faq_entries as { question: string; answer: string }[])
+    : Array.isArray(payload.faqEntries)
+    ? payload.faqEntries
+    : [];
+
+  return {
+    id,
+    slug,
+    name,
+    shortSubtitle:
+      typeof row.short_subtitle === 'string' && row.short_subtitle
+        ? row.short_subtitle
+        : payload.shortSubtitle || name,
+    category,
+    categoryName: payload.categoryName || CATEGORY_LABELS[category] || category,
+    subcategory:
+      typeof row.subcategory === 'string' && row.subcategory
+        ? row.subcategory
+        : payload.subcategory,
+    bestseller: Boolean(payload.bestseller),
+    isNewArrival: Boolean(payload.isNewArrival),
+    isPopular: Boolean(payload.isPopular),
+    availability,
+    status,
+    stockStatusLabel:
+      payload.stockStatusLabel ||
+      (availability === 'out_of_stock'
+        ? 'Currently Out of Stock'
+        : availability === 'bulk_enquiry'
+        ? 'Bulk Order & Wholesale Enquiry'
+        : 'In Stock — Ready to Dispatch'),
+    stockQuantity,
+    lowStockThreshold,
+    enableBuyNow: payload.enableBuyNow ?? true,
+    enableBulkEnquiry: payload.enableBulkEnquiry ?? true,
+    packagingSummary: payload.packagingSummary || variants[0]?.label || 'Standard Pack',
+    sizes: payload.sizes,
+    colors: payload.colors,
+    description:
+      typeof row.description === 'string' && row.description
+        ? row.description
+        : payload.description || '',
+    highlights: Array.isArray(payload.highlights) ? payload.highlights : [],
+    images,
+    variants,
+    specifications: Array.isArray(payload.specifications) ? payload.specifications : [],
+    packagingInfo: payload.packagingInfo || {
+      retail: 'Sealed retail pack suitable for courier delivery.',
+      wholesaleExport: 'Bulk wholesale cartons and sacks on enquiry.',
+      shelfLifeOrCare: 'Store in a cool, dry place.',
+    },
+    shippingInfo: payload.shippingInfo || {
+      domestic: 'Pan-India courier and surface transport dispatch available.',
+      international: 'Export shipments quoted on destination and order volume.',
+    },
+    seoTitle:
+      typeof row.seo_title === 'string' && row.seo_title
+        ? row.seo_title
+        : payload.seoTitle || `${name} | MK Traders`,
+    seoDescription:
+      typeof row.seo_description === 'string' && row.seo_description
+        ? row.seo_description
+        : payload.seoDescription || payload.shortSubtitle || name,
+    canonicalUrl:
+      typeof row.canonical_url === 'string' && row.canonical_url
+        ? row.canonical_url
+        : payload.canonicalUrl,
+    ogImage:
+      typeof row.og_image === 'string' && row.og_image ? row.og_image : payload.ogImage,
+    faqEntries,
+  };
+}
+
 export async function getServerCatalog(): Promise<Product[]> {
-  const fallback = PRODUCTS.filter((p) => (p.status || 'published') === 'published');
+  const devSeed = PRODUCTS.filter((p) => (p.status || 'published') === 'published');
   const sb = getSupabasePublicConfig();
-  if (!sb) return fallback;
+
+  if (!sb) {
+    return isProductionRuntime() ? [] : devSeed;
+  }
 
   try {
     const res = await fetch(
-      `${sb.url}/rest/v1/products?select=*&status=eq.published&order=created_at.asc`,
+      `${sb.url}/rest/v1/products?select=*&status=eq.published&order=updated_at.desc&limit=500`,
       {
         headers: {
           apikey: sb.anonKey,
           Authorization: `Bearer ${sb.anonKey}`,
         },
-        next: { revalidate: 120 },
+        next: { revalidate: 60, tags: ['catalog', 'products'] },
       },
     );
 
-    if (!res.ok) return fallback;
-    const rows = (await res.json()) as Array<Record<string, unknown>>;
-    if (!Array.isArray(rows) || rows.length === 0) return fallback;
-
-    const seededBySlug = new Map(fallback.map((p) => [p.slug, p]));
-    const merged: Product[] = [];
-
-    for (const row of rows) {
-      const slug = String(row.slug || '');
-      const seeded = seededBySlug.get(slug);
-      if (seeded) {
-        const mappedAvailability =
-          row.availability === 'in_stock' ||
-          row.availability === 'bulk_enquiry' ||
-          row.availability === 'out_of_stock'
-            ? row.availability
-            : typeof row.in_stock === 'boolean'
-            ? row.in_stock
-              ? 'in_stock'
-              : 'out_of_stock'
-            : seeded.availability;
-
-        merged.push({
-          ...seeded,
-          name: typeof row.name === 'string' && row.name ? row.name : seeded.name,
-          shortSubtitle:
-            typeof row.short_subtitle === 'string' && row.short_subtitle
-              ? row.short_subtitle
-              : typeof row.short_description === 'string' && row.short_description
-              ? row.short_description
-              : seeded.shortSubtitle,
-          description:
-            typeof row.description === 'string' && row.description
-              ? row.description
-              : seeded.description,
-          availability: mappedAvailability,
-        });
-      }
+    if (!res.ok) {
+      return isProductionRuntime() ? [] : devSeed;
     }
 
-    return merged.length > 0 ? merged : fallback;
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    if (!Array.isArray(rows)) {
+      return isProductionRuntime() ? [] : devSeed;
+    }
+
+    const hydrated = rows
+      .map(hydrateSupabaseProduct)
+      .filter((p): p is Product => p !== null);
+
+    // In production, live Supabase is authoritative (even when 0 rows exist).
+    if (isProductionRuntime()) {
+      return hydrated;
+    }
+    return hydrated.length > 0 ? hydrated : devSeed;
   } catch {
-    return fallback;
+    return isProductionRuntime() ? [] : devSeed;
   }
 }
 
 export async function getServerCategories(): Promise<CategoryInfo[]> {
-  return CATEGORIES;
+  const sb = getSupabasePublicConfig();
+  if (!sb) return CATEGORIES;
+
+  try {
+    const res = await fetch(
+      `${sb.url}/rest/v1/categories?select=*&is_active=eq.true&order=sort_order.asc&limit=50`,
+      {
+        headers: {
+          apikey: sb.anonKey,
+          Authorization: `Bearer ${sb.anonKey}`,
+        },
+        next: { revalidate: 120, tags: ['catalog', 'categories'] },
+      },
+    );
+
+    if (!res.ok) return CATEGORIES;
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    if (!Array.isArray(rows) || rows.length === 0) return CATEGORIES;
+
+    const baseBySlug = new Map(CATEGORIES.map((c) => [c.slug, c]));
+    const merged: CategoryInfo[] = [];
+
+    for (const row of rows) {
+      const slug = String(row.slug || '') as CategorySlug;
+      const base = baseBySlug.get(slug);
+      if (!base) continue;
+
+      merged.push({
+        ...base,
+        name: typeof row.name === 'string' && row.name ? row.name : base.name,
+        shortName:
+          typeof row.short_name === 'string' && row.short_name ? row.short_name : base.shortName,
+        tagline: typeof row.tagline === 'string' && row.tagline ? row.tagline : base.tagline,
+        introParagraph:
+          typeof row.description === 'string' && row.description
+            ? row.description
+            : base.introParagraph,
+        heroImage:
+          typeof row.image_url === 'string' && row.image_url ? row.image_url : base.heroImage,
+        subcategories:
+          Array.isArray(row.subcategories) && row.subcategories.length > 0
+            ? (row.subcategories as string[])
+            : base.subcategories,
+        seoTitle:
+          typeof row.seo_title === 'string' && row.seo_title ? row.seo_title : base.seoTitle,
+        seoDescription:
+          typeof row.seo_description === 'string' && row.seo_description
+            ? row.seo_description
+            : base.seoDescription,
+        canonicalUrl:
+          typeof row.canonical_url === 'string' && row.canonical_url
+            ? row.canonical_url
+            : base.canonicalUrl,
+        ogImage: typeof row.og_image === 'string' && row.og_image ? row.og_image : base.ogImage,
+        faqEntries: Array.isArray(row.faq_entries)
+          ? (row.faq_entries as { question: string; answer: string }[])
+          : base.faqEntries,
+      });
+    }
+
+    return merged.length > 0 ? merged : CATEGORIES;
+  } catch {
+    return CATEGORIES;
+  }
 }
 
 export async function getServerProductBySlug(slug: string): Promise<Product | null> {
@@ -108,5 +312,181 @@ export async function getServerProductsByCategory(slug: CategorySlug): Promise<P
 }
 
 export async function getServerRelatedProducts(product: Product, limit = 4): Promise<Product[]> {
-  return getRelatedProducts(product, limit);
+  const catalog = await getServerCatalog();
+  const sameCategory = catalog.filter(
+    (p) => p.id !== product.id && p.category === product.category,
+  );
+  if (sameCategory.length >= limit) {
+    return sameCategory.slice(0, limit);
+  }
+  const otherBestsellers = catalog.filter(
+    (p) => p.id !== product.id && p.category !== product.category && p.bestseller,
+  );
+  return [...sameCategory, ...otherBestsellers].slice(0, limit);
+}
+
+/**
+ * Fetches live store settings from `public.business_settings` (id = 'default').
+ * Falls back to DEFAULT_BUSINESS_SETTINGS when Supabase is not linked yet.
+ * Downstream SEO/schema/llms.txt generators MUST sanitize placeholder values.
+ */
+export async function getServerBusinessSettings(): Promise<BusinessSettings> {
+  const sb = getSupabasePublicConfig();
+  if (!sb) return DEFAULT_BUSINESS_SETTINGS;
+
+  try {
+    const res = await fetch(
+      `${sb.url}/rest/v1/business_settings?id=eq.default&select=*&limit=1`,
+      {
+        headers: {
+          apikey: sb.anonKey,
+          Authorization: `Bearer ${sb.anonKey}`,
+        },
+        next: { revalidate: 120, tags: ['settings'] },
+      },
+    );
+
+    if (!res.ok) return DEFAULT_BUSINESS_SETTINGS;
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    if (!row) return DEFAULT_BUSINESS_SETTINGS;
+
+    const shippingCfg =
+      row.shipping_config && typeof row.shipping_config === 'object'
+        ? (row.shipping_config as Record<string, unknown>)
+        : {};
+    const taxCfg =
+      row.tax_config && typeof row.tax_config === 'object'
+        ? (row.tax_config as Record<string, unknown>)
+        : {};
+    const socialCfg =
+      row.social_links && typeof row.social_links === 'object'
+        ? (row.social_links as Record<string, unknown>)
+        : {};
+
+    return {
+      ...DEFAULT_BUSINESS_SETTINGS,
+      brandName:
+        typeof row.brand_name === 'string' && row.brand_name.trim()
+          ? row.brand_name.trim()
+          : DEFAULT_BUSINESS_SETTINGS.brandName,
+      phoneNumber:
+        typeof row.phone_number === 'string' && row.phone_number.trim()
+          ? row.phone_number.trim()
+          : DEFAULT_BUSINESS_SETTINGS.phoneNumber,
+      whatsappNumber:
+        typeof row.whatsapp_number === 'string' && row.whatsapp_number.trim()
+          ? row.whatsapp_number.trim()
+          : DEFAULT_BUSINESS_SETTINGS.whatsappNumber,
+      salesEmail:
+        typeof row.sales_email === 'string' && row.sales_email.trim()
+          ? row.sales_email.trim()
+          : DEFAULT_BUSINESS_SETTINGS.salesEmail,
+      exportEmail:
+        typeof row.export_email === 'string' && row.export_email.trim()
+          ? row.export_email.trim()
+          : DEFAULT_BUSINESS_SETTINGS.exportEmail,
+      address:
+        typeof row.address === 'string' && row.address.trim()
+          ? row.address.trim()
+          : DEFAULT_BUSINESS_SETTINGS.address,
+      businessHours:
+        typeof row.business_hours === 'string' && row.business_hours.trim()
+          ? row.business_hours.trim()
+          : DEFAULT_BUSINESS_SETTINGS.businessHours,
+      freeShippingThresholdINR:
+        typeof shippingCfg.freeThresholdINR === 'number'
+          ? shippingCfg.freeThresholdINR
+          : DEFAULT_BUSINESS_SETTINGS.freeShippingThresholdINR,
+      standardShippingINR:
+        typeof shippingCfg.standardRateINR === 'number'
+          ? shippingCfg.standardRateINR
+          : DEFAULT_BUSINESS_SETTINGS.standardShippingINR,
+      expressShippingINR:
+        typeof shippingCfg.expressRateINR === 'number'
+          ? shippingCfg.expressRateINR
+          : DEFAULT_BUSINESS_SETTINGS.expressShippingINR,
+      gstPercent:
+        typeof taxCfg.gstPercent === 'number'
+          ? taxCfg.gstPercent
+          : DEFAULT_BUSINESS_SETTINGS.gstPercent,
+      socialLinks: {
+        instagram: typeof socialCfg.instagram === 'string' ? socialCfg.instagram.trim() : undefined,
+        facebook: typeof socialCfg.facebook === 'string' ? socialCfg.facebook.trim() : undefined,
+        youtube: typeof socialCfg.youtube === 'string' ? socialCfg.youtube.trim() : undefined,
+      },
+    };
+  } catch {
+    return DEFAULT_BUSINESS_SETTINGS;
+  }
+}
+
+export interface ProductReviewSummary {
+  reviews: ProductReviewRecord[];
+  reviewCount: number;
+  averageRating: number | null;
+}
+
+/**
+ * Fetches strictly approved verified-purchaser reviews from Supabase for truthful Product JSON-LD.
+ * Never fabricates ratings or reviews.
+ */
+export async function getServerApprovedProductReviews(
+  productId: string,
+): Promise<ProductReviewSummary> {
+  const sb = getSupabasePublicConfig();
+  if (!sb || !productId) {
+    return { reviews: [], reviewCount: 0, averageRating: null };
+  }
+
+  try {
+    const res = await fetch(
+      `${sb.url}/rest/v1/product_reviews?select=id,product_id,reviewer_name,rating,title,body,verified_purchase,status,created_at&product_id=eq.${encodeURIComponent(productId)}&status=eq.approved&order=created_at.desc&limit=50`,
+      {
+        headers: {
+          apikey: sb.anonKey,
+          Authorization: `Bearer ${sb.anonKey}`,
+        },
+        next: { revalidate: 120, tags: ['reviews', `reviews:${productId}`] },
+      },
+    );
+
+    if (!res.ok) {
+      return { reviews: [], reviewCount: 0, averageRating: null };
+    }
+
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    if (!Array.isArray(rows) || rows.length === 0) {
+      return { reviews: [], reviewCount: 0, averageRating: null };
+    }
+
+    const reviews: ProductReviewRecord[] = rows
+      .filter((r) => typeof r.rating === 'number' && r.rating >= 1 && r.rating <= 5)
+      .map((r) => ({
+        id: String(r.id || ''),
+        productId: String(r.product_id || productId),
+        reviewerName: String(r.reviewer_name || 'Verified Buyer'),
+        rating: Number(r.rating),
+        title: String(r.title || ''),
+        body: String(r.body || ''),
+        verifiedPurchase: Boolean(r.verified_purchase ?? true),
+        status: 'approved',
+        createdAt: String(r.created_at || new Date().toISOString()),
+      }));
+
+    if (reviews.length === 0) {
+      return { reviews: [], reviewCount: 0, averageRating: null };
+    }
+
+    const sum = reviews.reduce((acc, r) => acc + r.rating, 0);
+    const averageRating = Math.round((sum / reviews.length) * 10) / 10;
+
+    return {
+      reviews,
+      reviewCount: reviews.length,
+      averageRating,
+    };
+  } catch {
+    return { reviews: [], reviewCount: 0, averageRating: null };
+  }
 }

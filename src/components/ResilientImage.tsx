@@ -10,6 +10,9 @@ interface ResilientImageProps {
   className?: string;
   fallbackLabel?: string;
   loading?: 'eager' | 'lazy';
+  width?: number;
+  height?: number;
+  decoding?: 'async' | 'auto' | 'sync';
 }
 
 export function ResilientImage({
@@ -18,6 +21,9 @@ export function ResilientImage({
   className = '',
   fallbackLabel,
   loading = 'lazy',
+  width = 800,
+  height = 800,
+  decoding = 'async',
 }: ResilientImageProps) {
   const resolvedSrc = resolveMediaUrl(src);
   const [hasError, setHasError] = useState(!resolvedSrc);
@@ -43,7 +49,10 @@ export function ResilientImage({
     <img
       src={resolvedSrc}
       alt={alt}
+      width={width}
+      height={height}
       loading={loading}
+      decoding={decoding}
       referrerPolicy="no-referrer"
       onError={() => setHasError(true)}
       className={className}

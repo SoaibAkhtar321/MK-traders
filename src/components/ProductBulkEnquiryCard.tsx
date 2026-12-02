@@ -15,6 +15,7 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { enquiryService, type TradeEnquiryReceipt } from '../services/storeServices';
 import type { Product } from '../types/store';
+import { TurnstileWidget, isTurnstileClientConfigured } from './TurnstileWidget';
 
 interface ProductBulkEnquiryCardProps {
   product: Product;
@@ -42,6 +43,8 @@ export function ProductBulkEnquiryCard({
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<TradeEnquiryReceipt | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   useEffect(() => {
     if (profile) {
@@ -106,6 +109,11 @@ export function ProductBulkEnquiryCard({
     setFieldErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
+    if (isTurnstileClientConfigured() && !turnstileToken) {
+      setSubmitError('Please complete the human verification challenge before submitting.');
+      return;
+    }
+
     setSubmitting(true);
     const result = await enquiryService.submitBulkEnquiry(
       {
@@ -126,12 +134,14 @@ export function ProductBulkEnquiryCard({
           `Bulk enquiry for ${product.name} (${variantSummary}) — Quantity: ${qtyClean}${
             packagingRequirement.trim() ? `, Packaging: ${packagingRequirement.trim()}` : ''
           }.`,
+        turnstileToken,
       },
       accessToken,
     );
     setSubmitting(false);
 
     if (!result.ok) {
+      setTurnstileResetKey((k) => k + 1);
       if (result.fieldErrors) setFieldErrors(result.fieldErrors);
       setSubmitError(result.error);
       return;
@@ -394,6 +404,12 @@ export function ProductBulkEnquiryCard({
                 className="w-full px-3 py-2 rounded-lg bg-[#FAF8F4] border border-[#D8D0C0] text-xs text-[#141914] focus:bg-white focus:border-[#173F32] focus:outline-none"
               />
             </div>
+
+            <TurnstileWidget
+              action="bulk_enquiry"
+              resetKey={turnstileResetKey}
+              onToken={setTurnstileToken}
+            />
 
             <button
               type="submit"

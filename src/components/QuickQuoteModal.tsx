@@ -9,6 +9,7 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { enquiryService, TradeEnquiryReceipt } from '../services/storeServices';
 import { AnimatedSuccessMark, EASE_EDITORIAL, TactileButton } from './MotionPrimitives';
+import { TurnstileWidget, isTurnstileClientConfigured } from './TurnstileWidget';
 
 export function QuickQuoteModal() {
   const { quoteModal, closeQuoteModal } = useStore();
@@ -27,6 +28,8 @@ export function QuickQuoteModal() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<TradeEnquiryReceipt | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   useEffect(() => {
     if (quoteModal.isOpen) {
@@ -70,6 +73,11 @@ export function QuickQuoteModal() {
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
+    if (isTurnstileClientConfigured() && !turnstileToken) {
+      setErrors({ form: 'Please complete the human verification challenge before submitting.' });
+      return;
+    }
+
     setSubmitting(true);
     const res = await enquiryService.submitBulkEnquiry(
       {
@@ -83,12 +91,14 @@ export function QuickQuoteModal() {
         productName: quoteModal.productName,
         estimatedQuantity: quantity.trim(),
         message: notes.trim() || `Quick quotation request for ${category} (${quantity.trim()}).`,
+        turnstileToken,
       },
       accessToken,
     );
     setSubmitting(false);
 
     if (!res.ok) {
+      setTurnstileResetKey((k) => k + 1);
       setErrors({
         ...(res.fieldErrors || {}),
         form: res.error,
@@ -352,6 +362,12 @@ export function QuickQuoteModal() {
                       className="w-full px-3.5 py-2.5 bg-white border border-[#DED6C6] text-sm focus:border-[#173F32] focus:outline-none transition-colors"
                     />
                   </div>
+
+                  <TurnstileWidget
+                    action="quick_quote"
+                    resetKey={turnstileResetKey}
+                    onToken={setTurnstileToken}
+                  />
 
                   <TactileButton
                     type="submit"

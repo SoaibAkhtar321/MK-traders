@@ -14,6 +14,10 @@ import {
   Phone,
   User,
 } from 'lucide-react';
+import {
+  TurnstileWidget,
+  isTurnstileClientConfigured,
+} from '../../components/TurnstileWidget';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { authService, sanitizeRedirectPath } from '../../services/authService';
@@ -56,6 +60,8 @@ export function SignupPage() {
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
   const [integrationNotice, setIntegrationNotice] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -100,16 +106,23 @@ export function SignupPage() {
       return;
     }
 
+    if (isTurnstileClientConfigured() && !turnstileToken) {
+      setError('Please complete the human verification challenge before creating your account.');
+      return;
+    }
+
     setSubmitting(true);
     const result = await authService.signUpWithEmail({
       fullName: trimmedName,
       email: trimmedEmail,
       phone: trimmedPhone,
       password,
+      turnstileToken,
     });
     setSubmitting(false);
 
     if (!result.ok) {
+      setTurnstileResetKey((k) => k + 1);
       if (result.integrationPending) {
         setIntegrationNotice(result.error || 'Supabase Auth is pending configuration.');
       } else {
@@ -373,6 +386,12 @@ export function SignupPage() {
                 .
               </span>
             </label>
+
+            <TurnstileWidget
+              action="signup"
+              resetKey={turnstileResetKey}
+              onToken={setTurnstileToken}
+            />
 
             <button
               type="submit"

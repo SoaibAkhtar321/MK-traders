@@ -21,9 +21,18 @@ export interface AuthActionResult<T = undefined> {
   ok: boolean;
   data?: T;
   error?: string;
+  code?: string;
+  status?: number;
   fieldErrors?: Record<string, string>;
   integrationPending?: boolean;
   requiresEmailVerification?: boolean;
+  mfaRequired?: boolean;
+}
+
+export interface TotpFactorSummary {
+  id: string;
+  friendlyName: string | null;
+  status: string;
 }
 
 const POST_AUTH_REDIRECT_KEY = 'mk_traders_post_auth_redirect_v1';
@@ -160,59 +169,255 @@ export const authService = {
     }
   },
 
+  /**
+   * Routes customer email/password sign-in through the rate-limited server proxy (`/api/auth/login`)
+   * and synchronizes the verified Supabase session into the browser client.
+   */
   async loginWithEmail(email: string, password: string): Promise<AuthActionResult<AuthUserProfile>> {
     if (!supabase) {
       return { ok: false, integrationPending: true, error: PENDING_MSG };
     }
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email: email.trim(),
-      password,
-    });
-    if (error || !data.user) {
-      return { ok: false, error: error?.message || 'Invalid email or password.' };
+
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        access_token?: string;
+        refresh_token?: string;
+        error?: string;
+        code?: string;
+      };
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: payload.code,
+          integrationPending: payload.code === 'AUTH_CONFIG_PENDING',
+          error: payload.error || 'Invalid email or password.',
+        };
+      }
+
+      if (!payload.access_token || !payload.refresh_token) {
+        return { ok: false, error: 'Unable to establish session. Please try again.' };
+      }
+
+      const { data, error } = await supabase.auth.setSession({
+        access_token: payload.access_token,
+        refresh_token: payload.refresh_token,
+      });
+
+      if (error || !data.user) {
+        return { ok: false, error: error?.message || 'Unable to synchronize session.' };
+      }
+
+      const profile = await this.getUserProfile(data.user);
+      return { ok: true, data: profile };
+    } catch {
+      return { ok: false, error: 'Unable to reach authentication service right now.' };
     }
-    const profile = await this.getUserProfile(data.user);
-    return { ok: true, data: profile };
   },
 
+  /**
+   * Routes administrator login through `/api/admin/auth/login` which enforces
+   * progressive 5-failure 15-minute lockout, database RBAC (`public.user_roles`),
+   * and AAL2 MFA checks.
+   */
+  async loginAdminWithEmail(
+    email: string,
+    password: string,
+  ): Promise<
+    AuthActionResult<{
+      accessToken: string;
+      role: 'admin' | 'super_admin';
+      permissions: string[];
+      mfaRequired: boolean;
+    }>
+  > {
+    if (!supabase) {
+      return { ok: false, integrationPending: true, error: PENDING_MSG };
+    }
+
+    try {
+      const res = await fetch('/api/admin/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim().toLowerCase(), password }),
+      });
+      const payload = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        access_token?: string;
+        refresh_token?: string;
+        role?: 'admin' | 'super_admin';
+        permissions?: string[];
+        mfaRequired?: boolean;
+        error?: string;
+        code?: string;
+      };
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: payload.code,
+          integrationPending: payload.code === 'AUTH_CONFIG_PENDING',
+          error: payload.error || 'Invalid administrator email or password.',
+        };
+      }
+
+      if (!payload.access_token || !payload.refresh_token) {
+        return { ok: false, error: 'Unable to establish administrator session.' };
+      }
+
+      await supabase.auth.setSession({
+        access_token: payload.access_token,
+        refresh_token: payload.refresh_token,
+      });
+
+      return {
+        ok: true,
+        mfaRequired: Boolean(payload.mfaRequired),
+        data: {
+          accessToken: payload.access_token,
+          role: payload.role === 'super_admin' ? 'super_admin' : 'admin',
+          permissions: Array.isArray(payload.permissions) ? payload.permissions : [],
+          mfaRequired: Boolean(payload.mfaRequired),
+        },
+      };
+    } catch {
+      return { ok: false, error: 'Unable to reach administrator authentication service.' };
+    }
+  },
+
+  /**
+   * Lists verified TOTP factors enrolled on the currently signed-in Supabase user.
+   */
+  async listVerifiedTotpFactors(): Promise<AuthActionResult<TotpFactorSummary[]>> {
+    if (!supabase) return { ok: false, integrationPending: true, error: PENDING_MSG };
+    try {
+      const { data, error } = await supabase.auth.mfa.listFactors();
+      if (error) return { ok: false, error: error.message };
+      const verified = (data?.totp || [])
+        .filter((f) => f.status === 'verified')
+        .map((f) => ({
+          id: f.id,
+          friendlyName: f.friendly_name ?? null,
+          status: f.status,
+        }));
+      return { ok: true, data: verified };
+    } catch {
+      return { ok: false, error: 'Could not load MFA factors.' };
+    }
+  },
+
+  /**
+   * Completes a Supabase TOTP challenge to elevate the session from AAL1 to AAL2.
+   */
+  async verifyTotpCode(
+    factorId: string,
+    code: string,
+  ): Promise<AuthActionResult<{ accessToken: string }>> {
+    if (!supabase) return { ok: false, integrationPending: true, error: PENDING_MSG };
+    try {
+      const challengeRes = await supabase.auth.mfa.challenge({ factorId });
+      if (challengeRes.error || !challengeRes.data) {
+        return { ok: false, error: challengeRes.error?.message || 'Could not start MFA challenge.' };
+      }
+      const verifyRes = await supabase.auth.mfa.verify({
+        factorId,
+        challengeId: challengeRes.data.id,
+        code: code.trim(),
+      });
+      if (verifyRes.error) {
+        return { ok: false, error: verifyRes.error.message || 'Invalid verification code.' };
+      }
+      const { data } = await supabase.auth.getSession();
+      const accessToken = data.session?.access_token;
+      if (!accessToken) {
+        return { ok: false, error: 'MFA verified, but no updated session token was returned.' };
+      }
+      return { ok: true, data: { accessToken } };
+    } catch {
+      return { ok: false, error: 'Unable to verify MFA code right now.' };
+    }
+  },
+
+  /**
+   * Routes customer sign-up through the rate-limited, Turnstile-verified `/api/auth/signup` proxy.
+   */
   async signUpWithEmail(payload: {
     fullName: string;
     email: string;
     phone: string;
     password: string;
     companyName?: string;
+    turnstileToken?: string | null;
   }): Promise<AuthActionResult<AuthUserProfile>> {
     if (!supabase) {
       return { ok: false, integrationPending: true, error: PENDING_MSG };
     }
 
-    const redirectTo =
+    const emailRedirectTo =
       typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : undefined;
 
-    const { data, error } = await supabase.auth.signUp({
-      email: payload.email.trim(),
-      password: payload.password,
-      options: {
-        emailRedirectTo: redirectTo,
-        data: {
-          full_name: payload.fullName.trim(),
+    try {
+      const res = await fetch('/api/auth/signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: payload.fullName.trim(),
+          email: payload.email.trim().toLowerCase(),
           phone: payload.phone.trim(),
-          company_name: payload.companyName?.trim() || '',
-        },
-      },
-    });
+          password: payload.password,
+          companyName: payload.companyName?.trim() || '',
+          emailRedirectTo,
+          turnstileToken: payload.turnstileToken || undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        access_token?: string | null;
+        refresh_token?: string | null;
+        requiresEmailVerification?: boolean;
+        error?: string;
+        code?: string;
+      };
 
-    if (error || !data.user) {
-      return { ok: false, error: error?.message || 'Unable to create account right now.' };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data.code,
+          integrationPending: data.code === 'AUTH_CONFIG_PENDING',
+          error: data.error || 'Unable to create account right now.',
+        };
+      }
+
+      if (data.access_token && data.refresh_token) {
+        const sessionRes = await supabase.auth.setSession({
+          access_token: data.access_token,
+          refresh_token: data.refresh_token,
+        });
+        if (sessionRes.data.user) {
+          return {
+            ok: true,
+            data: mapSupabaseUserToProfile(sessionRes.data.user, 'customer'),
+            requiresEmailVerification: false,
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        requiresEmailVerification: data.requiresEmailVerification !== false,
+      };
+    } catch {
+      return { ok: false, error: 'Unable to reach registration service right now.' };
     }
-
-    const requiresVerification = !data.session;
-    const profile = mapSupabaseUserToProfile(data.user, 'customer');
-    return {
-      ok: true,
-      data: profile,
-      requiresEmailVerification: requiresVerification,
-    };
   },
 
   async signInWithGoogleOAuth(redirectPath?: string): Promise<AuthActionResult> {
@@ -246,15 +451,47 @@ export const authService = {
     return { ok: true };
   },
 
-  async requestPasswordReset(email: string): Promise<AuthActionResult> {
+  /**
+   * Routes password reset requests through the rate-limited, Turnstile-verified `/api/auth/forgot-password` proxy.
+   */
+  async requestPasswordReset(
+    email: string,
+    turnstileToken?: string | null,
+  ): Promise<AuthActionResult> {
     if (!supabase) {
       return { ok: false, integrationPending: true, error: PENDING_MSG };
     }
     const redirectTo =
       typeof window !== 'undefined' ? `${window.location.origin}/reset-password` : undefined;
-    const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), { redirectTo });
-    if (error) return { ok: false, error: error.message };
-    return { ok: true };
+
+    try {
+      const res = await fetch('/api/auth/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          redirectTo,
+          turnstileToken: turnstileToken || undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data.code,
+          integrationPending: data.code === 'AUTH_CONFIG_PENDING',
+          error: data.error || 'Could not send reset email.',
+        };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Unable to reach password recovery service right now.' };
+    }
   },
 
   async updatePassword(newPassword: string): Promise<AuthActionResult> {

@@ -1,9 +1,13 @@
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
+import { assertProductionPersistence } from '../lib/env';
 import { jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+import { enforceRateLimit } from '../lib/rateLimit';
 import {
+  getPersistedCustomerCart,
   isSupabaseConfigured,
   recordAuditLog,
   runtimeState,
+  savePersistedCustomerCart,
   supabaseAdminFetch,
   upsertRuntimeOrder,
 } from '../lib/state';
@@ -225,7 +229,19 @@ export async function handleCustomerRoutes(
   }
 
   if (pathname === '/api/customer/profile' && request.method === 'PATCH') {
-    const parsed = await parseJsonBody<Record<string, unknown>>(request);
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'customer_profile_write',
+      limit: 15,
+      windowSeconds: 300,
+      identifier: user.id,
+      identifierLimit: 12,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 32_768);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
 
@@ -325,7 +341,19 @@ export async function handleCustomerRoutes(
   }
 
   if (pathname === '/api/customer/addresses' && request.method === 'POST') {
-    const parsed = await parseJsonBody<Record<string, unknown>>(request);
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'customer_address_write',
+      limit: 20,
+      windowSeconds: 300,
+      identifier: user.id,
+      identifierLimit: 15,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 32_768);
     if (!parsed.ok) return parsed.response;
 
     const validation = validateAddressInput(parsed.data);
@@ -397,10 +425,22 @@ export async function handleCustomerRoutes(
   }
 
   if (pathname.startsWith('/api/customer/addresses/') && request.method === 'PATCH') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'customer_address_write',
+      limit: 20,
+      windowSeconds: 300,
+      identifier: user.id,
+      identifierLimit: 15,
+    });
+    if (rateLimited) return rateLimited;
+
     const addressId = decodeURIComponent(pathname.slice('/api/customer/addresses/'.length)).trim();
     if (!addressId) return jsonError('Address ID is required.', 400, 'MISSING_ADDRESS_ID');
 
-    const parsed = await parseJsonBody<Record<string, unknown>>(request);
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 32_768);
     if (!parsed.ok) return parsed.response;
     const now = new Date().toISOString();
 
@@ -490,6 +530,18 @@ export async function handleCustomerRoutes(
   }
 
   if (pathname.startsWith('/api/customer/addresses/') && request.method === 'DELETE') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'customer_address_write',
+      limit: 20,
+      windowSeconds: 300,
+      identifier: user.id,
+      identifierLimit: 15,
+    });
+    if (rateLimited) return rateLimited;
+
     const addressId = decodeURIComponent(pathname.slice('/api/customer/addresses/'.length)).trim();
     if (!addressId) return jsonError('Address ID is required.', 400, 'MISSING_ADDRESS_ID');
 
@@ -515,6 +567,11 @@ export async function handleCustomerRoutes(
   // -------------------------------------------------------------------------
   if (pathname === '/api/customer/cart' && request.method === 'GET') {
     if (isSupabaseConfigured(env)) {
+      const persistedCart = await getPersistedCustomerCart(env, user.id);
+      if (persistedCart) {
+        return jsonResponse({ ok: true, items: persistedCart });
+      }
+
       const cartRes = await supabaseAdminFetch(
         env,
         `carts?user_id=eq.${encodeURIComponent(user.id)}&select=id&limit=1`,
@@ -553,7 +610,19 @@ export async function handleCustomerRoutes(
   }
 
   if (pathname === '/api/customer/cart' && request.method === 'PUT') {
-    const parsed = await parseJsonBody<{ items?: unknown }>(request);
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'customer_cart_write',
+      limit: 60,
+      windowSeconds: 300,
+      identifier: user.id,
+      identifierLimit: 60,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<{ items?: unknown }>(request, 65_536);
     if (!parsed.ok) return parsed.response;
     const rawItems = Array.isArray(parsed.data.items) ? parsed.data.items : [];
     if (rawItems.length > 100) {
@@ -580,6 +649,8 @@ export async function handleCustomerRoutes(
     runtimeState.customerCarts.set(user.id, sanitized);
 
     if (isSupabaseConfigured(env)) {
+      await savePersistedCustomerCart(env, user.id, sanitized);
+
       const now = new Date().toISOString();
       const cartUpsert = await supabaseAdminFetch(env, 'carts?on_conflict=user_id', {
         method: 'POST',
@@ -661,7 +732,21 @@ export async function handleCustomerRoutes(
   //    NEVER links guest orders based only on matching email or phone!
   // -------------------------------------------------------------------------
   if (pathname === '/api/customer/orders/claim' && request.method === 'POST') {
-    const parsed = await parseJsonBody<{ orderNumber?: unknown; accessToken?: unknown }>(request);
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'order_claim',
+      limit: 8,
+      windowSeconds: 600,
+      identifier: user.id,
+      identifierLimit: 6,
+      lockoutThreshold: 12,
+      lockoutSeconds: 900,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<{ orderNumber?: unknown; accessToken?: unknown }>(request, 16_384);
     if (!parsed.ok) return parsed.response;
 
     const orderNumber =

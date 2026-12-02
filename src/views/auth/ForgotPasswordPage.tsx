@@ -3,6 +3,10 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { AlertCircle, ArrowLeft, CheckCircle2, Mail } from 'lucide-react';
+import {
+  TurnstileWidget,
+  isTurnstileClientConfigured,
+} from '../../components/TurnstileWidget';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { authService } from '../../services/authService';
@@ -21,6 +25,8 @@ export function ForgotPasswordPage() {
   const [sent, setSent] = useState(false);
   const [error, setError] = useState('');
   const [integrationNotice, setIntegrationNotice] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -33,11 +39,17 @@ export function ForgotPasswordPage() {
       return;
     }
 
+    if (isTurnstileClientConfigured() && !turnstileToken) {
+      setError('Please complete the human verification challenge before continuing.');
+      return;
+    }
+
     setSubmitting(true);
-    const result = await authService.requestPasswordReset(trimmed);
+    const result = await authService.requestPasswordReset(trimmed, turnstileToken);
     setSubmitting(false);
 
     if (!result.ok) {
+      setTurnstileResetKey((k) => k + 1);
       if (result.integrationPending) {
         setIntegrationNotice(
           result.error || 'Password reset requires live Supabase Auth configuration.',
@@ -124,6 +136,12 @@ export function ForgotPasswordPage() {
                   />
                 </div>
               </div>
+
+              <TurnstileWidget
+                action="forgot_password"
+                resetKey={turnstileResetKey}
+                onToken={setTurnstileToken}
+              />
 
               <button
                 type="submit"

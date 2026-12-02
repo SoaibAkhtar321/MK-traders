@@ -8,17 +8,26 @@ import {
   sha256Hex,
   timingSafeEqualString,
 } from '../lib/crypto';
+import { assertProductionPersistence, validateWorkerEnv } from '../lib/env';
 import { isValidEmail, jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+import { enforceRateLimit } from '../lib/rateLimit';
 import {
+  claimProcessedWebhook,
   cleanupExpiredPaymentSessions,
+  deletePendingPaymentSession,
+  getPendingPaymentSession,
+  isSupabaseConfigured,
   recordAuditLog,
+  recordOrderEvent,
   runtimeState,
+  savePendingPaymentSession,
   supabaseAdminFetch,
   upsertRuntimeOrder,
 } from '../lib/state';
+import { verifyTurnstileToken } from '../lib/turnstile';
 import type { Env, PaymentMethodKey } from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
-import { sendOrderNotification } from './notifications';
+import { isEmailConfigured, sendOrderNotification } from './notifications';
 
 const ALLOWED_METHODS: PaymentMethodKey[] = [
   'cod',
@@ -153,6 +162,321 @@ export function detectGatewayConfig(env: Env) {
   };
 }
 
+async function reserveStockForPendingPayment(
+  env: Env,
+  gatewayOrderId: string,
+  orderNumber: string,
+  items: Record<string, unknown>[],
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  if (!isSupabaseConfigured(env)) return { ok: true };
+  const rpcRes = await supabaseAdminFetch(env, 'rpc/reserve_stock_atomic', {
+    method: 'POST',
+    body: JSON.stringify({
+      p_gateway_order_id: gatewayOrderId,
+      p_order_number: orderNumber,
+      p_items: items,
+      p_ttl_minutes: 30,
+    }),
+  });
+  if (!rpcRes || !rpcRes.ok) {
+    // Allow checkout to proceed gracefully if migration 0007 RPC is not yet applied
+    return { ok: true };
+  }
+  const rows = (await rpcRes.json()) as Array<{
+    ok?: boolean;
+    error_code?: string | null;
+    error_product_id?: string | null;
+  }>;
+  if (rows[0] && rows[0].ok === false) {
+    return {
+      ok: false,
+      message: `Insufficient available stock to reserve product "${rows[0].error_product_id || ''}".`,
+    };
+  }
+  return { ok: true };
+}
+
+async function commitStockReservationForPayment(env: Env, gatewayOrderId: string): Promise<void> {
+  if (!isSupabaseConfigured(env) || !gatewayOrderId) return;
+  await supabaseAdminFetch(env, 'rpc/commit_stock_reservation', {
+    method: 'POST',
+    body: JSON.stringify({ p_gateway_order_id: gatewayOrderId }),
+  });
+}
+
+export function buildPaymentSetupChecklist(env: Env) {
+  const envReport = validateWorkerEnv(env);
+  const cfg = detectGatewayConfig(env);
+  return {
+    environment: envReport.environment,
+    mode: cfg.mode,
+    activeProvider: cfg.activeProvider,
+    checks: {
+      supabaseConfigured: envReport.configured.supabase,
+      sessionSecretConfigured: envReport.configured.sessionSecret,
+      turnstileConfigured: envReport.configured.turnstile,
+      emailConfigured: isEmailConfigured(env),
+      cronReconcileConfigured: true,
+      razorpayKeyId: Boolean(env.RAZORPAY_KEY_ID?.trim()),
+      razorpayKeySecret: Boolean(env.RAZORPAY_KEY_SECRET?.trim()),
+      razorpayWebhookSecret: Boolean(env.RAZORPAY_WEBHOOK_SECRET?.trim()),
+      stripePublishableKey: Boolean(env.STRIPE_PUBLISHABLE_KEY?.trim()),
+      stripeSecretKey: Boolean(env.STRIPE_SECRET_KEY?.trim()),
+      stripeWebhookSecret: Boolean(env.STRIPE_WEBHOOK_SECRET?.trim()),
+      cashfreeClientId: Boolean(env.CASHFREE_CLIENT_ID?.trim()),
+      cashfreeClientSecret: Boolean(env.CASHFREE_CLIENT_SECRET?.trim()),
+      cashfreeWebhookSecret: Boolean(env.CASHFREE_WEBHOOK_SECRET?.trim()),
+      cashfreeProductionMode: env.CASHFREE_ENV === 'production',
+    },
+  };
+}
+
+/**
+ * Reconciles stuck pending online payments against Razorpay / Stripe / Cashfree APIs
+ * and releases expired pending-payment stock reservations.
+ * Invoked automatically by Cloudflare Cron Trigger every 15 minutes and on-demand by admins.
+ */
+export async function reconcilePendingPayments(env: Env): Promise<{
+  checkedCount: number;
+  confirmedPaidCount: number;
+  markedAbandonedCount: number;
+  releasedReservationsCount: number;
+  errors: string[];
+  ranAt: string;
+}> {
+  const ranAt = new Date().toISOString();
+  const errors: string[] = [];
+  let checkedCount = 0;
+  let confirmedPaidCount = 0;
+  let markedAbandonedCount = 0;
+  let releasedReservationsCount = 0;
+
+  cleanupExpiredPaymentSessions();
+
+  // 1. Release expired pending-payment stock reservations via SQL RPC
+  if (isSupabaseConfigured(env)) {
+    try {
+      const releaseRes = await supabaseAdminFetch(env, 'rpc/release_expired_stock_reservations', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (releaseRes && releaseRes.ok) {
+        const val = await releaseRes.json();
+        if (typeof val === 'number') {
+          releasedReservationsCount = val;
+        }
+      }
+    } catch {
+      errors.push('Could not run expired reservation release RPC.');
+    }
+  }
+
+  // 2. Fetch stale pending online payment orders (> 15 min old)
+  const cutoffIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const abandonCutoffMs = Date.now() - 60 * 60 * 1000;
+  const staleOrders: Array<Record<string, unknown>> = [];
+
+  if (isSupabaseConfigured(env)) {
+    try {
+      const res = await supabaseAdminFetch(
+        env,
+        `orders?payment_status=eq.pending&payment_provider=in.(razorpay,stripe,cashfree)&created_at=lt.${encodeURIComponent(
+          cutoffIso,
+        )}&select=order_number,payment_provider,payload,created_at&limit=50`,
+        { method: 'GET' },
+      );
+      if (res && res.ok) {
+        const rows = (await res.json()) as Array<{
+          order_number: string;
+          payment_provider: string;
+          payload: Record<string, unknown>;
+          created_at: string;
+        }>;
+        for (const r of rows) {
+          if (r.payload && typeof r.payload === 'object') {
+            staleOrders.push({
+              ...r.payload,
+              orderNumber: r.payload.orderNumber || r.order_number,
+              paymentProvider: r.payload.paymentProvider || r.payment_provider,
+              createdAt: r.payload.createdAt || r.created_at,
+            });
+          }
+        }
+      }
+    } catch {
+      errors.push('Failed to query pending orders from Supabase.');
+    }
+  } else {
+    const cutoffMs = Date.parse(cutoffIso);
+    for (const o of runtimeState.orders) {
+      const prov = String(o.paymentProvider || '');
+      const createdMs = Date.parse(String(o.createdAt || ''));
+      if (
+        String(o.paymentStatus || '') === 'pending' &&
+        (prov === 'razorpay' || prov === 'stripe' || prov === 'cashfree') &&
+        Number.isFinite(createdMs) &&
+        createdMs < cutoffMs
+      ) {
+        staleOrders.push(o);
+      }
+    }
+  }
+
+  // 3. Reconcile each stale pending order against its live gateway API
+  for (const order of staleOrders) {
+    checkedCount += 1;
+    const orderNumber = String(order.orderNumber || '');
+    const provider = String(order.paymentProvider || '');
+    const gatewayOrderId = String(order.gatewayOrderId || '');
+    const createdMs = Date.parse(String(order.createdAt || ''));
+
+    let gatewayOutcome: 'paid' | 'failed' | 'pending' = 'pending';
+    let confirmedPaymentId = '';
+
+    try {
+      if (provider === 'razorpay' && gatewayOrderId && env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET) {
+        const auth = btoa(`${env.RAZORPAY_KEY_ID.trim()}:${env.RAZORPAY_KEY_SECRET.trim()}`);
+        const res = await fetch(
+          `https://api.razorpay.com/v1/orders/${encodeURIComponent(gatewayOrderId)}/payments`,
+          { headers: { Authorization: `Basic ${auth}` } },
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { items?: Array<{ id?: string; status?: string }> };
+          const items = Array.isArray(data.items) ? data.items : [];
+          const captured = items.find((p) => p.status === 'captured');
+          if (captured?.id) {
+            gatewayOutcome = 'paid';
+            confirmedPaymentId = captured.id;
+          } else if (items.length > 0 && items.every((p) => p.status === 'failed')) {
+            gatewayOutcome = 'failed';
+          }
+        }
+      } else if (provider === 'stripe' && gatewayOrderId && env.STRIPE_SECRET_KEY) {
+        const endpoint = gatewayOrderId.startsWith('cs_')
+          ? `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(gatewayOrderId)}`
+          : `https://api.stripe.com/v1/payment_intents/${encodeURIComponent(gatewayOrderId)}`;
+        const res = await fetch(endpoint, {
+          headers: { Authorization: `Bearer ${env.STRIPE_SECRET_KEY.trim()}` },
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            id?: string;
+            status?: string;
+            payment_status?: string;
+            payment_intent?: string;
+          };
+          if (data.status === 'succeeded' || data.payment_status === 'paid') {
+            gatewayOutcome = 'paid';
+            confirmedPaymentId = String(data.payment_intent || data.id || gatewayOrderId);
+          } else if (data.status === 'expired' || data.status === 'canceled') {
+            gatewayOutcome = 'failed';
+          }
+        }
+      } else if (
+        provider === 'cashfree' &&
+        gatewayOrderId &&
+        env.CASHFREE_CLIENT_ID &&
+        env.CASHFREE_CLIENT_SECRET
+      ) {
+        const baseUrl =
+          env.CASHFREE_ENV === 'production'
+            ? 'https://api.cashfree.com'
+            : 'https://sandbox.cashfree.com';
+        const res = await fetch(`${baseUrl}/pg/orders/${encodeURIComponent(gatewayOrderId)}`, {
+          headers: {
+            'x-client-id': env.CASHFREE_CLIENT_ID.trim(),
+            'x-client-secret': env.CASHFREE_CLIENT_SECRET.trim(),
+            'x-api-version': '2023-08-01',
+          },
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { order_status?: string; cf_order_id?: string };
+          if (data.order_status === 'PAID') {
+            gatewayOutcome = 'paid';
+            confirmedPaymentId = String(data.cf_order_id || gatewayOrderId);
+          } else if (data.order_status === 'EXPIRED' || data.order_status === 'TERMINATED') {
+            gatewayOutcome = 'failed';
+          }
+        }
+      }
+    } catch {
+      errors.push(`Gateway check failed for ${orderNumber} (${provider}).`);
+      continue;
+    }
+
+    if (gatewayOutcome === 'paid') {
+      const updated = {
+        ...order,
+        status: 'confirmed_live',
+        paymentStatus: 'paid',
+        gatewayPaymentId: confirmedPaymentId || order.gatewayPaymentId,
+        transactionRef: confirmedPaymentId || order.transactionRef,
+        fulfillmentStatus:
+          order.fulfillmentStatus === 'pending' ? 'confirmed' : order.fulfillmentStatus,
+        updatedAt: new Date().toISOString(),
+      };
+      upsertRuntimeOrder(updated);
+      await persistOrderToSupabase(env, updated);
+      if (gatewayOrderId) {
+        await commitStockReservationForPayment(env, gatewayOrderId);
+        await deletePendingPaymentSession(env, gatewayOrderId);
+      }
+      await recordOrderEvent(env, {
+        orderNumber,
+        eventType: 'payment_reconciled_paid',
+        title: `Payment reconciled & confirmed via ${provider}`,
+        details: { provider, gatewayOrderId, confirmedPaymentId },
+        actorRole: 'system',
+      });
+      const customerObj = (order.customer || {}) as Record<string, unknown>;
+      const customerEmail = String(customerObj.email || '').trim();
+      const customerName = String(customerObj.fullName || 'Customer').trim();
+      if (customerEmail) {
+        await sendOrderNotification(env, 'payment_confirmed', customerEmail, {
+          orderNumber,
+          customerName,
+          totalINR: Number(order.totalINR || 0),
+          trackingUrl: buildPublicTrackingUrl(env, orderNumber),
+        });
+      }
+      confirmedPaidCount += 1;
+    } else if (
+      gatewayOutcome === 'failed' ||
+      (Number.isFinite(createdMs) && createdMs < abandonCutoffMs)
+    ) {
+      const nextStatus = gatewayOutcome === 'failed' ? 'failed' : 'abandoned';
+      const updated = {
+        ...order,
+        paymentStatus: nextStatus,
+        fulfillmentStatus: 'cancelled',
+        updatedAt: new Date().toISOString(),
+      };
+      upsertRuntimeOrder(updated);
+      await persistOrderToSupabase(env, updated);
+      if (gatewayOrderId) {
+        await deletePendingPaymentSession(env, gatewayOrderId);
+      }
+      await recordOrderEvent(env, {
+        orderNumber,
+        eventType: `payment_reconciled_${nextStatus}`,
+        title: `Stale pending payment marked ${nextStatus} during reconciliation`,
+        details: { provider, gatewayOrderId },
+        actorRole: 'system',
+      });
+      markedAbandonedCount += 1;
+    }
+  }
+
+  return {
+    checkedCount,
+    confirmedPaidCount,
+    markedAbandonedCount,
+    releasedReservationsCount,
+    errors,
+    ranAt,
+  };
+}
+
 async function persistOrderToSupabase(env: Env, order: Record<string, unknown>): Promise<void> {
   await supabaseAdminFetch(env, 'orders', {
     method: 'POST',
@@ -171,6 +495,52 @@ async function persistOrderToSupabase(env: Env, order: Record<string, unknown>):
       updated_at: new Date().toISOString(),
     }),
   });
+}
+
+async function findOrderForWebhook(
+  env: Env,
+  gatewayOrderId: string,
+  orderNumberHint?: string,
+): Promise<Record<string, unknown> | null> {
+  const memMatch =
+    runtimeState.orders.find(
+      (o) =>
+        String(o.gatewayOrderId) === gatewayOrderId ||
+        (orderNumberHint && String(o.orderNumber) === orderNumberHint),
+    ) || null;
+  if (memMatch) return memMatch;
+
+  // Check pending payment session first (handles case where webhook arrives before client verify)
+  const pending = await getPendingPaymentSession(env, gatewayOrderId);
+  if (pending?.draftOrder) {
+    return pending.draftOrder;
+  }
+
+  if (isSupabaseConfigured(env)) {
+    if (orderNumberHint) {
+      const byNum = await supabaseAdminFetch(
+        env,
+        `orders?order_number=eq.${encodeURIComponent(orderNumberHint)}&select=payload&limit=1`,
+        { method: 'GET' },
+      );
+      if (byNum && byNum.ok) {
+        const rows = (await byNum.json()) as { payload?: Record<string, unknown> }[];
+        if (rows[0]?.payload) return rows[0].payload;
+      }
+    }
+
+    const byGateway = await supabaseAdminFetch(
+      env,
+      `orders?payload->>gatewayOrderId=eq.${encodeURIComponent(gatewayOrderId)}&select=payload&limit=1`,
+      { method: 'GET' },
+    );
+    if (byGateway && byGateway.ok) {
+      const rows = (await byGateway.json()) as { payload?: Record<string, unknown> }[];
+      if (rows[0]?.payload) return rows[0].payload;
+    }
+  }
+
+  return null;
 }
 
 export async function handlePaymentRoutes(
@@ -230,12 +600,38 @@ export async function handlePaymentRoutes(
     return jsonResponse(detectGatewayConfig(env));
   }
 
+  // 2b. Admin Payment Setup Checklist (booleans only, zero secret values)
+  if (pathname === '/api/admin/payments/checklist' && request.method === 'GET') {
+    const guard = await requireAdmin(request, env, 'payments:read');
+    if (!guard.authorized) return guard.response;
+    return jsonResponse(buildPaymentSetupChecklist(env));
+  }
+
+  // 2c. Admin On-Demand Payment Reconciliation
+  if (pathname === '/api/admin/payments/reconcile' && request.method === 'POST') {
+    const guard = await requireAdmin(request, env, 'payments:manage');
+    if (!guard.authorized) return guard.response;
+    const summary = await reconcilePendingPayments(env);
+    await recordAuditLog(env, {
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+      action: 'payments_reconciled_manual',
+      entityType: 'payment',
+      entityId: 'reconcile_job',
+      changes: summary as unknown as Record<string, unknown>,
+    });
+    return jsonResponse({ ok: true, result: summary });
+  }
+
   // 3. Create Online Payment Order (live gateways only; never simulates paid online orders)
   if (pathname === '/api/payments/create-order' && request.method === 'POST') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
     cleanupExpiredPaymentSessions();
     const config = detectGatewayConfig(env);
 
-    const parsed = await parseJsonBody<Record<string, unknown>>(request);
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 131_072);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
 
@@ -244,6 +640,24 @@ export async function handlePaymentRoutes(
       body.customer && typeof body.customer === 'object'
         ? (body.customer as Record<string, unknown>)
         : null;
+    const emailVal = typeof customer?.email === 'string' ? customer.email.trim() : '';
+    const phoneVal = typeof customer?.phone === 'string' ? customer.phone.replace(/\D/g, '') : '';
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'payment_create',
+      limit: 15,
+      windowSeconds: 300,
+      identifier: emailVal || phoneVal || null,
+      identifierLimit: 10,
+    });
+    if (rateLimited) return rateLimited;
+
+    const verifiedCustomer = await verifySupabaseCustomerJwt(request, env);
+    if (!verifiedCustomer) {
+      const turnstile = await verifyTurnstileToken(request, env, body.turnstileToken);
+      if (!turnstile.ok) return turnstile.response;
+    }
+
     const method = String(body.paymentMethod || 'upi') as PaymentMethodKey;
     const currency = typeof body.currency === 'string' ? body.currency.toUpperCase() : 'INR';
 
@@ -276,7 +690,6 @@ export async function handlePaymentRoutes(
       );
     }
 
-    const emailVal = typeof customer?.email === 'string' ? customer.email.trim() : '';
     if (
       rawItems.length === 0 ||
       !customer ||
@@ -443,7 +856,6 @@ export async function handlePaymentRoutes(
     // Generate cryptographically random 256-bit guest access token (only SHA-256 hash stored at rest)
     const guestAccessToken = randomHex(32);
     const guestAccessTokenHash = await sha256Hex(guestAccessToken);
-    const verifiedCustomer = await verifySupabaseCustomerJwt(request, env);
     const verifiedUserId = verifiedCustomer ? verifiedCustomer.id : null;
     const isGuestOrder = !verifiedUserId;
 
@@ -508,7 +920,12 @@ export async function handlePaymentRoutes(
           );
         }
 
-        runtimeState.pendingPayments.set(rzpData.id, {
+        const rsv = await reserveStockForPendingPayment(env, rzpData.id, orderNumber, verifiedItems);
+        if (!rsv.ok) {
+          return jsonError(rsv.message, 400, 'INSUFFICIENT_STOCK');
+        }
+
+        const saved = await savePendingPaymentSession(env, {
           orderNumber,
           provider: 'razorpay',
           gatewayOrderId: rzpData.id,
@@ -517,8 +934,12 @@ export async function handlePaymentRoutes(
           method,
           createdAt: Date.now(),
           guestAccessToken,
+          guestAccessTokenHash,
           draftOrder: { ...draftOrder, gatewayOrderId: rzpData.id },
         });
+        if (!saved) {
+          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+        }
 
         return jsonResponse({
           mode: 'live',
@@ -571,7 +992,12 @@ export async function handlePaymentRoutes(
           );
         }
 
-        runtimeState.pendingPayments.set(stripeData.id, {
+        const rsv = await reserveStockForPendingPayment(env, stripeData.id, orderNumber, verifiedItems);
+        if (!rsv.ok) {
+          return jsonError(rsv.message, 400, 'INSUFFICIENT_STOCK');
+        }
+
+        const saved = await savePendingPaymentSession(env, {
           orderNumber,
           provider: 'stripe',
           gatewayOrderId: stripeData.id,
@@ -580,8 +1006,12 @@ export async function handlePaymentRoutes(
           method,
           createdAt: Date.now(),
           guestAccessToken,
+          guestAccessTokenHash,
           draftOrder: { ...draftOrder, gatewayOrderId: stripeData.id },
         });
+        if (!saved) {
+          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+        }
 
         return jsonResponse({
           mode: 'live',
@@ -647,7 +1077,12 @@ export async function handlePaymentRoutes(
           );
         }
 
-        runtimeState.pendingPayments.set(orderNumber, {
+        const rsv = await reserveStockForPendingPayment(env, orderNumber, orderNumber, verifiedItems);
+        if (!rsv.ok) {
+          return jsonError(rsv.message, 400, 'INSUFFICIENT_STOCK');
+        }
+
+        const saved = await savePendingPaymentSession(env, {
           orderNumber,
           provider: 'cashfree',
           gatewayOrderId: orderNumber,
@@ -656,8 +1091,12 @@ export async function handlePaymentRoutes(
           method,
           createdAt: Date.now(),
           guestAccessToken,
+          guestAccessTokenHash,
           draftOrder: { ...draftOrder, gatewayOrderId: orderNumber },
         });
+        if (!saved) {
+          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+        }
 
         return jsonResponse({
           mode: 'live',
@@ -680,7 +1119,7 @@ export async function handlePaymentRoutes(
       // Direct Bank Transfer / Wire Order (paymentStatus stays strictly 'pending')
       if (method === 'bank_transfer') {
         const refId = `bnk_ord_${randomHex(6)}`;
-        runtimeState.pendingPayments.set(refId, {
+        const saved = await savePendingPaymentSession(env, {
           orderNumber,
           provider: 'sandbox',
           gatewayOrderId: refId,
@@ -689,8 +1128,12 @@ export async function handlePaymentRoutes(
           method: 'bank_transfer',
           createdAt: Date.now(),
           guestAccessToken,
+          guestAccessTokenHash,
           draftOrder: { ...draftOrder, gatewayOrderId: refId },
         });
+        if (!saved) {
+          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+        }
 
         return jsonResponse({
           mode: 'sandbox',
@@ -725,13 +1168,23 @@ export async function handlePaymentRoutes(
 
   // 4. Verify Payment (Live Razorpay / Stripe / Cashfree or Pending Bank Transfer only)
   if (pathname === '/api/payments/verify' && request.method === 'POST') {
-    const parsed = await parseJsonBody<Record<string, unknown>>(request);
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'payment_verify',
+      limit: 20,
+      windowSeconds: 300,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 32_768);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
 
     const gatewayOrderId =
       typeof body.gatewayOrderId === 'string' ? body.gatewayOrderId.trim() : '';
-    const session = runtimeState.pendingPayments.get(gatewayOrderId);
+    const session = await getPendingPaymentSession(env, gatewayOrderId);
     if (!session) {
       return jsonError(
         'Payment session not found or expired. Please retry checkout.',
@@ -785,7 +1238,16 @@ export async function handlePaymentRoutes(
       };
       upsertRuntimeOrder(finalizedOrder);
       await persistOrderToSupabase(env, finalizedOrder);
-      runtimeState.pendingPayments.delete(gatewayOrderId);
+      await commitStockReservationForPayment(env, gatewayOrderId);
+      await deletePendingPaymentSession(env, gatewayOrderId);
+
+      await recordOrderEvent(env, {
+        orderNumber: session.orderNumber,
+        eventType: 'payment_verified',
+        title: `Razorpay payment verified (${paymentId})`,
+        details: { provider: 'razorpay', paymentId, totalINR: verifiedTotalINR },
+        actorRole: 'system',
+      });
 
       await recordAuditLog(env, {
         actorRole: 'system',
@@ -840,7 +1302,15 @@ export async function handlePaymentRoutes(
         };
         upsertRuntimeOrder(finalizedOrder);
         await persistOrderToSupabase(env, finalizedOrder);
-        runtimeState.pendingPayments.delete(gatewayOrderId);
+        await commitStockReservationForPayment(env, gatewayOrderId);
+        await deletePendingPaymentSession(env, gatewayOrderId);
+        await recordOrderEvent(env, {
+          orderNumber: session.orderNumber,
+          eventType: 'payment_verified',
+          title: `Stripe payment verified (${intent.id || gatewayOrderId})`,
+          details: { provider: 'stripe', paymentId: intent.id, totalINR: verifiedTotalINR },
+          actorRole: 'system',
+        });
 
         const emailResult = customerEmail
           ? await sendOrderNotification(env, 'payment_confirmed', customerEmail, {
@@ -899,7 +1369,15 @@ export async function handlePaymentRoutes(
         };
         upsertRuntimeOrder(finalizedOrder);
         await persistOrderToSupabase(env, finalizedOrder);
-        runtimeState.pendingPayments.delete(gatewayOrderId);
+        await commitStockReservationForPayment(env, gatewayOrderId);
+        await deletePendingPaymentSession(env, gatewayOrderId);
+        await recordOrderEvent(env, {
+          orderNumber: session.orderNumber,
+          eventType: 'payment_verified',
+          title: `Cashfree payment verified (${txRef})`,
+          details: { provider: 'cashfree', paymentId: txRef, totalINR: verifiedTotalINR },
+          actorRole: 'system',
+        });
 
         const emailResult = customerEmail
           ? await sendOrderNotification(env, 'payment_confirmed', customerEmail, {
@@ -942,7 +1420,7 @@ export async function handlePaymentRoutes(
       };
       upsertRuntimeOrder(finalizedOrder);
       await persistOrderToSupabase(env, finalizedOrder);
-      runtimeState.pendingPayments.delete(gatewayOrderId);
+      await deletePendingPaymentSession(env, gatewayOrderId);
 
       const emailResult = customerEmail
         ? await sendOrderNotification(env, 'order_received', customerEmail, {
@@ -969,10 +1447,16 @@ export async function handlePaymentRoutes(
     );
   }
 
-  // 5. Payment Webhooks (raw-body HMAC verification + idempotency protection)
+  // 5. Payment Webhooks (exempt from IP rate limits; strict raw-body HMAC + persisted DB idempotency)
   if (pathname.startsWith('/api/payments/webhook/') && request.method === 'POST') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
     const provider = pathname.slice('/api/payments/webhook/'.length).trim().toLowerCase();
     const rawBuffer = await request.arrayBuffer();
+    if (rawBuffer.byteLength > 1024 * 1024) {
+      return jsonError('Webhook payload exceeds size limit.', 413, 'PAYLOAD_TOO_LARGE');
+    }
     const rawText = new TextDecoder().decode(rawBuffer);
 
     let payload: Record<string, unknown> = {};
@@ -995,10 +1479,13 @@ export async function handlePaymentRoutes(
 
       const eventId =
         request.headers.get('x-razorpay-event-id') || `rzp_${await sha256Hex(rawText)}`;
-      if (runtimeState.processedWebhookIds.has(eventId)) {
+      const claim = await claimProcessedWebhook(env, 'razorpay', eventId);
+      if (claim === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true });
       }
-      runtimeState.processedWebhookIds.add(eventId);
+      if (claim === 'error') {
+        return jsonError('Webhook persistence temporarily unavailable.', 503, 'WEBHOOK_STORE_UNAVAILABLE');
+      }
 
       const event = payload.event;
       const entity = (
@@ -1006,13 +1493,14 @@ export async function handlePaymentRoutes(
       )?.entity as Record<string, unknown> | undefined;
 
       if (event === 'payment.captured' && entity?.order_id) {
-        const match = runtimeState.orders.find(
-          (o) => String(o.gatewayOrderId) === String(entity.order_id),
-        );
+        const gatewayOrderId = String(entity.order_id);
+        const match = await findOrderForWebhook(env, gatewayOrderId);
         if (match) {
           const updated = {
             ...match,
+            status: 'confirmed_live',
             paymentStatus: 'paid',
+            gatewayOrderId,
             gatewayPaymentId: entity.id,
             transactionRef: entity.id,
             fulfillmentStatus:
@@ -1020,6 +1508,15 @@ export async function handlePaymentRoutes(
           };
           upsertRuntimeOrder(updated);
           await persistOrderToSupabase(env, updated);
+          await commitStockReservationForPayment(env, gatewayOrderId);
+          await deletePendingPaymentSession(env, gatewayOrderId);
+          await recordOrderEvent(env, {
+            orderNumber: String(match.orderNumber),
+            eventType: 'webhook_payment_captured',
+            title: `Razorpay webhook captured (${String(entity.id || '')})`,
+            details: { provider: 'razorpay', eventId, paymentId: entity.id },
+            actorRole: 'system',
+          });
           await recordAuditLog(env, {
             actorRole: 'system',
             action: 'webhook_payment_captured',
@@ -1054,33 +1551,56 @@ export async function handlePaymentRoutes(
 
       const eventId =
         typeof payload.id === 'string' && payload.id ? payload.id : `str_${await sha256Hex(rawText)}`;
-      if (runtimeState.processedWebhookIds.has(eventId)) {
+      const claim = await claimProcessedWebhook(env, 'stripe', eventId);
+      if (claim === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true });
       }
-      runtimeState.processedWebhookIds.add(eventId);
+      if (claim === 'error') {
+        return jsonError('Webhook persistence temporarily unavailable.', 503, 'WEBHOOK_STORE_UNAVAILABLE');
+      }
 
       if (payload.type === 'payment_intent.succeeded') {
-        const piId = ((payload.data as Record<string, unknown>)?.object as Record<string, unknown>)
-          ?.id;
-        const match = runtimeState.orders.find((o) => String(o.gatewayOrderId) === String(piId));
-        if (match) {
-          const updated = {
-            ...match,
-            paymentStatus: 'paid',
-            gatewayPaymentId: piId,
-            transactionRef: piId,
-            fulfillmentStatus:
-              match.fulfillmentStatus === 'pending' ? 'confirmed' : match.fulfillmentStatus,
-          };
-          upsertRuntimeOrder(updated);
-          await persistOrderToSupabase(env, updated);
-          await recordAuditLog(env, {
-            actorRole: 'system',
-            action: 'webhook_payment_captured',
-            entityType: 'payment',
-            entityId: String(match.orderNumber),
-            changes: { provider: 'stripe', eventId, paymentId: piId },
-          });
+        const piObj = (payload.data as Record<string, unknown>)?.object as
+          | Record<string, unknown>
+          | undefined;
+        const piId = piObj?.id ? String(piObj.id) : '';
+        const orderNumberHint =
+          (piObj?.metadata as Record<string, unknown> | undefined)?.order_number
+            ? String((piObj?.metadata as Record<string, unknown>).order_number)
+            : undefined;
+
+        if (piId) {
+          const match = await findOrderForWebhook(env, piId, orderNumberHint);
+          if (match) {
+            const updated = {
+              ...match,
+              status: 'confirmed_live',
+              paymentStatus: 'paid',
+              gatewayOrderId: piId,
+              gatewayPaymentId: piId,
+              transactionRef: piId,
+              fulfillmentStatus:
+                match.fulfillmentStatus === 'pending' ? 'confirmed' : match.fulfillmentStatus,
+            };
+            upsertRuntimeOrder(updated);
+            await persistOrderToSupabase(env, updated);
+            await commitStockReservationForPayment(env, piId);
+            await deletePendingPaymentSession(env, piId);
+            await recordOrderEvent(env, {
+              orderNumber: String(match.orderNumber),
+              eventType: 'webhook_payment_captured',
+              title: `Stripe webhook captured (${piId})`,
+              details: { provider: 'stripe', eventId, paymentId: piId },
+              actorRole: 'system',
+            });
+            await recordAuditLog(env, {
+              actorRole: 'system',
+              action: 'webhook_payment_captured',
+              entityType: 'payment',
+              entityId: String(match.orderNumber),
+              changes: { provider: 'stripe', eventId, paymentId: piId },
+            });
+          }
         }
       }
       return jsonResponse({ received: true, eventId });
@@ -1099,29 +1619,39 @@ export async function handlePaymentRoutes(
       }
 
       const eventId = `cf_${ts}_${await sha256Hex(rawText)}`;
-      if (runtimeState.processedWebhookIds.has(eventId)) {
+      const claim = await claimProcessedWebhook(env, 'cashfree', eventId);
+      if (claim === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true });
       }
-      runtimeState.processedWebhookIds.add(eventId);
+      if (claim === 'error') {
+        return jsonError('Webhook persistence temporarily unavailable.', 503, 'WEBHOOK_STORE_UNAVAILABLE');
+      }
 
       const orderId = (
         (payload.data as Record<string, unknown>)?.order as Record<string, unknown>
       )?.order_id;
       if (payload.type === 'PAYMENT_SUCCESS_WEBHOOK' && orderId) {
-        const match = runtimeState.orders.find(
-          (o) =>
-            String(o.orderNumber) === String(orderId) ||
-            String(o.gatewayOrderId) === String(orderId),
-        );
+        const orderIdStr = String(orderId);
+        const match = await findOrderForWebhook(env, orderIdStr, orderIdStr);
         if (match) {
           const updated = {
             ...match,
+            status: 'confirmed_live',
             paymentStatus: 'paid',
             fulfillmentStatus:
               match.fulfillmentStatus === 'pending' ? 'confirmed' : match.fulfillmentStatus,
           };
           upsertRuntimeOrder(updated);
           await persistOrderToSupabase(env, updated);
+          await commitStockReservationForPayment(env, orderIdStr);
+          await deletePendingPaymentSession(env, orderIdStr);
+          await recordOrderEvent(env, {
+            orderNumber: String(match.orderNumber),
+            eventType: 'webhook_payment_captured',
+            title: `Cashfree webhook captured (${orderIdStr})`,
+            details: { provider: 'cashfree', eventId },
+            actorRole: 'system',
+          });
           await recordAuditLog(env, {
             actorRole: 'system',
             action: 'webhook_payment_captured',

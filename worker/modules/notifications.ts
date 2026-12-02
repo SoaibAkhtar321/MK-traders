@@ -155,3 +155,66 @@ export async function sendOrderNotification(
     };
   }
 }
+
+/**
+ * Sends a low-stock alert email to the configured admin/store contact email via Resend.
+ */
+export async function sendLowStockAdminNotification(
+  env: Env,
+  recipientEmail: string,
+  data: {
+    productId: string;
+    productName: string;
+    sku?: string | null;
+    newQuantity: number;
+    threshold: number;
+    reason?: string;
+  },
+): Promise<NotificationResult> {
+  if (!isEmailConfigured(env)) {
+    return { sent: false, provider: 'none', reason: 'EMAIL_NOT_CONFIGURED' };
+  }
+  const to = recipientEmail.trim();
+  if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to) || to.includes('example.com')) {
+    return { sent: false, provider: 'none', reason: 'INVALID_RECIPIENT' };
+  }
+
+  const prodName = escapeHtml(data.productName || data.productId);
+  const skuLabel = data.sku ? ` (SKU: ${escapeHtml(data.sku)})` : '';
+  const subject = `[Low Stock Alert] ${data.productName || data.productId} — ${data.newQuantity} left`;
+  const html = `
+    <div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;padding:24px;background:#F8F6F1;color:#1F241E;">
+      <div style="background:#8F2420;color:#ffffff;padding:14px 18px;border-radius:8px 8px 0 0;">
+        <strong>MK Traders — Inventory Low-Stock Alert</strong>
+      </div>
+      <div style="background:#ffffff;padding:20px;border:1px solid #DED6C6;border-top:none;border-radius:0 0 8px 8px;">
+        <p style="margin:0 0 10px;font-size:14px;"><strong>${prodName}</strong>${skuLabel} has reached <strong>${data.newQuantity} unit(s)</strong> (alert threshold: ${data.threshold}).</p>
+        ${data.reason ? `<p style="margin:0 0 10px;font-size:13px;color:#454D43;">Trigger: ${escapeHtml(data.reason)}</p>` : ''}
+        <p style="margin:0;font-size:12px;color:#5B6158;">Review stock levels in MK Traders Admin → Inventory.</p>
+      </div>
+    </div>
+  `.trim();
+
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.EMAIL_API_KEY!.trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: env.EMAIL_FROM!.trim(),
+        to: [to],
+        subject,
+        html,
+        text: `${subject}\n${data.productName}${data.sku ? ` (${data.sku})` : ''} now has ${data.newQuantity} unit(s) remaining (threshold ${data.threshold}).`,
+      }),
+    });
+    if (!res.ok) return { sent: false, provider: 'resend', reason: `RESEND_HTTP_${res.status}` };
+    const body = (await res.json()) as { id?: string };
+    return { sent: true, provider: 'resend', messageId: body.id };
+  } catch {
+    return { sent: false, provider: 'resend', reason: 'NETWORK_ERROR' };
+  }
+}
+

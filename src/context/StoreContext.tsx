@@ -19,6 +19,11 @@ import {
   type ReconciledCartItem,
 } from '../lib/cartUtils';
 import { customerApi } from '../services/authService';
+import {
+  addCustomerWishlistItem,
+  fetchCustomerWishlist,
+  removeCustomerWishlistItem,
+} from '../services/paymentGateway';
 import { enquiryService, paymentSandboxService } from '../services/storeServices';
 import { useAuth } from './AuthContext';
 import {
@@ -58,6 +63,10 @@ interface StoreContextValue {
   products: Product[];
   /** Complete catalog including draft & archived items for Admin */
   allProducts: Product[];
+  catalogLoading: boolean;
+  catalogError: string | null;
+  catalogSource: 'supabase' | 'dev-seed' | 'local';
+  refreshCatalog: () => Promise<void>;
   managedCategories: ManagedCategory[];
   promoBanners: PromoBanner[];
   businessSettings: BusinessSettings;
@@ -70,6 +79,8 @@ interface StoreContextValue {
   cartCount: number;
   likedProductIds: string[];
   likedCount: number;
+  recentlyViewedIds: string[];
+  recordRecentlyViewed: (productId: string) => void;
   subtotalINR: number;
   volumeSavingsINR: number;
   promoCode: string | null;
@@ -188,6 +199,7 @@ const ORDER_KEY = 'mk_traders_last_order_v1';
 const PINCODE_KEY = 'mk_traders_delivery_pincode_v1';
 const ACCOUNT_KEY = 'mk_traders_demo_account_v1';
 const ADDRESSES_KEY = 'mk_traders_saved_addresses_v1';
+const RECENTLY_VIEWED_KEY = 'mk_traders_recently_viewed_v1';
 
 const DEFAULT_MANAGED_CATEGORIES: ManagedCategory[] = CATEGORIES.map((c, idx) => ({
   ...c,
@@ -306,7 +318,12 @@ export function StoreProvider({
   // Deterministic initial state on SSR and first client render prevents React hydration mismatches
   const [hasHydrated, setHasHydrated] = useState(false);
   const [allProducts, setProducts] = useState<Product[]>(() =>
-    initialProducts && initialProducts.length > 0 ? initialProducts : getDefaultProducts(),
+    initialProducts ? initialProducts : getDefaultProducts(),
+  );
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogSource, setCatalogSource] = useState<'supabase' | 'dev-seed' | 'local'>(
+    initialProducts ? 'supabase' : 'dev-seed',
   );
   const [managedCategories, setManagedCategories] = useState<ManagedCategory[]>(
     DEFAULT_MANAGED_CATEGORIES,
@@ -333,12 +350,53 @@ export function StoreProvider({
   const [checkoutDraft, setCheckoutDraftState] = useState<CheckoutDraft | null>(null);
   const [lastOrder, setLastOrderState] = useState<DemoOrderRecord | null>(null);
   const [likedProductIds, setLikedProductIds] = useState<string[]>([]);
+  const [recentlyViewedIds, setRecentlyViewedIds] = useState<string[]>([]);
+
+  const refreshCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    setCatalogError(null);
+    try {
+      const res = await fetch('/api/products', { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setCatalogError(
+          typeof data?.error === 'string'
+            ? data.error
+            : 'Unable to load live catalog right now.',
+        );
+        return;
+      }
+      if (Array.isArray(data?.products)) {
+        const src = data?.source === 'supabase' ? 'supabase' : 'dev-seed';
+        setCatalogSource(src);
+        if (src === 'supabase' || data.products.length > 0) {
+          setProducts(
+            (data.products as Product[]).map((p) => ({
+              ...p,
+              status: p.status || 'published',
+              enableBuyNow: p.enableBuyNow ?? true,
+              enableBulkEnquiry: p.enableBulkEnquiry ?? true,
+            })),
+          );
+        }
+      }
+    } catch {
+      setCatalogError('Network error while refreshing product catalog.');
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
 
   // Hydrate persisted client-only storage safely on mount (preserves guest cart & checkout session)
   useEffect(() => {
     try {
-      const savedProds = loadSavedProducts();
-      if (savedProds) setProducts(savedProds);
+      if (!initialProducts) {
+        const savedProds = loadSavedProducts();
+        if (savedProds) {
+          setProducts(savedProds);
+          setCatalogSource('local');
+        }
+      }
 
       const savedCats = loadSavedCategories();
       if (savedCats) setManagedCategories(savedCats);
@@ -404,17 +462,35 @@ export function StoreProvider({
           setLikedProductIds(parsedLikes.filter((id): id is string => typeof id === 'string'));
         }
       }
+
+      const savedRecent = localStorage.getItem(RECENTLY_VIEWED_KEY);
+      if (savedRecent) {
+        const parsedRecent = JSON.parse(savedRecent);
+        if (Array.isArray(parsedRecent)) {
+          setRecentlyViewedIds(
+            parsedRecent.filter((id): id is string => typeof id === 'string').slice(0, 8),
+          );
+        }
+      }
     } catch {
       // Gracefully ignore malformed storage entries
     } finally {
       setHasHydrated(true);
     }
-  }, []);
+  }, [initialProducts]);
+
+  // Fetch authoritative live catalog from /api/products on client mount
+  useEffect(() => {
+    if (!hasHydrated) return;
+    void refreshCatalog();
+  }, [hasHydrated, refreshCatalog]);
 
   const { isAuthenticated, accessToken, profile } = useAuth();
   const mergedForUserRef = useRef<string | null>(null);
   const cartItemsRef = useRef<CartItem[]>(cartItems);
   cartItemsRef.current = cartItems;
+  const likedProductIdsRef = useRef<string[]>(likedProductIds);
+  likedProductIdsRef.current = likedProductIds;
 
   const [isCartDrawerOpen, setIsCartDrawerOpen] = useState(false);
   const [quoteModal, setQuoteModal] = useState<QuoteModalState>({ isOpen: false });
@@ -465,6 +541,19 @@ export function StoreProvider({
       const addrRes = await customerApi.getAddresses(accessToken);
       if (!cancelled && addrRes.ok && Array.isArray(addrRes.data)) {
         setSavedAddresses(addrRes.data);
+      }
+
+      // 3. Merge guest wishlist with persisted account wishlist
+      const remoteWishlist = await fetchCustomerWishlist(accessToken);
+      if (!cancelled && Array.isArray(remoteWishlist)) {
+        const guestLikes = likedProductIdsRef.current;
+        const mergedLikes = Array.from(new Set([...remoteWishlist, ...guestLikes]));
+        setLikedProductIds(mergedLikes);
+        for (const id of guestLikes) {
+          if (!remoteWishlist.includes(id)) {
+            addCustomerWishlistItem(accessToken, id).catch(() => {});
+          }
+        }
       }
     }
 
@@ -551,6 +640,15 @@ export function StoreProvider({
       // ignore
     }
   }, [hasHydrated, likedProductIds]);
+
+  useEffect(() => {
+    if (!hasHydrated) return;
+    try {
+      localStorage.setItem(RECENTLY_VIEWED_KEY, JSON.stringify(recentlyViewedIds));
+    } catch {
+      // ignore
+    }
+  }, [hasHydrated, recentlyViewedIds]);
 
   useEffect(() => {
     if (!hasHydrated) return;
@@ -1274,23 +1372,39 @@ export function StoreProvider({
 
   const toggleLikeProduct = useCallback(
     (product: Product) => {
-      setLikedProductIds((prev) => {
-        const exists = prev.includes(product.id);
-        showToast(
-          exists
-            ? `Removed ${product.name} from wishlist.`
-            : `Saved ${product.name} to wishlist.`,
-        );
-        return exists ? prev.filter((id) => id !== product.id) : [...prev, product.id];
-      });
+      const exists = likedProductIdsRef.current.includes(product.id);
+      setLikedProductIds((prev) =>
+        exists ? prev.filter((id) => id !== product.id) : Array.from(new Set([product.id, ...prev])),
+      );
+      showToast(
+        exists
+          ? `Removed ${product.name} from wishlist.`
+          : `Saved ${product.name} to wishlist.`,
+      );
+      if (isAuthenticated && accessToken) {
+        if (exists) {
+          removeCustomerWishlistItem(accessToken, product.id).catch(() => {});
+        } else {
+          addCustomerWishlistItem(accessToken, product.id).catch(() => {});
+        }
+      }
     },
-    [showToast],
+    [showToast, isAuthenticated, accessToken],
   );
+
+  const recordRecentlyViewed = useCallback((productId: string) => {
+    if (!productId) return;
+    setRecentlyViewedIds((prev) => [productId, ...prev.filter((id) => id !== productId)].slice(0, 8));
+  }, []);
 
   const value = useMemo<StoreContextValue>(
     () => ({
       products,
       allProducts,
+      catalogLoading,
+      catalogError,
+      catalogSource,
+      refreshCatalog,
       managedCategories,
       promoBanners,
       businessSettings,
@@ -1303,6 +1417,8 @@ export function StoreProvider({
       cartCount,
       likedProductIds,
       likedCount: likedProductIds.length,
+      recentlyViewedIds,
+      recordRecentlyViewed,
       subtotalINR,
       volumeSavingsINR,
       promoCode,
@@ -1371,6 +1487,10 @@ export function StoreProvider({
     [
       products,
       allProducts,
+      catalogLoading,
+      catalogError,
+      catalogSource,
+      refreshCatalog,
       managedCategories,
       promoBanners,
       businessSettings,
@@ -1382,6 +1502,8 @@ export function StoreProvider({
       directCheckoutItem,
       cartCount,
       likedProductIds,
+      recentlyViewedIds,
+      recordRecentlyViewed,
       subtotalINR,
       volumeSavingsINR,
       promoCode,
