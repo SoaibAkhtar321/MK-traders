@@ -8,6 +8,10 @@
   "observability": {
     "enabled": true
   },
+  // Automated payment reconciliation and expired stock-hold release every 15 minutes.
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
   // Cloudflare R2 bucket binding for product, category, and banner media.
   "r2_buckets": [
     {
@@ -26,6 +30,9 @@
       "name": "mk-traders-api",
       "observability": {
         "enabled": true
+      },
+      "triggers": {
+        "crons": ["*/15 * * * *"]
       },
       "r2_buckets": [
         {

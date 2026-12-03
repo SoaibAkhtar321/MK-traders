@@ -6,6 +6,7 @@ import { CategoryPage } from '../../../views/CategoryPage';
 import {
   buildBreadcrumbJsonLd,
   buildCollectionJsonLd,
+  buildFaqJsonLd,
   buildPageMetadata,
 } from '../../../lib/seo';
 import {
@@ -38,7 +39,8 @@ export async function generateMetadata({
     title: category.seoTitle,
     description: category.seoDescription,
     path: `/category/${category.slug}`,
-    image: category.heroImage,
+    canonicalUrl: category.canonicalUrl,
+    image: category.ogImage || category.heroImage,
   });
 }
 
@@ -59,19 +61,26 @@ export default async function Page({
   }
 
   const products = await getServerProductsByCategory(category.slug);
+  const validFaqs = (category.faqEntries || []).filter(
+    (f) => f.question?.trim() && f.answer?.trim(),
+  );
+
+  const jsonLdItems: Record<string, unknown>[] = [
+    buildCollectionJsonLd(category, products),
+    buildBreadcrumbJsonLd([
+      { name: 'Home', path: '/' },
+      { name: 'Categories', path: '/categories' },
+      { name: category.name, path: `/category/${category.slug}` },
+    ]),
+  ];
+
+  if (validFaqs.length > 0) {
+    jsonLdItems.push(buildFaqJsonLd(validFaqs));
+  }
 
   return (
     <>
-      <JsonLd
-        data={[
-          buildCollectionJsonLd(category, products),
-          buildBreadcrumbJsonLd([
-            { name: 'Home', path: '/' },
-            { name: 'Categories', path: '/categories' },
-            { name: category.name, path: `/category/${category.slug}` },
-          ]),
-        ]}
-      />
+      <JsonLd data={jsonLdItems} />
       <Suspense fallback={null}>
         <CategoryPage slug={category.slug} />
       </Suspense>

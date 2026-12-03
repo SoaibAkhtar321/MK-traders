@@ -184,20 +184,22 @@ export function AboutPage() {
                 </tr>
                 <tr>
                   <th className="py-4 px-5 font-medium text-[#F0D89B]">GSTIN</th>
-                  <td className="py-4 px-5 text-[#F8F5EE]">{BUSINESS_CONFIG.credentialsPlaceholders.gstin}</td>
+                  <td className="py-4 px-5 text-[#F8F5EE] font-mono">{BUSINESS_CONFIG.credentialsPlaceholders.gstin}</td>
                 </tr>
                 <tr>
                   <th className="py-4 px-5 font-medium text-[#F0D89B]">Import Export Code (IEC)</th>
-                  <td className="py-4 px-5 text-[#F8F5EE]">{BUSINESS_CONFIG.credentialsPlaceholders.iec}</td>
+                  <td className="py-4 px-5 text-[#F8F5EE] font-mono">{BUSINESS_CONFIG.credentialsPlaceholders.iec}</td>
                 </tr>
                 <tr>
-                  <th className="py-4 px-5 font-medium text-[#F0D89B]">FSSAI Registration</th>
-                  <td className="py-4 px-5 text-[#F8F5EE]">{BUSINESS_CONFIG.credentialsPlaceholders.fssai}</td>
+                  <th className="py-4 px-5 font-medium text-[#F0D89B]">Udyam Registration (MSME)</th>
+                  <td className="py-4 px-5 text-[#F8F5EE] font-mono">{BUSINESS_CONFIG.credentialsPlaceholders.msme}</td>
                 </tr>
-                <tr>
-                  <th className="py-4 px-5 font-medium text-[#F0D89B]">Business Registration</th>
-                  <td className="py-4 px-5 text-[#F8F5EE]">{BUSINESS_CONFIG.credentialsPlaceholders.msme}</td>
-                </tr>
+                {!BUSINESS_CONFIG.credentialsPlaceholders.fssai.includes('[Insert') && (
+                  <tr>
+                    <th className="py-4 px-5 font-medium text-[#F0D89B]">FSSAI Registration</th>
+                    <td className="py-4 px-5 text-[#F8F5EE] font-mono">{BUSINESS_CONFIG.credentialsPlaceholders.fssai}</td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </RevealBlock>

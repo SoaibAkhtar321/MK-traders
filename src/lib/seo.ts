@@ -139,6 +139,8 @@ export function buildOrganizationJsonLd(
 ): Record<string, unknown> {
   const siteUrl = getSiteUrl();
   const brandName = sanitizeBusinessValue(settings?.brandName) || BUSINESS_CONFIG.brandName;
+  const legalName = sanitizeBusinessValue(BUSINESS_CONFIG.legalNamePlaceholder);
+  const gstin = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.gstin);
   const salesEmail = sanitizeBusinessValue(settings?.salesEmail);
   const phoneNumber = sanitizeBusinessValue(settings?.phoneNumber);
   const address = sanitizeBusinessValue(settings?.address);
@@ -165,6 +167,8 @@ export function buildOrganizationJsonLd(
     '@context': 'https://schema.org',
     '@type': 'Organization',
     name: brandName,
+    ...(legalName ? { legalName } : {}),
+    ...(gstin ? { taxID: gstin } : {}),
     url: siteUrl,
     logo: toAbsoluteUrl('/assets/images/mk_traders_emblem_1796147041374.jpg'),
     description: BUSINESS_CONFIG.tagline,
@@ -174,6 +178,9 @@ export function buildOrganizationJsonLd(
           address: {
             '@type': 'PostalAddress',
             streetAddress: address,
+            addressLocality: 'Rampur',
+            addressRegion: 'Uttar Pradesh',
+            postalCode: '244927',
             addressCountry: 'IN',
           },
         }

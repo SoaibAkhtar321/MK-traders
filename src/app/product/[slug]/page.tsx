@@ -5,10 +5,12 @@ import { JsonLd } from '../../../components/JsonLd';
 import { ProductDetailPage } from '../../../views/ProductDetailPage';
 import {
   buildBreadcrumbJsonLd,
+  buildFaqJsonLd,
   buildPageMetadata,
   buildProductJsonLd,
 } from '../../../lib/seo';
 import {
+  getServerApprovedProductReviews,
   getServerCatalog,
   getServerProductBySlug,
 } from '../../../lib/server/catalog';
@@ -36,7 +38,8 @@ export async function generateMetadata({
     title: product.seoTitle || `${product.name} | MK Traders`,
     description: product.seoDescription || product.shortSubtitle || product.description,
     path: `/product/${product.slug}`,
-    image: product.images[0]?.src,
+    canonicalUrl: product.canonicalUrl,
+    image: product.ogImage || product.images[0]?.src,
   });
 }
 
@@ -52,18 +55,27 @@ export default async function Page({
     notFound();
   }
 
+  const reviewSummary = await getServerApprovedProductReviews(product.id);
+  const validFaqs = (product.faqEntries || []).filter(
+    (f) => f.question?.trim() && f.answer?.trim(),
+  );
+
+  const jsonLdItems: Record<string, unknown>[] = [
+    buildProductJsonLd(product, reviewSummary),
+    buildBreadcrumbJsonLd([
+      { name: 'Home', path: '/' },
+      { name: product.categoryName, path: `/category/${product.category}` },
+      { name: product.name, path: `/product/${product.slug}` },
+    ]),
+  ];
+
+  if (validFaqs.length > 0) {
+    jsonLdItems.push(buildFaqJsonLd(validFaqs));
+  }
+
   return (
     <>
-      <JsonLd
-        data={[
-          buildProductJsonLd(product),
-          buildBreadcrumbJsonLd([
-            { name: 'Home', path: '/' },
-            { name: product.categoryName, path: `/category/${product.category}` },
-            { name: product.name, path: `/product/${product.slug}` },
-          ]),
-        ]}
-      />
+      <JsonLd data={jsonLdItems} />
       <Suspense fallback={null}>
         <ProductDetailPage slug={product.slug} />
       </Suspense>

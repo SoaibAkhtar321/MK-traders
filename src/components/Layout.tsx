@@ -551,9 +551,28 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 <p className="text-[10.5px] uppercase tracking-[0.12em] text-[#EAF1EC]">
                   Customer &amp; Trade Desk
                 </p>
-                <p>{businessSettings.address}</p>
-                <p>{businessSettings.exportEmail}</p>
-                <p>{businessSettings.phoneNumber}</p>
+                <p className="leading-relaxed">{businessSettings.address}</p>
+                <p>
+                  <a
+                    href={`mailto:${businessSettings.salesEmail || businessSettings.exportEmail}`}
+                    className="hover:text-[#F0D89B] transition-colors"
+                  >
+                    {businessSettings.salesEmail || businessSettings.exportEmail}
+                  </a>
+                </p>
+                <p>
+                  <a
+                    href={`tel:${(businessSettings.phoneNumber || '').replace(/[^\d+]/g, '')}`}
+                    className="hover:text-[#F0D89B] transition-colors"
+                  >
+                    {businessSettings.phoneNumber}
+                  </a>
+                </p>
+                <div className="pt-2 mt-2 border-t border-[#F6F1E7]/10 text-[11px] text-[#DCE6DF] space-y-0.5 font-mono">
+                  <p>GSTIN: {BUSINESS_CONFIG.credentialsPlaceholders.gstin}</p>
+                  <p>IEC: {BUSINESS_CONFIG.credentialsPlaceholders.iec}</p>
+                  <p>Udyam: {BUSINESS_CONFIG.credentialsPlaceholders.msme}</p>
+                </div>
               </div>
             </div>
           </div>

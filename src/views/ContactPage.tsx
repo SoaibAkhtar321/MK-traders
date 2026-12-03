@@ -15,6 +15,7 @@ import {
   isTurnstileClientConfigured,
 } from '../components/TurnstileWidget';
 import {
+  BUSINESS_CONFIG,
   INTERNATIONAL_COUNTRIES,
   buildTelHref,
   buildWhatsAppEnquiryUrl,
@@ -571,6 +572,21 @@ export function ContactPage() {
                       {businessSettings.businessHours}
                     </p>
                   </div>
+                </div>
+
+                <div className="pt-3 border-t border-[#F6F1E7]/12 space-y-1 text-xs">
+                  <p className="text-[11px] uppercase tracking-[0.12em] text-[#F0D89B] font-semibold mb-1.5">
+                    Verified Trade Registrations
+                  </p>
+                  <p className="text-[#F8F5EE] font-mono">
+                    GSTIN: {BUSINESS_CONFIG.credentialsPlaceholders.gstin}
+                  </p>
+                  <p className="text-[#F8F5EE] font-mono">
+                    IEC: {BUSINESS_CONFIG.credentialsPlaceholders.iec}
+                  </p>
+                  <p className="text-[#F8F5EE] font-mono">
+                    Udyam: {BUSINESS_CONFIG.credentialsPlaceholders.msme}
+                  </p>
                 </div>
               </div>
             </div>

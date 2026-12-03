@@ -19,6 +19,7 @@ import {
   Truck,
   X,
 } from 'lucide-react';
+import { BUSINESS_CONFIG } from '../../config/business';
 import { useStore } from '../../context/StoreContext';
 import {
   addAdminOrderNote,
@@ -1228,6 +1229,10 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                   {!isPlaceholderDetail(businessSettings.phoneNumber) && (
                     <p className="text-[#2E352D]">{businessSettings.phoneNumber}</p>
                   )}
+                  <p className="text-[#141914] font-mono text-[11px] mt-1">
+                    GSTIN: {BUSINESS_CONFIG.credentialsPlaceholders.gstin} · IEC:{' '}
+                    {BUSINESS_CONFIG.credentialsPlaceholders.iec}
+                  </p>
                 </div>
 
                 <div className="text-left sm:text-right">

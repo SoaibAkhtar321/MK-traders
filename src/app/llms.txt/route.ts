@@ -1,3 +1,4 @@
+import { BUSINESS_CONFIG } from '../../config/business';
 import { getSiteUrl, sanitizeBusinessValue } from '../../lib/seo';
 import {
   getServerBusinessSettings,
@@ -16,6 +17,10 @@ export async function GET(): Promise<Response> {
   ]);
 
   const brandName = sanitizeBusinessValue(settings.brandName) || 'MK Traders';
+  const legalName = sanitizeBusinessValue(BUSINESS_CONFIG.legalNamePlaceholder);
+  const gstin = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.gstin);
+  const iec = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.iec);
+  const udyam = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.msme);
   const salesEmail = sanitizeBusinessValue(settings.salesEmail);
   const exportEmail = sanitizeBusinessValue(settings.exportEmail);
   const phone = sanitizeBusinessValue(settings.phoneNumber);
@@ -58,14 +63,18 @@ export async function GET(): Promise<Response> {
   ];
 
   const contactLines: string[] = [];
+  if (legalName) contactLines.push(`- Legal Entity: ${legalName}`);
+  if (gstin) contactLines.push(`- GSTIN: ${gstin}`);
+  if (iec) contactLines.push(`- Import Export Code (IEC): ${iec}`);
+  if (udyam) contactLines.push(`- Udyam Registration (MSME): ${udyam}`);
   if (salesEmail) contactLines.push(`- Sales Email: ${salesEmail}`);
-  if (exportEmail) contactLines.push(`- Export Desk Email: ${exportEmail}`);
-  if (phone) contactLines.push(`- Phone: ${phone}`);
-  if (address) contactLines.push(`- Address: ${address}`);
+  if (exportEmail && exportEmail !== salesEmail) contactLines.push(`- Export Desk Email: ${exportEmail}`);
+  if (phone) contactLines.push(`- Phone / WhatsApp: ${phone}`);
+  if (address) contactLines.push(`- Registered Address: ${address}`);
   if (hours) contactLines.push(`- Business Hours: ${hours}`);
 
   if (contactLines.length > 0) {
-    lines.push('', '## Business Contact', ...contactLines);
+    lines.push('', '## Business Contact & Registrations', ...contactLines);
   }
 
   return new Response(`${lines.join('\n')}\n`, {
