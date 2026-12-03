@@ -101,9 +101,12 @@ export async function GET(): Promise<Response> {
         );
       }
     }
-    if (product.specifications.length > 0) {
+    const cleanSpecs = product.specifications.filter(
+      (spec) => spec.label?.trim() && !isPlaceholderBusinessValue(spec.value),
+    );
+    if (cleanSpecs.length > 0) {
       lines.push('- Specifications:');
-      for (const spec of product.specifications) {
+      for (const spec of cleanSpecs) {
         lines.push(`  - ${spec.label}: ${spec.value}`);
       }
     }
