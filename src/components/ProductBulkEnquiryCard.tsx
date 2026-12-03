@@ -193,7 +193,7 @@ export function ProductBulkEnquiryCard({
           className="h-11 px-4 rounded-xl bg-[#25D366] hover:bg-[#1FB858] text-[#0B2214] text-xs sm:text-sm font-bold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap"
         >
           <MessageCircle className="w-4 h-4 shrink-0" />
-          <span>WhatsApp Bulk Enquiry</span>
+          <span>Chat on WhatsApp</span>
         </a>
 
         <a

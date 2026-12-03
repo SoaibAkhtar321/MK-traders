@@ -1,3 +1,8 @@
+import {
+  isValidSellingUnitForCategory,
+  sanitizeCategoryAttributes,
+  validateCategoryAttributesServer,
+} from '../../src/config/categoryAttributes';
 import { PRODUCTS } from '../../src/data/products';
 import { parseCsvText } from '../lib/csv';
 import { assertProductionPersistence, isProductionEnv } from '../lib/env';
@@ -19,6 +24,11 @@ import {
 } from '../lib/state';
 import type { Env } from '../types';
 import { requireAdmin } from './auth';
+import {
+  deleteR2ObjectsIfOrphaned,
+  extractR2ObjectKeyFromUrl,
+  isApprovedPublicKey,
+} from './r2';
 
 const VALID_CATEGORIES = new Set([
   'rice',
@@ -83,17 +93,227 @@ function sanitizeFaqEntries(raw: unknown): Array<{ question: string; answer: str
     .slice(0, 20);
 }
 
-function normalizeSupabaseProductRow(row: Record<string, unknown>): Record<string, unknown> {
+type NormalizedProductImage = {
+  id?: string;
+  src: string;
+  alt: string;
+  caption: string;
+  cropClass?: string;
+  sortOrder: number;
+  isPrimary: boolean;
+  objectKey?: string;
+  contentType?: string;
+  sizeBytes?: number;
+};
+
+function normalizeProductImages(
+  rawImages: unknown,
+  productName: string,
+  env: Env,
+): NormalizedProductImage[] {
+  if (!Array.isArray(rawImages)) return [];
+
+  const valid = rawImages
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => {
+      const src = String(item.src || item.publicUrl || item.public_url || '').trim();
+      const rawKey = String(item.objectKey || item.object_key || '').trim();
+      const extractedKey =
+        rawKey && isApprovedPublicKey(rawKey)
+          ? rawKey
+          : extractR2ObjectKeyFromUrl(src, env) || undefined;
+      return {
+        ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}),
+        src,
+        alt: String(item.alt || item.alt_text || productName || 'Product image').trim().slice(0, 240),
+        caption: String(item.caption || '').trim().slice(0, 240),
+        ...(typeof item.cropClass === 'string' && item.cropClass ? { cropClass: item.cropClass } : {}),
+        isPrimary: Boolean(item.isPrimary ?? item.is_primary),
+        ...(extractedKey ? { objectKey: extractedKey } : {}),
+        ...(typeof item.contentType === 'string' && item.contentType
+          ? { contentType: item.contentType }
+          : typeof item.content_type === 'string' && item.content_type
+          ? { contentType: item.content_type }
+          : {}),
+        ...(typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes) && item.sizeBytes > 0
+          ? { sizeBytes: Math.floor(item.sizeBytes) }
+          : typeof item.size_bytes === 'number' && Number.isFinite(item.size_bytes) && item.size_bytes > 0
+          ? { sizeBytes: Math.floor(item.size_bytes) }
+          : {}),
+      };
+    })
+    .filter((img) => img.src.length > 0);
+
+  if (valid.length === 0) return [];
+
+  const firstPrimaryIdx = valid.findIndex((img) => img.isPrimary);
+  const primaryIdx = firstPrimaryIdx >= 0 ? firstPrimaryIdx : 0;
+
+  return valid.map((img, idx) => ({
+    ...img,
+    sortOrder: idx,
+    isPrimary: idx === primaryIdx,
+  }));
+}
+
+function extractProductR2Keys(images: unknown, env: Env): string[] {
+  if (!Array.isArray(images)) return [];
+  const keys: string[] = [];
+  for (const item of images) {
+    if (!item || typeof item !== 'object') continue;
+    const img = item as Record<string, unknown>;
+    const rawKey = String(img.objectKey || img.object_key || '').trim();
+    if (rawKey && isApprovedPublicKey(rawKey)) {
+      keys.push(rawKey);
+      continue;
+    }
+    const src = String(img.src || img.publicUrl || img.public_url || '').trim();
+    const extracted = extractR2ObjectKeyFromUrl(src, env);
+    if (extracted) keys.push(extracted);
+  }
+  return Array.from(new Set(keys));
+}
+
+async function syncProductImages(
+  env: Env,
+  productId: string,
+  images: NormalizedProductImage[],
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  runtimeState.productImages.set(
+    productId,
+    images.map((img) => ({ ...img })),
+  );
+
+  if (!isSupabaseConfigured(env)) {
+    return { ok: true };
+  }
+
+  const rpcRes = await supabaseAdminFetch(env, 'rpc/sync_product_images_atomic', {
+    method: 'POST',
+    body: JSON.stringify({
+      p_product_id: productId,
+      p_images: images,
+    }),
+  });
+
+  if (!rpcRes || !rpcRes.ok) {
+    const details = rpcRes ? await rpcRes.text().catch(() => '') : '';
+    return {
+      ok: false,
+      error: details || 'Failed to persist product gallery images in Supabase.',
+    };
+  }
+
+  return { ok: true };
+}
+
+function mapRelationalProductImages(
+  row: Record<string, unknown>,
+  payload: Record<string, unknown>,
+  productName: string,
+  sortPrimaryFirst: boolean,
+): NormalizedProductImage[] | null {
+  const rel = Array.isArray(row.product_images) ? row.product_images : [];
+  if (rel.length === 0) return null;
+
+  const payloadImgs = Array.isArray(payload.images)
+    ? (payload.images as Array<Record<string, unknown>>)
+    : [];
+  const cropBySrc = new Map<string, string>();
+  for (const pImg of payloadImgs) {
+    const s = String(pImg?.src || '').trim();
+    if (s && typeof pImg?.cropClass === 'string' && pImg.cropClass) {
+      cropBySrc.set(s, pImg.cropClass);
+    }
+  }
+
+  const sorted = [...rel]
+    .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+    .sort((a, b) => {
+      if (sortPrimaryFirst) {
+        const aPrim = Boolean(a.is_primary);
+        const bPrim = Boolean(b.is_primary);
+        if (aPrim !== bPrim) return aPrim ? -1 : 1;
+      }
+      const aSort = typeof a.sort_order === 'number' ? a.sort_order : Number(a.sort_order || 0);
+      const bSort = typeof b.sort_order === 'number' ? b.sort_order : Number(b.sort_order || 0);
+      return aSort - bSort;
+    });
+
+  const mapped: NormalizedProductImage[] = sorted
+    .map((r, idx) => {
+      const src = String(r.public_url || r.src || '').trim();
+      const rawKey = String(r.object_key || '').trim();
+      const isExternalKey = rawKey.startsWith('external:');
+      const cropClass = cropBySrc.get(src);
+      return {
+        ...(typeof r.id === 'string' && r.id ? { id: r.id } : {}),
+        src,
+        alt: String(r.alt_text || productName || 'Product image'),
+        caption: String(r.caption || ''),
+        ...(cropClass ? { cropClass } : {}),
+        sortOrder:
+          typeof r.sort_order === 'number' && Number.isFinite(r.sort_order) ? r.sort_order : idx,
+        isPrimary: Boolean(r.is_primary),
+        ...(!isExternalKey && rawKey ? { objectKey: rawKey } : {}),
+        ...(typeof r.content_type === 'string' && r.content_type
+          ? { contentType: r.content_type }
+          : {}),
+        ...(typeof r.size_bytes === 'number' && r.size_bytes > 0
+          ? { sizeBytes: r.size_bytes }
+          : {}),
+      };
+    })
+    .filter((img) => img.src.length > 0);
+
+  if (mapped.length === 0) return null;
+  if (!mapped.some((img) => img.isPrimary)) {
+    mapped[0].isPrimary = true;
+  }
+  return mapped;
+}
+
+function normalizeSupabaseProductRow(
+  row: Record<string, unknown>,
+  options?: { sortPrimaryFirst?: boolean },
+): Record<string, unknown> {
   const payload =
     row.payload && typeof row.payload === 'object'
       ? (row.payload as Record<string, unknown>)
       : {};
   const category = String(row.category_slug || payload.category || 'rice');
+  const name = String(row.name || payload.name || '');
+  const sortPrimaryFirst = options?.sortPrimaryFirst ?? true;
+
+  const relationalImages = mapRelationalProductImages(row, payload, name, sortPrimaryFirst);
+  let resolvedImages: unknown = relationalImages;
+  if (!resolvedImages) {
+    const legacyImages = Array.isArray(payload.images)
+      ? (payload.images as Array<Record<string, unknown>>)
+      : [];
+    if (legacyImages.length > 0) {
+      const firstPrimaryIdx = legacyImages.findIndex((i) => Boolean(i?.isPrimary));
+      const primaryIdx = firstPrimaryIdx >= 0 ? firstPrimaryIdx : 0;
+      const normalizedLegacy = legacyImages.map((img, idx) => ({
+        ...img,
+        sortOrder: typeof img.sortOrder === 'number' ? img.sortOrder : idx,
+        isPrimary: idx === primaryIdx,
+      }));
+      if (sortPrimaryFirst && primaryIdx > 0) {
+        const [prim] = normalizedLegacy.splice(primaryIdx, 1);
+        normalizedLegacy.unshift(prim);
+      }
+      resolvedImages = normalizedLegacy;
+    } else {
+      resolvedImages = [];
+    }
+  }
+
   return {
     ...payload,
     id: String(row.id || payload.id || ''),
     slug: String(row.slug || payload.slug || ''),
-    name: String(row.name || payload.name || ''),
+    name,
     category,
     categoryName: String(payload.categoryName || CATEGORY_LABELS[category] || category),
     subcategory:
@@ -114,6 +334,10 @@ function normalizeSupabaseProductRow(row: Record<string, unknown>): Record<strin
         : typeof payload.lowStockThreshold === 'number'
         ? payload.lowStockThreshold
         : 10,
+    images: resolvedImages,
+    categoryAttributes: payload.categoryAttributes
+      ? sanitizeCategoryAttributes(category, payload.categoryAttributes)
+      : undefined,
     seoTitle:
       typeof row.seo_title === 'string' && row.seo_title
         ? row.seo_title
@@ -161,17 +385,40 @@ function validateProductPayload(body: Record<string, unknown>): string | null {
     if (!Number.isFinite(price) || price <= 0) {
       return 'Every product variant must have a positive priceINR.';
     }
-  }
-  if (Array.isArray(body.images)) {
-    for (const img of body.images) {
-      const src =
-        typeof (img as Record<string, unknown>)?.src === 'string'
-          ? String((img as Record<string, unknown>).src)
-          : '';
-      if (src && !isSafeHttpOrMediaUrl(src)) {
-        return 'Product image URLs must use https://, http://, or approved relative paths.';
-      }
+    const unitSource =
+      typeof v?.sellingUnit === 'string' && v.sellingUnit.trim()
+        ? v.sellingUnit
+        : typeof v?.label === 'string'
+        ? v.label
+        : '';
+    const unitCheck = isValidSellingUnitForCategory(category, unitSource);
+    if (!unitCheck.ok) {
+      return unitCheck.error;
     }
+  }
+  if (body.categoryAttributes !== undefined && body.categoryAttributes !== null) {
+    const attrCheck = validateCategoryAttributesServer(category, body.categoryAttributes);
+    if (!attrCheck.ok) {
+      return attrCheck.error;
+    }
+  }
+  if (!Array.isArray(body.images) || body.images.length === 0) {
+    return 'At least one product image is required.';
+  }
+  let validImageCount = 0;
+  for (const img of body.images) {
+    const src =
+      typeof (img as Record<string, unknown>)?.src === 'string'
+        ? String((img as Record<string, unknown>).src).trim()
+        : '';
+    if (!src) continue;
+    if (!isSafeHttpOrMediaUrl(src)) {
+      return 'Product image URLs must use https://, http://, or approved relative paths.';
+    }
+    validImageCount += 1;
+  }
+  if (validImageCount === 0) {
+    return 'At least one valid product image is required.';
   }
   if (typeof body.ogImage === 'string' && body.ogImage.trim() && !isSafeHttpOrMediaUrl(body.ogImage)) {
     return 'OG image URL must use https://, http://, or approved relative paths.';
@@ -186,13 +433,27 @@ function validateProductPayload(body: Record<string, unknown>): string | null {
   return null;
 }
 
-function getDevRuntimeCatalogPool(): Record<string, unknown>[] {
+function getDevRuntimeCatalogPool(sortPrimaryFirst = true): Record<string, unknown>[] {
   const byId = new Map<string, Record<string, unknown>>();
   for (const seed of PRODUCTS) {
     byId.set(seed.id, { ...seed, status: seed.status || 'published' } as unknown as Record<string, unknown>);
   }
   for (const item of runtimeState.products) {
     if (item.id) byId.set(String(item.id), item);
+  }
+  for (const [id, item] of byId.entries()) {
+    const syncedImgs = runtimeState.productImages.get(id);
+    if (syncedImgs && syncedImgs.length > 0) {
+      const sorted = [...syncedImgs].sort((a, b) => {
+        if (sortPrimaryFirst) {
+          const aP = Boolean(a.isPrimary);
+          const bP = Boolean(b.isPrimary);
+          if (aP !== bP) return aP ? -1 : 1;
+        }
+        return Number(a.sortOrder ?? 0) - Number(b.sortOrder ?? 0);
+      });
+      byId.set(id, { ...item, images: sorted });
+    }
   }
   return Array.from(byId.values());
 }
@@ -261,12 +522,14 @@ export async function handleProductRoutes(
 
       const supaRes = await supabaseAdminFetch(
         env,
-        `products?${filters.join('&')}&select=*&order=updated_at.desc&limit=500`,
+        `products?${filters.join('&')}&select=*,product_images(*)&order=updated_at.desc&limit=500`,
         { method: 'GET' },
       );
       if (supaRes && supaRes.ok) {
         const rows = (await supaRes.json()) as Record<string, unknown>[];
-        const normalized = rows.map(normalizeSupabaseProductRow);
+        const normalized = rows.map((row) =>
+          normalizeSupabaseProductRow(row, { sortPrimaryFirst: true }),
+        );
         return jsonResponse({ products: normalized, source: 'supabase' });
       }
 
@@ -332,7 +595,7 @@ export async function handleProductRoutes(
 
       const queryString = [
         ...filters,
-        'select=*',
+        'select=*,product_images(*)',
         'order=updated_at.desc',
         `limit=${limit}`,
         `offset=${offset}`,
@@ -347,14 +610,16 @@ export async function handleProductRoutes(
         const rows = (await supaRes.json()) as Record<string, unknown>[];
         const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
         return jsonResponse({
-          products: rows.map(normalizeSupabaseProductRow),
+          products: rows.map((row) =>
+            normalizeSupabaseProductRow(row, { sortPrimaryFirst: false }),
+          ),
           pagination: buildPaginationMeta(page, limit, total),
           source: 'supabase',
         });
       }
     }
 
-    let pool = getDevRuntimeCatalogPool();
+    let pool = getDevRuntimeCatalogPool(false);
     if (category && VALID_CATEGORIES.has(category)) {
       pool = pool.filter((p) => String(p.category) === category);
     }
@@ -551,7 +816,9 @@ export async function handleProductRoutes(
         highlights: ['Quality-checked by MK Traders before dispatch'],
         images: [
           {
-            src: isSafeHttpOrMediaUrl(row.image_url || '') ? row.image_url : '/assets/images/rice_basmati_premium.jpg',
+            src: isSafeHttpOrMediaUrl(row.image_url || '')
+              ? row.image_url
+              : '/assets/images/rice_traditional_sona_bowls_1795811240925.jpg',
             alt: (row.image_alt || name).trim().slice(0, 160),
             caption: name,
           },
@@ -620,11 +887,22 @@ export async function handleProductRoutes(
       else runtimeState.products.unshift(record);
 
       if (isSupabaseConfigured(env)) {
-        await supabaseAdminFetch(env, 'products?on_conflict=id', {
+        const upsertRes = await supabaseAdminFetch(env, 'products?on_conflict=id', {
           method: 'POST',
           headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
           body: JSON.stringify(buildSupabaseProductColumns(record)),
         });
+        if (upsertRes && upsertRes.ok) {
+          const imgs = normalizeProductImages(record.images, String(record.name || ''), env);
+          if (imgs.length > 0) {
+            await syncProductImages(env, String(record.id), imgs);
+          }
+        }
+      } else {
+        const imgs = normalizeProductImages(record.images, String(record.name || ''), env);
+        if (imgs.length > 0) {
+          runtimeState.productImages.set(String(record.id), imgs);
+        }
       }
       importedCount += 1;
     }
@@ -669,11 +947,26 @@ export async function handleProductRoutes(
         : `prod-${Date.now()}`;
     const slug =
       sanitizeSlug(String(parsed.data.slug || parsed.data.name || id)) || `product-${Date.now()}`;
+    const normalizedImages = normalizeProductImages(
+      parsed.data.images,
+      String(parsed.data.name || ''),
+      env,
+    );
+    if (normalizedImages.length === 0) {
+      return jsonError('At least one product image is required.', 400, 'INVALID_PRODUCT');
+    }
+
+    const category = String(parsed.data.category || 'rice');
+    const sanitizedAttributes = sanitizeCategoryAttributes(category, parsed.data.categoryAttributes);
 
     const record: Record<string, unknown> = {
       ...parsed.data,
       id,
       slug,
+      images: normalizedImages,
+      ...(Object.keys(sanitizedAttributes).length > 0
+        ? { categoryAttributes: sanitizedAttributes }
+        : { categoryAttributes: undefined }),
       faqEntries: sanitizeFaqEntries(parsed.data.faqEntries),
       updatedAt: new Date().toISOString(),
     };
@@ -686,11 +979,26 @@ export async function handleProductRoutes(
       runtimeState.products.unshift(record);
     }
 
-    await supabaseAdminFetch(env, 'products?on_conflict=id', {
-      method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify(buildSupabaseProductColumns(record)),
-    });
+    if (isSupabaseConfigured(env)) {
+      const upsertRes = await supabaseAdminFetch(env, 'products?on_conflict=id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify(buildSupabaseProductColumns(record)),
+      });
+      if (!upsertRes || !upsertRes.ok) {
+        const errText = upsertRes ? await upsertRes.text().catch(() => '') : '';
+        return jsonError(
+          errText || 'Failed to persist product record in Supabase.',
+          502,
+          'PRODUCT_PERSIST_FAILED',
+        );
+      }
+    }
+
+    const imgSync = await syncProductImages(env, id, normalizedImages);
+    if (!imgSync.ok) {
+      return jsonError(imgSync.error, 502, 'PRODUCT_IMAGES_SYNC_FAILED');
+    }
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
@@ -704,6 +1012,7 @@ export async function handleProductRoutes(
         status: record.status || 'published',
         availability: record.availability || 'in_stock',
         variantPricesINR: extractVariantPriceMap(record.variants),
+        imageCount: normalizedImages.length,
       },
     });
 
@@ -730,17 +1039,17 @@ export async function handleProductRoutes(
     }
 
     let source: Record<string, unknown> | null =
-      getDevRuntimeCatalogPool().find((p) => String(p.id) === sourceId) || null;
+      getDevRuntimeCatalogPool(false).find((p) => String(p.id) === sourceId) || null;
 
     if (isSupabaseConfigured(env)) {
       const res = await supabaseAdminFetch(
         env,
-        `products?id=eq.${encodeURIComponent(sourceId)}&select=*&limit=1`,
+        `products?id=eq.${encodeURIComponent(sourceId)}&select=*,product_images(*)&limit=1`,
         { method: 'GET' },
       );
       if (res && res.ok) {
         const rows = (await res.json()) as Record<string, unknown>[];
-        if (rows[0]) source = normalizeSupabaseProductRow(rows[0]);
+        if (rows[0]) source = normalizeSupabaseProductRow(rows[0], { sortPrimaryFirst: false });
       }
     }
 
@@ -758,6 +1067,9 @@ export async function handleProductRoutes(
           sku: `${String(v.sku || 'MK')}-C${suffix.slice(-3)}`,
         }))
       : [];
+    const clonedImages = normalizeProductImages(source.images, String(source.name || ''), env).map(
+      ({ id: _omitId, objectKey: _omitKey, ...rest }) => rest,
+    );
 
     const clone: Record<string, unknown> = {
       ...source,
@@ -765,16 +1077,24 @@ export async function handleProductRoutes(
       slug: newSlug,
       name: `${String(source.name)} (Copy)`.slice(0, 180),
       status: 'draft',
+      images: clonedImages,
       variants,
       updatedAt: new Date().toISOString(),
     };
 
     runtimeState.products.unshift(clone);
-    await supabaseAdminFetch(env, 'products?on_conflict=id', {
-      method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify(buildSupabaseProductColumns(clone)),
-    });
+    if (isSupabaseConfigured(env)) {
+      const upsertRes = await supabaseAdminFetch(env, 'products?on_conflict=id', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify(buildSupabaseProductColumns(clone)),
+      });
+      if (upsertRes && upsertRes.ok && clonedImages.length > 0) {
+        await syncProductImages(env, newId, clonedImages);
+      }
+    } else if (clonedImages.length > 0) {
+      runtimeState.productImages.set(newId, clonedImages);
+    }
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
@@ -811,14 +1131,57 @@ export async function handleProductRoutes(
       }
 
       const idx = runtimeState.products.findIndex((p) => String(p.id) === productId);
-      const previous = idx >= 0 ? runtimeState.products[idx] : null;
+      let previous: Record<string, unknown> | null =
+        idx >= 0 ? runtimeState.products[idx] : null;
+      const previousR2Keys = new Set<string>(
+        extractProductR2Keys(
+          runtimeState.productImages.get(productId) || previous?.images,
+          env,
+        ),
+      );
+
+      if (isSupabaseConfigured(env)) {
+        const prevRes = await supabaseAdminFetch(
+          env,
+          `products?id=eq.${encodeURIComponent(productId)}&select=*,product_images(*)&limit=1`,
+          { method: 'GET' },
+        );
+        if (prevRes && prevRes.ok) {
+          const rows = (await prevRes.json()) as Record<string, unknown>[];
+          if (rows[0]) {
+            const normalizedPrev = normalizeSupabaseProductRow(rows[0], {
+              sortPrimaryFirst: false,
+            });
+            previous = normalizedPrev;
+            for (const key of extractProductR2Keys(normalizedPrev.images, env)) {
+              previousR2Keys.add(key);
+            }
+          }
+        }
+      }
+
       const slug =
         sanitizeSlug(String(parsed.data.slug || parsed.data.name || productId)) || productId;
+      const normalizedImages = normalizeProductImages(
+        parsed.data.images,
+        String(parsed.data.name || ''),
+        env,
+      );
+      if (normalizedImages.length === 0) {
+        return jsonError('At least one product image is required.', 400, 'INVALID_PRODUCT');
+      }
+
+      const category = String(parsed.data.category || 'rice');
+      const sanitizedAttributes = sanitizeCategoryAttributes(category, parsed.data.categoryAttributes);
 
       const record: Record<string, unknown> = {
         ...parsed.data,
         id: productId,
         slug,
+        images: normalizedImages,
+        ...(Object.keys(sanitizedAttributes).length > 0
+          ? { categoryAttributes: sanitizedAttributes }
+          : { categoryAttributes: undefined }),
         faqEntries: sanitizeFaqEntries(parsed.data.faqEntries),
         updatedAt: new Date().toISOString(),
       };
@@ -829,11 +1192,32 @@ export async function handleProductRoutes(
         runtimeState.products.unshift(record);
       }
 
-      await supabaseAdminFetch(env, 'products?on_conflict=id', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify(buildSupabaseProductColumns(record)),
-      });
+      if (isSupabaseConfigured(env)) {
+        const upsertRes = await supabaseAdminFetch(env, 'products?on_conflict=id', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: JSON.stringify(buildSupabaseProductColumns(record)),
+        });
+        if (!upsertRes || !upsertRes.ok) {
+          const errText = upsertRes ? await upsertRes.text().catch(() => '') : '';
+          return jsonError(
+            errText || 'Failed to update product record in Supabase.',
+            502,
+            'PRODUCT_PERSIST_FAILED',
+          );
+        }
+      }
+
+      const imgSync = await syncProductImages(env, productId, normalizedImages);
+      if (!imgSync.ok) {
+        return jsonError(imgSync.error, 502, 'PRODUCT_IMAGES_SYNC_FAILED');
+      }
+
+      const nextR2Keys = new Set(extractProductR2Keys(normalizedImages, env));
+      const orphanedR2Keys = Array.from(previousR2Keys).filter((k) => !nextR2Keys.has(k));
+      if (orphanedR2Keys.length > 0) {
+        await deleteR2ObjectsIfOrphaned(env, orphanedR2Keys, productId, guard.actor);
+      }
 
       const priceChanges = computePriceChanges(previous?.variants, record.variants);
       await recordAuditLog(env, {
@@ -846,6 +1230,8 @@ export async function handleProductRoutes(
           name: record.name,
           status: record.status || 'published',
           availability: record.availability || 'in_stock',
+          imageCount: normalizedImages.length,
+          ...(orphanedR2Keys.length > 0 ? { removedR2Keys: orphanedR2Keys } : {}),
           ...(priceChanges.length > 0 ? { priceChanges } : {}),
         },
       });
@@ -861,10 +1247,45 @@ export async function handleProductRoutes(
       if (prodGuard) return prodGuard;
 
       const existing = runtimeState.products.find((p) => String(p.id) === productId);
+      const existingR2Keys = new Set<string>(
+        extractProductR2Keys(
+          runtimeState.productImages.get(productId) || existing?.images,
+          env,
+        ),
+      );
+      if (isSupabaseConfigured(env)) {
+        const prevRes = await supabaseAdminFetch(
+          env,
+          `products?id=eq.${encodeURIComponent(productId)}&select=*,product_images(*)&limit=1`,
+          { method: 'GET' },
+        );
+        if (prevRes && prevRes.ok) {
+          const rows = (await prevRes.json()) as Record<string, unknown>[];
+          if (rows[0]) {
+            const normalizedPrev = normalizeSupabaseProductRow(rows[0], {
+              sortPrimaryFirst: false,
+            });
+            for (const key of extractProductR2Keys(normalizedPrev.images, env)) {
+              existingR2Keys.add(key);
+            }
+          }
+        }
+      }
+
       runtimeState.products = runtimeState.products.filter((p) => String(p.id) !== productId);
+      runtimeState.productImages.delete(productId);
       await supabaseAdminFetch(env, `products?id=eq.${encodeURIComponent(productId)}`, {
         method: 'DELETE',
       });
+
+      if (existingR2Keys.size > 0) {
+        await deleteR2ObjectsIfOrphaned(
+          env,
+          Array.from(existingR2Keys),
+          productId,
+          guard.actor,
+        );
+      }
 
       await recordAuditLog(env, {
         actorUserId: guard.actor.id,

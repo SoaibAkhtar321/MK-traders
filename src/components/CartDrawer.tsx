@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { AlertTriangle, Minus, Plus, ShoppingBag, Trash2, X } from 'lucide-react';
 import { BUSINESS_CONFIG } from '../config/business';
+import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useStore } from '../context/StoreContext';
 import { EASE_EDITORIAL } from './MotionPrimitives';
 import { ResilientImage } from './ResilientImage';
@@ -163,6 +164,14 @@ export function CartDrawer() {
                             {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
                             {item.selectedColor ? ` · ${item.selectedColor}` : ''} · {formatPrice(item.unitPriceINR)} / {item.sellingUnit}
                           </p>
+                          {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
+                            <p className="text-[11px] text-[#4A5248] mt-0.5 line-clamp-2">
+                              {formatAttributesSnapshotEntries(item.attributesSnapshot)
+                                .slice(0, 4)
+                                .map((a) => `${a.label}: ${a.displayValue}`)
+                                .join(' · ')}
+                            </p>
+                          )}
 
                           {isUnavailable && unavailableReason && (
                             <p className="text-[11px] font-semibold text-[#9E2A2B] mt-1 flex items-center gap-1">

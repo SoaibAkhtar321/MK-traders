@@ -27,6 +27,7 @@ import {
 import { ProductCard } from '../components/ProductCard';
 import { SeoHead } from '../components/SeoHead';
 import { INDIAN_STATES } from '../config/business';
+import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeTrackingHandoff } from '../lib/handoff';
@@ -952,18 +953,28 @@ export function AccountPage() {
                           )}
 
                           <ul className="space-y-1.5 text-xs">
-                            {order.items.map((item) => (
-                              <li key={`${item.productId}-${item.variantId}`} className="flex justify-between gap-3">
-                                <span className="text-[#141914]">
-                                  <strong>{item.quantity} ×</strong> {item.productName} ({item.variantLabel}
-                                  {item.selectedSize ? `, ${item.selectedSize}` : ''}
-                                  {item.selectedColor ? `, ${item.selectedColor}` : ''})
-                                </span>
-                                <span className="font-semibold tabular-nums text-[#141914]">
-                                  {formatPrice(item.unitPriceINR * item.quantity)}
-                                </span>
-                              </li>
-                            ))}
+                            {order.items.map((item) => {
+                              const attrSummary = formatAttributesSnapshotEntries(
+                                item.attributesSnapshot,
+                              );
+                              return (
+                                <li key={`${item.productId}-${item.variantId}`} className="flex justify-between gap-3">
+                                  <span className="text-[#141914]">
+                                    <strong>{item.quantity} ×</strong> {item.productName} ({item.variantLabel}
+                                    {item.selectedSize ? `, ${item.selectedSize}` : ''}
+                                    {item.selectedColor ? `, ${item.selectedColor}` : ''})
+                                    {attrSummary.length > 0 && (
+                                      <span className="block text-[11px] text-[#4A5248] mt-0.5">
+                                        {attrSummary.map((a) => `${a.label}: ${a.displayValue}`).join(' · ')}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="font-semibold tabular-nums text-[#141914] shrink-0">
+                                    {formatPrice(item.unitPriceINR * item.quantity)}
+                                  </span>
+                                </li>
+                              );
+                            })}
                           </ul>
 
                           {isExpanded && (

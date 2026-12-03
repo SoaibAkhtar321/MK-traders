@@ -2,8 +2,12 @@
 
 import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { X } from 'lucide-react';
-import { INTERNATIONAL_COUNTRIES } from '../config/business';
+import { MessageCircle, Phone, X } from 'lucide-react';
+import {
+  INTERNATIONAL_COUNTRIES,
+  buildTelHref,
+  buildWhatsAppChatUrl,
+} from '../config/business';
 import { CATEGORIES } from '../data/categories';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
@@ -12,7 +16,7 @@ import { AnimatedSuccessMark, EASE_EDITORIAL, TactileButton } from './MotionPrim
 import { TurnstileWidget, isTurnstileClientConfigured } from './TurnstileWidget';
 
 export function QuickQuoteModal() {
-  const { quoteModal, closeQuoteModal } = useStore();
+  const { quoteModal, closeQuoteModal, businessSettings } = useStore();
   const { accessToken, profile } = useAuth();
   const prefersReduced = useReducedMotion();
 
@@ -376,6 +380,30 @@ export function QuickQuoteModal() {
                   >
                     {submitting ? 'Submitting Trade Enquiry...' : 'Submit Quotation Request'}
                   </TactileButton>
+
+                  <div className="pt-3 border-t border-[#DED6C6] flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <a
+                      href={buildTelHref(businessSettings.phoneNumber)}
+                      className="inline-flex items-center gap-1.5 font-semibold text-[#173F32] hover:underline"
+                    >
+                      <Phone className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{businessSettings.phoneNumber}</span>
+                    </a>
+                    <a
+                      href={buildWhatsAppChatUrl(
+                        businessSettings.whatsappNumber,
+                        quoteModal.productName
+                          ? `Hello ${businessSettings.brandName}, I need a bulk quote for ${quoteModal.productName}.`
+                          : `Hello ${businessSettings.brandName}, I need a bulk trade quotation.`,
+                      )}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#25D366] hover:bg-[#1FB858] text-[#0B2214] font-bold"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Chat on WhatsApp</span>
+                    </a>
+                  </div>
                 </form>
               )}
             </div>

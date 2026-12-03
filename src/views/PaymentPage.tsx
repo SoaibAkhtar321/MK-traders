@@ -21,7 +21,11 @@ import {
   TurnstileWidget,
   isTurnstileClientConfigured,
 } from '../components/TurnstileWidget';
-import { BUSINESS_CONFIG } from '../config/business';
+import {
+  BUSINESS_CONFIG,
+  areBankTransferDetailsConfigured,
+  isClientDemoPromosEnabled,
+} from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeOrderConfirmationHandoff } from '../lib/handoff';
@@ -79,26 +83,31 @@ export function PaymentPage() {
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
+  const bankTransferConfigured = areBankTransferDetailsConfigured();
+
   useEffect(() => {
     let active = true;
     fetchPaymentGatewayConfig().then((cfg) => {
       if (!active) return;
       setGatewayConfig(cfg);
-      if (cfg.mode !== 'live') {
+      if (cfg.mode !== 'live' && bankTransferConfigured) {
         setSelectedMethod('bank_transfer');
       }
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [bankTransferConfigured]);
 
   const availableTabs = useMemo(() => {
-    const enabled = ONLINE_PAYMENT_TABS.filter(
-      (tab) => gatewayConfig.enabledMethods[tab.id] !== false,
-    );
-    return enabled.length > 0 ? enabled : ONLINE_PAYMENT_TABS;
-  }, [gatewayConfig.enabledMethods]);
+    const enabled = ONLINE_PAYMENT_TABS.filter((tab) => {
+      if (tab.id === 'bank_transfer' && !bankTransferConfigured) return false;
+      return gatewayConfig.enabledMethods[tab.id] !== false;
+    });
+    return enabled.length > 0
+      ? enabled
+      : ONLINE_PAYMENT_TABS.filter((t) => t.id !== 'bank_transfer');
+  }, [gatewayConfig.enabledMethods, bankTransferConfigured]);
 
   const availableCartItems = useMemo(
     () => reconciledCartItems.filter((r) => !r.isUnavailable).map((r) => r.item),
@@ -110,7 +119,10 @@ export function PaymentPage() {
       ? directCheckoutItem.unitPriceINR * directCheckoutItem.quantity
       : subtotalINR;
 
-  const promoInfo = promoCode ? BUSINESS_CONFIG.demoPromoCodes[promoCode] : undefined;
+  const promoInfo =
+    promoCode && isClientDemoPromosEnabled()
+      ? BUSINESS_CONFIG.demoPromoCodes[promoCode]
+      : undefined;
   const activeDiscountINR =
     isDirectBuyNow && directCheckoutItem
       ? promoInfo
@@ -183,7 +195,7 @@ export function PaymentPage() {
 
   const isOnlineGatewayLive = gatewayConfig.mode === 'live';
   const isSelectedMethodAvailable =
-    selectedMethod === 'bank_transfer' || isOnlineGatewayLive;
+    (selectedMethod === 'bank_transfer' && bankTransferConfigured) || isOnlineGatewayLive;
 
   const handlePayNow = async () => {
     if (!isSelectedMethodAvailable) {
@@ -387,7 +399,7 @@ export function PaymentPage() {
                 </>
               ) : (
                 <>
-                  <strong>Test / Setup Mode:</strong> Live UPI, Card, and Net Banking keys are not active on the server. Unpaid orders are never marked as paid. Use Cash on Delivery or submit a Bank Transfer order.
+                  <strong>Test / Setup Mode:</strong> Live UPI, Card, and Net Banking keys are not active on the server. Unpaid orders are never marked as paid. Use Cash on Delivery at checkout to complete your order.
                 </>
               )}
             </p>
@@ -530,16 +542,18 @@ export function PaymentPage() {
                         <ArrowLeft className="w-3.5 h-3.5" />
                         <span>Return to Checkout for Cash on Delivery</span>
                       </Link>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedMethod('bank_transfer')}
-                        className="px-4 py-2.5 rounded-lg border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-white cursor-pointer"
-                      >
-                        Use Bank Transfer (NEFT / RTGS)
-                      </button>
+                      {bankTransferConfigured && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedMethod('bank_transfer')}
+                          className="px-4 py-2.5 rounded-lg border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-white cursor-pointer"
+                        >
+                          Use Bank Transfer (NEFT / RTGS)
+                        </button>
+                      )}
                     </div>
                   </div>
-                ) : selectedMethod === 'bank_transfer' ? (
+                ) : selectedMethod === 'bank_transfer' && bankTransferConfigured ? (
                   <div className="space-y-4">
                     <div className="p-4 bg-[#F8F6F1] border border-[#DED6C6] rounded-lg space-y-2 text-xs">
                       <p className="font-bold text-[#141914]">
@@ -567,8 +581,10 @@ export function PaymentPage() {
                         <div>
                           <dt className="text-[#2E352D]">IFSC / SWIFT</dt>
                           <dd className="font-semibold text-[#141914]">
-                            {BUSINESS_CONFIG.bankTransferPlaceholders.ifscCode} /{' '}
-                            {BUSINESS_CONFIG.bankTransferPlaceholders.swiftCode}
+                            {BUSINESS_CONFIG.bankTransferPlaceholders.ifscCode}
+                            {!BUSINESS_CONFIG.bankTransferPlaceholders.swiftCode.includes('[Insert')
+                              ? ` / ${BUSINESS_CONFIG.bankTransferPlaceholders.swiftCode}`
+                              : ''}
                           </dd>
                         </div>
                       </dl>
@@ -590,6 +606,13 @@ export function PaymentPage() {
 
                     <p className="text-xs text-[#4A5248]">
                       Your order will be created with Payment Status set to <strong>Pending</strong> until MK Traders verifies the transfer.
+                    </p>
+                  </div>
+                ) : selectedMethod === 'bank_transfer' ? (
+                  <div className="p-5 rounded-xl bg-[#FAF4E8] border border-[#E5D4B3] space-y-3 text-xs text-[#4A5248]">
+                    <p className="text-sm font-bold text-[#141914]">Direct Bank Transfer Not Configured</p>
+                    <p>
+                      Direct NEFT / RTGS / SWIFT details have not been published yet. Return to checkout for Cash on Delivery or contact MK Traders on {businessSettings.phoneNumber} for wholesale invoice instructions.
                     </p>
                   </div>
                 ) : (

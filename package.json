@@ -4,22 +4,16 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "sh -c 'exec ./node_modules/.bin/next dev --port 3000 --hostname 0.0.0.0' --",
+    "dev": "next dev -p 3000 -H 0.0.0.0",
     "build": "next build",
-    "start": "sh -c 'exec ./node_modules/.bin/next start --port 3000 --hostname 0.0.0.0' --",
-    "build:cloudflare": "opennextjs-cloudflare build",
-    "preview:cloudflare": "opennextjs-cloudflare preview",
-    "deploy": "npm run build:cloudflare && wrangler deploy",
-    "deploy:prod": "npm run build:cloudflare && wrangler deploy --env production",
-    "deploy:api": "wrangler deploy -c wrangler.api.jsonc",
-    "deploy:api:prod": "wrangler deploy -c wrangler.api.jsonc --env production",
-    "cf-typegen": "wrangler types",
+    "start": "next start -p 3000 -H 0.0.0.0",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "clean": "rm -rf .next .open-next .wrangler",
-    "lint": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit"
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:integration": "vitest run tests/integration"
   },
   "dependencies": {
-    "@opennextjs/cloudflare": "^1.20.19",
     "@supabase/supabase-js": "^2.119.2",
     "@tailwindcss/postcss": "^4.3.5",
     "lucide-react": "^0.546.0",
@@ -30,12 +24,19 @@
     "react-dom": "^19.0.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261129.1",
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.65.2",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "eslint": "^10.16.0",
+    "eslint-config-next": "^16.5.0",
+    "jsdom": "^31.0.1",
     "tailwindcss": "^4.3.3",
-    "typescript": "^7.0.2",
-    "wrangler": "^4.169.1"
+    "typescript": "5.9.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
   }
 }

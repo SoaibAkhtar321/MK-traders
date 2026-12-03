@@ -17,6 +17,7 @@ import { ProductCard } from '../components/ProductCard';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
 import { BUSINESS_CONFIG } from '../config/business';
+import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useStore } from '../context/StoreContext';
 import { getBalancedFeaturedProducts } from '../data/products';
 
@@ -247,6 +248,18 @@ export function CartPage() {
                                 {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
                                 {item.selectedColor ? ` · ${item.selectedColor}` : ''} · MOQ {minQty}
                               </p>
+                              {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
+                                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                  {formatAttributesSnapshotEntries(item.attributesSnapshot).map((attr) => (
+                                    <span
+                                      key={attr.key}
+                                      className="inline-block px-2 py-0.5 rounded bg-[#FAF8F4] border border-[#E6E0D4] text-[10.5px] text-[#262D25]"
+                                    >
+                                      <strong>{attr.label}:</strong> {attr.displayValue}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
 
                               {/* Inline variant, size & colour selectors */}
                               {catalogProduct && (

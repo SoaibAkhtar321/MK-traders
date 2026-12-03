@@ -112,7 +112,6 @@ export function DesktopSearchBar() {
           }}
           placeholder="Try Basmati Rice, Wild Honey, Kurta, Copper Bottle, or Gate Kundi..."
           aria-label="Search MK Traders products"
-          aria-expanded={open}
           autoComplete="off"
           className="w-full h-11 pl-10 pr-24 bg-[#F7F5F0] border border-[#DFD8CA] rounded-lg text-[13.5px] text-[#1F241E] placeholder:text-[#3B433A] focus:bg-white focus:border-[#173F32] focus:outline-none transition-colors"
         />

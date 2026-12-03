@@ -21,7 +21,7 @@ export function ProductCard({ product }: ProductCardProps) {
   const [addedToCart, setAddedToCart] = useState(false);
 
   const activeVariant = product.variants[selectedVariantIdx] || product.variants[0];
-  const primaryImage = product.images[0];
+  const primaryImage = product.images.find((img) => img.isPrimary) || product.images[0];
   const liked = isProductLiked(product.id);
   const isOutOfStock = product.availability === 'out_of_stock' || !activeVariant.inStock;
   const canBuyNow = product.enableBuyNow !== false && !isOutOfStock;

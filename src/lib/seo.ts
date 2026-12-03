@@ -1,5 +1,10 @@
 import type { Metadata } from 'next';
-import { BUSINESS_CONFIG } from '../config/business';
+import {
+  BUSINESS_CONFIG,
+  DEFAULT_BUSINESS_SETTINGS,
+  buildGoogleMapsPlaceUrl,
+  resolveShowroomLocation,
+} from '../config/business';
 import { resolveMediaUrl } from './mediaUrl';
 import type { BusinessSettings, CategoryInfo, Product } from '../types/store';
 import type { ProductReviewSummary } from './server/catalog';
@@ -141,9 +146,17 @@ export function buildOrganizationJsonLd(
   const brandName = sanitizeBusinessValue(settings?.brandName) || BUSINESS_CONFIG.brandName;
   const legalName = sanitizeBusinessValue(BUSINESS_CONFIG.legalNamePlaceholder);
   const gstin = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.gstin);
-  const salesEmail = sanitizeBusinessValue(settings?.salesEmail);
-  const phoneNumber = sanitizeBusinessValue(settings?.phoneNumber);
-  const address = sanitizeBusinessValue(settings?.address);
+  const salesEmail = sanitizeBusinessValue(
+    settings?.salesEmail ?? DEFAULT_BUSINESS_SETTINGS.salesEmail,
+  );
+  const phoneNumber = sanitizeBusinessValue(
+    settings?.phoneNumber ?? DEFAULT_BUSINESS_SETTINGS.phoneNumber,
+  );
+  const address = sanitizeBusinessValue(
+    settings?.address ?? DEFAULT_BUSINESS_SETTINGS.address,
+  );
+  const showroom = resolveShowroomLocation(settings);
+  const hasMap = buildGoogleMapsPlaceUrl(showroom.latitude, showroom.longitude);
 
   const sameAs = [
     sanitizeBusinessValue(settings?.socialLinks?.instagram),
@@ -165,14 +178,22 @@ export function buildOrganizationJsonLd(
 
   return {
     '@context': 'https://schema.org',
-    '@type': 'Organization',
+    '@type': ['Organization', 'LocalBusiness'],
     name: brandName,
     ...(legalName ? { legalName } : {}),
     ...(gstin ? { taxID: gstin } : {}),
     url: siteUrl,
     logo: toAbsoluteUrl('/assets/images/mk_traders_emblem_1796147041374.jpg'),
     description: BUSINESS_CONFIG.tagline,
+    ...(phoneNumber ? { telephone: phoneNumber } : {}),
+    ...(salesEmail ? { email: salesEmail } : {}),
     ...(contactPoint ? { contactPoint } : {}),
+    geo: {
+      '@type': 'GeoCoordinates',
+      latitude: showroom.latitude,
+      longitude: showroom.longitude,
+    },
+    hasMap,
     ...(address
       ? {
           address: {

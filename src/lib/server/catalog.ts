@@ -1,3 +1,4 @@
+import { sanitizeCategoryAttributes } from '../../config/categoryAttributes';
 import { DEFAULT_BUSINESS_SETTINGS } from '../../config/business';
 import { CATEGORIES } from '../../data/categories';
 import { PRODUCTS } from '../../data/products';
@@ -30,7 +31,7 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 function isProductionRuntime(): boolean {
-  return process.env.APP_ENV === 'production' || process.env.NODE_ENV === 'production';
+  return process.env.APP_ENV === 'production';
 }
 
 function getSupabasePublicConfig(): { url: string; anonKey: string } | null {
@@ -101,16 +102,92 @@ function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
           },
         ];
 
-  const images =
-    Array.isArray(payload.images) && payload.images.length > 0
-      ? payload.images
-      : [
-          {
-            src: '/assets/images/rice_basmati_premium.jpg',
-            alt: name,
-            caption: name,
-          },
-        ];
+  const relationalRows = Array.isArray(row.product_images)
+    ? (row.product_images as Array<Record<string, unknown>>)
+    : [];
+
+  const payloadImages = Array.isArray(payload.images) ? payload.images : [];
+  const cropBySrc = new Map<string, string>();
+  for (const pImg of payloadImages) {
+    if (pImg?.src && pImg?.cropClass) {
+      cropBySrc.set(pImg.src, pImg.cropClass);
+    }
+  }
+
+  let images: Product['images'];
+  if (relationalRows.length > 0) {
+    const sortedRel = [...relationalRows].sort((a, b) => {
+      const aPrim = Boolean(a.is_primary);
+      const bPrim = Boolean(b.is_primary);
+      if (aPrim !== bPrim) return aPrim ? -1 : 1;
+      return Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0);
+    });
+    const mapped = sortedRel
+      .map((img, idx) => {
+        const src = String(img.public_url || img.src || '').trim();
+        const rawKey = String(img.object_key || '').trim();
+        const isExternal = rawKey.startsWith('external:');
+        const cropClass = cropBySrc.get(src);
+        return {
+          ...(typeof img.id === 'string' && img.id ? { id: img.id } : {}),
+          src,
+          alt: String(img.alt_text || name),
+          caption: String(img.caption || ''),
+          ...(cropClass ? { cropClass } : {}),
+          isPrimary: Boolean(img.is_primary),
+          sortOrder:
+            typeof img.sort_order === 'number' && Number.isFinite(img.sort_order)
+              ? img.sort_order
+              : idx,
+          ...(!isExternal && rawKey ? { objectKey: rawKey } : {}),
+          ...(typeof img.content_type === 'string' && img.content_type
+            ? { contentType: img.content_type }
+            : {}),
+          ...(typeof img.size_bytes === 'number' && img.size_bytes > 0
+            ? { sizeBytes: img.size_bytes }
+            : {}),
+        };
+      })
+      .filter((img) => img.src.length > 0);
+    if (mapped.length > 0 && !mapped.some((m) => m.isPrimary)) {
+      mapped[0].isPrimary = true;
+    }
+    images =
+      mapped.length > 0
+        ? mapped
+        : [
+            {
+              src: '/assets/images/rice_traditional_sona_bowls_1795811240925.jpg',
+              alt: name,
+              caption: name,
+              isPrimary: true,
+              sortOrder: 0,
+            },
+          ];
+  } else if (payloadImages.length > 0) {
+    const firstPrimaryIdx = payloadImages.findIndex((i) => Boolean(i?.isPrimary));
+    const primaryIdx = firstPrimaryIdx >= 0 ? firstPrimaryIdx : 0;
+    const normalizedLegacy = payloadImages.map((img, idx) => ({
+      ...img,
+      sortOrder: typeof img.sortOrder === 'number' ? img.sortOrder : idx,
+      isPrimary: idx === primaryIdx,
+    }));
+    if (primaryIdx > 0) {
+      const [prim] = normalizedLegacy.splice(primaryIdx, 1);
+      normalizedLegacy.unshift(prim);
+    }
+    images = normalizedLegacy;
+  } else {
+    images = [
+      {
+        src: '/assets/images/rice_traditional_sona_bowls_1795811240925.jpg',
+        alt: name,
+        caption: name,
+        isPrimary: true,
+        sortOrder: 0,
+      },
+    ];
+  }
 
   const faqEntries = Array.isArray(row.faq_entries)
     ? (row.faq_entries as { question: string; answer: string }[])
@@ -159,6 +236,9 @@ function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
     images,
     variants,
     specifications: Array.isArray(payload.specifications) ? payload.specifications : [],
+    categoryAttributes: payload.categoryAttributes
+      ? sanitizeCategoryAttributes(category, payload.categoryAttributes)
+      : undefined,
     packagingInfo: payload.packagingInfo || {
       retail: 'Sealed retail pack suitable for courier delivery.',
       wholesaleExport: 'Bulk wholesale cartons and sacks on enquiry.',
@@ -196,7 +276,7 @@ export async function getServerCatalog(): Promise<Product[]> {
 
   try {
     const res = await fetch(
-      `${sb.url}/rest/v1/products?select=*&status=eq.published&order=updated_at.desc&limit=500`,
+      `${sb.url}/rest/v1/products?select=*,product_images(*)&status=eq.published&order=updated_at.desc&limit=500`,
       {
         headers: {
           apikey: sb.anonKey,
@@ -394,6 +474,18 @@ export async function getServerBusinessSettings(): Promise<BusinessSettings> {
         typeof row.business_hours === 'string' && row.business_hours.trim()
           ? row.business_hours.trim()
           : DEFAULT_BUSINESS_SETTINGS.businessHours,
+      showroomLabel:
+        typeof row.showroom_label === 'string' && row.showroom_label.trim()
+          ? row.showroom_label.trim()
+          : DEFAULT_BUSINESS_SETTINGS.showroomLabel,
+      showroomLatitude:
+        typeof row.showroom_latitude === 'number' && Number.isFinite(row.showroom_latitude)
+          ? row.showroom_latitude
+          : DEFAULT_BUSINESS_SETTINGS.showroomLatitude,
+      showroomLongitude:
+        typeof row.showroom_longitude === 'number' && Number.isFinite(row.showroom_longitude)
+          ? row.showroom_longitude
+          : DEFAULT_BUSINESS_SETTINGS.showroomLongitude,
       freeShippingThresholdINR:
         typeof shippingCfg.freeThresholdINR === 'number'
           ? shippingCfg.freeThresholdINR
@@ -415,6 +507,7 @@ export async function getServerBusinessSettings(): Promise<BusinessSettings> {
         facebook: typeof socialCfg.facebook === 'string' ? socialCfg.facebook.trim() : undefined,
         youtube: typeof socialCfg.youtube === 'string' ? socialCfg.youtube.trim() : undefined,
       },
+      updatedAt: typeof row.updated_at === 'string' ? row.updated_at : undefined,
     };
   } catch {
     return DEFAULT_BUSINESS_SETTINGS;

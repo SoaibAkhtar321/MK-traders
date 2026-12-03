@@ -1,8 +1,8 @@
 'use client';
 
 import React from 'react';
-import { Globe } from 'lucide-react';
-import { REGIONS } from '../config/business';
+import { Globe, Phone } from 'lucide-react';
+import { REGIONS, buildTelHref } from '../config/business';
 import { useStore } from '../context/StoreContext';
 import { CurrencyCode } from '../types/store';
 
@@ -63,7 +63,7 @@ export function AnnouncementBar() {
         </span>
       </div>
 
-      {/* Tablet & Desktop Strip with Slow Marquee & Currency Switcher */}
+      {/* Tablet & Desktop Strip with Slow Marquee, Trade Phone & Currency Switcher */}
       <div className="hidden md:flex mk-container h-7 items-center justify-between gap-4">
         {/* Slow Seamless Announcement Marquee (automatically disabled by CSS under prefers-reduced-motion) */}
         <div className="relative flex-1 min-w-0 overflow-hidden mk-marquee-wrapper">
@@ -85,8 +85,16 @@ export function AnnouncementBar() {
           </div>
         </div>
 
-        {/* Compact Country / Currency Control */}
-        <div className="flex items-center shrink-0 pl-3 border-l border-[#C4A46A]/30">
+        {/* Trade Desk Phone & Country / Currency Control */}
+        <div className="flex items-center gap-3 shrink-0 pl-3 border-l border-[#C4A46A]/30">
+          <a
+            href={buildTelHref(businessSettings.phoneNumber)}
+            className="hidden lg:inline-flex items-center gap-1.5 pr-3 border-r border-[#C4A46A]/30 text-[11px] font-medium text-[#F6F1E7] hover:text-[#F0D89B] transition-colors whitespace-nowrap"
+          >
+            <Phone className="w-3 h-3 text-[#F0D89B]" aria-hidden="true" />
+            <span>{businessSettings.phoneNumber}</span>
+          </a>
+
           <label className="inline-flex items-center gap-1.5 text-[#FFFFFF]">
             <Globe className="w-3 h-3 text-[#F0D89B]" aria-hidden="true" />
             <span className="sr-only">Select Country and Currency</span>

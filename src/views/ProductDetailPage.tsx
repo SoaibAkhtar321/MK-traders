@@ -29,6 +29,10 @@ import { ProductCard } from '../components/ProductCard';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
 import { buildWhatsAppEnquiryUrl } from '../config/business';
+import {
+  formatCategoryAttributeEntries,
+  getUnitOptionsForCategory,
+} from '../config/categoryAttributes';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import {
@@ -228,7 +232,11 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
 
   const activeVariant =
     product.variants.find((v) => v.id === selectedVariantId) || product.variants[0];
-  const images = product.images.length > 0 ? product.images : [];
+  const rawImages = product.images.length > 0 ? product.images : [];
+  const primaryGalleryImg = rawImages.find((img) => img.isPrimary);
+  const images = primaryGalleryImg
+    ? [primaryGalleryImg, ...rawImages.filter((img) => img !== primaryGalleryImg)]
+    : rawImages;
   const activeImage = images[activeImageIdx] || images[0];
   const relatedProducts = getRelatedProducts(product, 4, products);
   const recentlyViewedProducts = recentlyViewedIds
@@ -239,6 +247,11 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
   const productFaqs = Array.isArray(product.faqEntries)
     ? product.faqEntries.filter((f) => f.question?.trim() && f.answer?.trim())
     : [];
+  const categoryAttributeEntries = formatCategoryAttributeEntries(
+    product.category,
+    product.categoryAttributes,
+  );
+  const categoryValidUnits = getUnitOptionsForCategory(product.category);
 
   const isOutOfStock = product.availability === 'out_of_stock' || !activeVariant.inStock;
   const canBuyNow = product.enableBuyNow !== false && !isOutOfStock;
@@ -896,7 +909,9 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                     <span className="text-xs font-bold text-[#141914]">
                       {getVariantSelectorHeading(product.category)}
                     </span>
-                    <span className="text-xs text-[#2E352D]">{activeVariant.weightOrSize}</span>
+                    <span className="text-xs text-[#2E352D]">
+                      {activeVariant.weightOrSize} · Unit: {activeVariant.sellingUnit}
+                    </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {product.variants.map((variant) => {
@@ -1188,19 +1203,45 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                   </div>
 
                   {activeTab === 'specifications' && (
-                    <div className="rounded-xl border border-[#EFEAE0] overflow-hidden">
-                      <table className="w-full text-left border-collapse">
-                        <tbody className="divide-y divide-[#EFEAE0] text-xs sm:text-sm">
-                          {product.specifications.map((spec, idx) => (
-                            <tr key={idx}>
+                    <div className="space-y-3">
+                      <div className="rounded-xl border border-[#EFEAE0] overflow-hidden">
+                        <table className="w-full text-left border-collapse">
+                          <tbody className="divide-y divide-[#EFEAE0] text-xs sm:text-sm">
+                            {categoryAttributeEntries.map((attr) => (
+                              <tr key={`attr-${attr.key}`}>
+                                <th className="py-2.5 px-4 font-semibold text-[#173F32] bg-[#F5F8F6] w-2/5">
+                                  {attr.label}
+                                </th>
+                                <td className="py-2.5 px-4 text-[#1F241E] font-medium">
+                                  {attr.displayValue}
+                                </td>
+                              </tr>
+                            ))}
+                            {product.specifications
+                              .filter(
+                                (spec) =>
+                                  !spec.value.includes('[Insert') &&
+                                  !spec.label.includes('[Insert'),
+                              )
+                              .map((spec, idx) => (
+                                <tr key={`spec-${idx}`}>
+                                  <th className="py-2.5 px-4 font-semibold text-[#1F241E] bg-[#FAF8F4] w-2/5">
+                                    {spec.label}
+                                  </th>
+                                  <td className="py-2.5 px-4 text-[#262D25]">{spec.value}</td>
+                                </tr>
+                              ))}
+                            <tr>
                               <th className="py-2.5 px-4 font-semibold text-[#1F241E] bg-[#FAF8F4] w-2/5">
-                                {spec.label}
+                                Available Trade Units
                               </th>
-                              <td className="py-2.5 px-4 text-[#262D25]">{spec.value}</td>
+                              <td className="py-2.5 px-4 text-[#262D25]">
+                                {categoryValidUnits.join(' · ')}
+                              </td>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
                   )}
 

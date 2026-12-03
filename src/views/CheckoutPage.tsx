@@ -31,7 +31,10 @@ import {
   BUSINESS_CONFIG,
   INDIAN_STATES,
   INTERNATIONAL_COUNTRIES,
+  areBankTransferDetailsConfigured,
+  isClientDemoPromosEnabled,
 } from '../config/business';
+import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeOrderConfirmationHandoff } from '../lib/handoff';
@@ -216,8 +219,10 @@ export function CheckoutPage() {
         );
       } else if (res.data.paymentAvailability.onlinePaymentsConfigured) {
         setSelectedPaymentMethod('upi');
-      } else {
+      } else if (areBankTransferDetailsConfigured()) {
         setSelectedPaymentMethod('bank_transfer');
+      } else {
+        setSelectedPaymentMethod('cod');
       }
     });
 
@@ -1378,6 +1383,14 @@ export function CheckoutPage() {
                       {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
                       {item.selectedColor ? ` · ${item.selectedColor}` : ''} · {formatPrice(item.unitPriceINR)} × {item.quantity}
                     </p>
+                    {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
+                      <p className="text-[10.5px] text-[#5B6158] mt-0.5 line-clamp-2">
+                        {formatAttributesSnapshotEntries(item.attributesSnapshot)
+                          .slice(0, 4)
+                          .map((a) => `${a.label}: ${a.displayValue}`)
+                          .join(' · ')}
+                      </p>
+                    )}
                   </div>
                   <span className="font-semibold text-[#141914] text-xs sm:text-sm tabular-nums shrink-0">
                     {formatPrice(item.unitPriceINR * item.quantity)}
@@ -1386,50 +1399,52 @@ export function CheckoutPage() {
               ))}
             </ul>
 
-            {/* Promo Code Input */}
-            <div className="pt-3 border-t border-[#DED6C6] space-y-2">
-              {promoCode ? (
-                <div className="flex items-center justify-between px-3 py-2 bg-[#EFF7F1] border border-[#C6E2CE] rounded-lg text-xs">
-                  <span className="font-semibold text-[#173F32]">Promo Applied: {promoCode}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      removePromoCode();
-                      setPromoMsg(null);
-                    }}
-                    className="text-[#9E2A2B] font-semibold hover:underline cursor-pointer"
-                  >
-                    Remove
-                  </button>
-                </div>
-              ) : (
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={promoInput}
-                    onChange={(e) => setPromoInput(e.target.value)}
-                    placeholder="Have a promo code?"
-                    className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB8] text-xs focus:bg-white focus:border-[#173F32] focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const res = applyPromoCode(promoInput);
-                      setPromoMsg(res);
-                      if (res.ok) setPromoInput('');
-                    }}
-                    className="px-3.5 h-9 border border-[#173F32] text-[#173F32] rounded-lg text-xs font-semibold hover:bg-[#173F32] hover:text-white transition-colors cursor-pointer"
-                  >
-                    Apply
-                  </button>
-                </div>
-              )}
-              {promoMsg && (
-                <p className={`text-[11px] ${promoMsg.ok ? 'text-[#173F32]' : 'text-[#9E2A2B]'}`}>
-                  {promoMsg.message}
-                </p>
-              )}
-            </div>
+            {/* Promo Code Input (shown when promo codes are enabled or one is active) */}
+            {(isClientDemoPromosEnabled() || promoCode) && (
+              <div className="pt-3 border-t border-[#DED6C6] space-y-2">
+                {promoCode ? (
+                  <div className="flex items-center justify-between px-3 py-2 bg-[#EFF7F1] border border-[#C6E2CE] rounded-lg text-xs">
+                    <span className="font-semibold text-[#173F32]">Promo Applied: {promoCode}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        removePromoCode();
+                        setPromoMsg(null);
+                      }}
+                      className="text-[#9E2A2B] font-semibold hover:underline cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={promoInput}
+                      onChange={(e) => setPromoInput(e.target.value)}
+                      placeholder="Have a promo code?"
+                      className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB8] text-xs focus:bg-white focus:border-[#173F32] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = applyPromoCode(promoInput);
+                        setPromoMsg(res);
+                        if (res.ok) setPromoInput('');
+                      }}
+                      className="px-3.5 h-9 border border-[#173F32] text-[#173F32] rounded-lg text-xs font-semibold hover:bg-[#173F32] hover:text-white transition-colors cursor-pointer"
+                    >
+                      Apply
+                    </button>
+                  </div>
+                )}
+                {promoMsg && (
+                  <p className={`text-[11px] ${promoMsg.ok ? 'text-[#173F32]' : 'text-[#9E2A2B]'}`}>
+                    {promoMsg.message}
+                  </p>
+                )}
+              </div>
+            )}
 
             <dl className="space-y-2.5 text-sm pt-3 border-t border-[#DED6C6]">
               {displayVolumeSavingsINR > 0 && (

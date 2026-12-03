@@ -1,4 +1,9 @@
-import { BUSINESS_CONFIG } from '../../config/business';
+import {
+  BUSINESS_CONFIG,
+  buildGoogleMapsPlaceUrl,
+  buildWhatsAppChatUrl,
+  resolveShowroomLocation,
+} from '../../config/business';
 import {
   getSiteUrl,
   isPlaceholderBusinessValue,
@@ -28,8 +33,11 @@ export async function GET(): Promise<Response> {
   const salesEmail = sanitizeBusinessValue(settings.salesEmail);
   const exportEmail = sanitizeBusinessValue(settings.exportEmail);
   const phone = sanitizeBusinessValue(settings.phoneNumber);
+  const whatsapp = sanitizeBusinessValue(settings.whatsappNumber) || phone;
   const address = sanitizeBusinessValue(settings.address);
   const hours = sanitizeBusinessValue(settings.businessHours);
+  const showroom = resolveShowroomLocation(settings);
+  const showroomMapUrl = buildGoogleMapsPlaceUrl(showroom.latitude, showroom.longitude);
 
   const lines: string[] = [
     `# ${brandName} — Complete Catalog & Trade Reference`,
@@ -49,12 +57,15 @@ export async function GET(): Promise<Response> {
   if (udyam) contactLines.push(`- Udyam Registration (MSME): ${udyam}`);
   if (salesEmail) contactLines.push(`- Sales Email: ${salesEmail}`);
   if (exportEmail && exportEmail !== salesEmail) contactLines.push(`- Export Desk Email: ${exportEmail}`);
-  if (phone) contactLines.push(`- Phone / WhatsApp: ${phone}`);
+  if (phone) contactLines.push(`- Telephone: ${phone}`);
+  if (whatsapp) contactLines.push(`- WhatsApp: ${whatsapp} (${buildWhatsAppChatUrl(whatsapp)})`);
   if (address) contactLines.push(`- Registered Address: ${address}`);
+  contactLines.push(`- Showroom Location: ${showroom.label} (${showroom.latText}, ${showroom.lngText})`);
+  contactLines.push(`- Showroom Google Maps: ${showroomMapUrl}`);
   if (hours) contactLines.push(`- Business Hours: ${hours}`);
 
   if (contactLines.length > 0) {
-    lines.push('', '## Verified Business Details', ...contactLines);
+    lines.push('', '## Verified Business Details & Showroom', ...contactLines);
   }
 
   lines.push('', '## Categories');

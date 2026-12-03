@@ -343,6 +343,234 @@ export const CATEGORY_ATTRIBUTE_SCHEMAS: Record<CategorySlug, CategoryAttributeS
 
 export type CategoryAttributeValue = string | number | boolean | string[];
 
+export const CATEGORY_UNIT_OPTIONS: Record<CategorySlug, string[]> = {
+  rice: [
+    '1 kg pack',
+    '5 kg bag',
+    '10 kg bag',
+    '25 kg bag',
+    '50 kg bag',
+    'quintal',
+    'metric tonne',
+  ],
+  honey: [
+    '500 g jar',
+    '1 kg jar',
+    '5 kg container',
+    '25 kg container',
+    '50 kg drum',
+    '100 kg bulk lot',
+  ],
+  'spices-masala': [
+    '500 g pouch',
+    '1 kg pouch',
+    '5 kg bag',
+    '10 kg bag',
+    '25 kg bag',
+    'quintal',
+  ],
+  clothing: [
+    'piece',
+    'set',
+    'set of 3',
+    'set of 4',
+    'pack of 5',
+    'pack of 6',
+    'dozen',
+    'box of 12',
+    'carton of 6 sets',
+  ],
+  'copper-brass': [
+    'piece',
+    'set of 4',
+    'set of 6',
+    '5-piece set',
+    '12-pc combo set',
+    'dozen (12 pcs)',
+    'carton (12 pcs)',
+    'carton (24 pcs)',
+    'carton (36 pcs)',
+    'carton (48 pcs)',
+    'carton (10 sets)',
+    'master carton',
+  ],
+  'gate-hardware': [
+    'piece',
+    'pair',
+    'set',
+    'pack of 4',
+    'pack of 6',
+    'box of 12',
+    'box of 12 pairs',
+    'box of 15 pairs',
+    'box of 20',
+    'box of 24',
+    'box of 40',
+  ],
+};
+
+const EXTRA_VALID_UNITS_BY_CATEGORY: Record<CategorySlug, string[]> = {
+  rice: ['25 kg sack', '50 kg sack', 'quintal (100 kg)'],
+  honey: ['25 kg pail'],
+  'spices-masala': ['25 kg sack', '50 kg sack'],
+  clothing: ['6-piece pack', 'pack'],
+  'copper-brass': ['dozen', 'set', 'carton of 24'],
+  'gate-hardware': ['box of 6', 'dozen', 'pack'],
+};
+
+const WEIGHT_UNIT_PATTERN =
+  /^\d+(?:\.\d+)?\s*(?:g|gm|grams?|kg|kgs|ml|l|litre|liters?|tonne|ton)\b(?:\s+(?:pack|bag|sack|pouch|jar|container|pail|drum|bulk lot))?$/i;
+const COUNT_UNIT_PATTERN =
+  /^(?:piece|pair|set|dozen|pack|box|carton|master carton)(?:\s+(?:of\s+)?\d+(?:\s*(?:pcs?|pieces?|sets?|pairs?))?|\s*\(\d+\s*(?:pcs?|pieces?|sets?|pairs?)\))?$/i;
+
+export function getUnitOptionsForCategory(category: CategorySlug | string): string[] {
+  return CATEGORY_UNIT_OPTIONS[category as CategorySlug] || CATEGORY_UNIT_OPTIONS.rice;
+}
+
+export function isValidSellingUnitForCategory(
+  category: CategorySlug | string,
+  rawUnit: unknown,
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof rawUnit !== 'string') {
+    return { ok: false, error: 'Each variant requires a valid sellingUnit.' };
+  }
+  const unit = rawUnit.trim();
+  if (!unit || unit.length > 60) {
+    return { ok: false, error: 'Variant sellingUnit must be between 1 and 60 characters.' };
+  }
+  if (/[\r\n\t<>]/.test(unit)) {
+    return { ok: false, error: 'Variant sellingUnit contains invalid characters.' };
+  }
+
+  const cat = category as CategorySlug;
+  const known = new Set(
+    [
+      ...(CATEGORY_UNIT_OPTIONS[cat] || []),
+      ...(EXTRA_VALID_UNITS_BY_CATEGORY[cat] || []),
+    ].map((u) => u.toLowerCase()),
+  );
+
+  if (known.has(unit.toLowerCase())) {
+    return { ok: true, value: unit };
+  }
+
+  if (cat === 'rice' || cat === 'honey' || cat === 'spices-masala') {
+    if (WEIGHT_UNIT_PATTERN.test(unit)) {
+      return { ok: true, value: unit };
+    }
+    return {
+      ok: false,
+      error: `Invalid sellingUnit "${unit}" for ${CATEGORY_ATTRIBUTE_SCHEMAS[cat]?.title || cat}. Allowed units include: ${getUnitOptionsForCategory(cat).join(', ')}.`,
+    };
+  }
+
+  if (cat === 'clothing' || cat === 'copper-brass' || cat === 'gate-hardware') {
+    if (COUNT_UNIT_PATTERN.test(unit) || /^\d+-(?:pc|piece|set)\b/i.test(unit)) {
+      return { ok: true, value: unit };
+    }
+    return {
+      ok: false,
+      error: `Invalid sellingUnit "${unit}" for ${CATEGORY_ATTRIBUTE_SCHEMAS[cat]?.title || cat}. Allowed units include: ${getUnitOptionsForCategory(cat).join(', ')}.`,
+    };
+  }
+
+  return { ok: true, value: unit };
+}
+
+export function validateCategoryAttributesServer(
+  category: CategorySlug | string,
+  raw: unknown,
+): { ok: true; attributes: Record<string, CategoryAttributeValue> } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, attributes: {} };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'categoryAttributes must be a JSON object.' };
+  }
+
+  const schema = CATEGORY_ATTRIBUTE_SCHEMAS[category as CategorySlug];
+  if (!schema) {
+    return { ok: false, error: `No attribute schema found for category "${category}".` };
+  }
+
+  const fieldMap = new Map(schema.fields.map((f) => [f.key, f]));
+  const result: Record<string, CategoryAttributeValue> = {};
+
+  for (const [rawKey, val] of Object.entries(raw as Record<string, unknown>)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    const field = fieldMap.get(key);
+    if (!field) {
+      return {
+        ok: false,
+        error: `Unknown attribute "${key}" for category "${category}".`,
+      };
+    }
+
+    if (val === undefined || val === null || val === '') {
+      continue;
+    }
+
+    if (field.type === 'boolean') {
+      if (typeof val !== 'boolean') {
+        return { ok: false, error: `Attribute "${field.label}" must be true or false.` };
+      }
+      result[key] = val;
+      continue;
+    }
+
+    if (field.type === 'number') {
+      const n = typeof val === 'number' ? val : Number(val);
+      if (!Number.isFinite(n)) {
+        return { ok: false, error: `Attribute "${field.label}" must be a valid number.` };
+      }
+      result[key] = n;
+      continue;
+    }
+
+    if (field.type === 'multiselect') {
+      if (!Array.isArray(val)) {
+        return { ok: false, error: `Attribute "${field.label}" must be an array of selections.` };
+      }
+      const cleaned = val
+        .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+        .map((entry) => entry.trim().slice(0, 60));
+      if (field.options && field.options.length > 0) {
+        const invalidOpt = cleaned.find((opt) => !field.options!.includes(opt));
+        if (invalidOpt) {
+          return {
+            ok: false,
+            error: `Invalid option "${invalidOpt}" for "${field.label}".`,
+          };
+        }
+      }
+      if (cleaned.length > 0) {
+        result[key] = Array.from(new Set(cleaned)).slice(0, 20);
+      }
+      continue;
+    }
+
+    if (typeof val !== 'string') {
+      return { ok: false, error: `Attribute "${field.label}" must be a text value.` };
+    }
+    const trimmed = val.trim().slice(0, 160);
+    if (!trimmed) continue;
+
+    if (field.type === 'select' && field.options && field.options.length > 0) {
+      if (!field.options.includes(trimmed)) {
+        return {
+          ok: false,
+          error: `Invalid value "${trimmed}" for "${field.label}".`,
+        };
+      }
+    }
+
+    result[key] = trimmed;
+  }
+
+  return { ok: true, attributes: result };
+}
+
 export function sanitizeCategoryAttributes(
   category: CategorySlug | string,
   raw: unknown,
@@ -429,3 +657,55 @@ export function formatCategoryAttributeEntries(
 
   return entries;
 }
+
+const SNAPSHOT_META_KEYS = new Set([
+  'categorySlug',
+  'sellingUnit',
+  'weightOrSize',
+  'size',
+  'color',
+]);
+
+export function formatAttributesSnapshotEntries(
+  snapshot?: Record<string, unknown> | null,
+): Array<{ key: string; label: string; displayValue: string }> {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return [];
+  const rawCategory =
+    typeof snapshot.categorySlug === 'string' && snapshot.categorySlug in CATEGORY_ATTRIBUTE_SCHEMAS
+      ? (snapshot.categorySlug as CategorySlug)
+      : null;
+  const fieldByKey = new Map(
+    (rawCategory ? CATEGORY_ATTRIBUTE_SCHEMAS[rawCategory]?.fields : [])?.map((f) => [f.key, f]) || [],
+  );
+
+  const entries: Array<{ key: string; label: string; displayValue: string }> = [];
+  for (const [key, value] of Object.entries(snapshot)) {
+    if (SNAPSHOT_META_KEYS.has(key)) continue;
+    if (value === undefined || value === null || value === '') continue;
+
+    const def = fieldByKey.get(key);
+    const label =
+      def?.label ||
+      key
+        .replace(/([A-Z])/g, ' $1')
+        .replace(/[_-]+/g, ' ')
+        .replace(/^\w/, (c) => c.toUpperCase());
+
+    let displayValue = '';
+    if (typeof value === 'boolean') {
+      displayValue = value ? 'Yes' : 'No';
+    } else if (Array.isArray(value)) {
+      const joined = value.filter((v) => typeof v === 'string' && v.trim()).join(', ');
+      displayValue = joined;
+    } else if (typeof value === 'string' || typeof value === 'number') {
+      displayValue = String(value).trim();
+    }
+
+    if (displayValue) {
+      entries.push({ key, label, displayValue });
+    }
+  }
+
+  return entries;
+}
+

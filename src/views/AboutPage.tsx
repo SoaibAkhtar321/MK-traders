@@ -147,12 +147,12 @@ export function AboutPage() {
       <section className="py-16 lg:py-22 bg-[#173F32] text-[#F6F1E7]">
         <div className="mk-container grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
           <RevealBlock className="lg:col-span-5 space-y-4">
-            <p className="eyebrow-label text-[#F0D89B]">Editable Business Profile</p>
+            <p className="eyebrow-label text-[#F0D89B]">Registered Business Profile</p>
             <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-white leading-tight">
-              Company Credentials &amp; Compliance Placeholders
+              Company Credentials &amp; Trade Registrations
             </h2>
             <p className="text-sm text-[#F8F5EE] leading-relaxed">
-              No fabricated company history, awards, export volumes, or registration IDs are shown here. Replace these structured fields with verified MK Traders credentials prior to launch.
+              Verified MK Traders statutory registration numbers and registered office details in Rampur, Uttar Pradesh, India.
             </p>
             <div className="pt-3 flex flex-wrap gap-3">
               <TactileButton

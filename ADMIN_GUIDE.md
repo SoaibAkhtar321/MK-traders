@@ -4,10 +4,10 @@ The MK Traders Admin Control Center is accessible at `/admin` (redirecting to `/
 
 ## 1. Signing In & Security
 
-- All `/admin/*` routes are locked behind a server-verified sign-in screen.
-- **First-Time Local Setup**: If `ADMIN_PASSCODE` is not set in `.dev.vars`, the login form guides you to create an initial admin password (minimum 6 characters).
-- **Production**: Set `ADMIN_PASSCODE` via `wrangler secret put ADMIN_PASSCODE`.
-- Admin Bearer tokens are kept strictly in React memory (never saved in `localStorage`) and cleared immediately on Sign Out or page reload.
+- All `/admin/*` routes are locked behind Supabase Authentication paired with server-side `public.user_roles` (`admin` or `super_admin`) authorization and AAL2 TOTP MFA in production (`REQUIRE_ADMIN_MFA`).
+- **Bootstrap First Super Admin**: After creating the owner account in Supabase Auth and enabling TOTP MFA, run `SELECT public.bootstrap_first_super_admin('<owner-email>');`.
+- **Catalog Seed Note**: Initial storefront catalog items live in `src/data/products.ts` and `src/data/categories.ts` and are managed live via Supabase once configured.
+- Admin Bearer tokens are kept strictly in React memory (never persisted in `localStorage`) and cleared on Sign Out.
 
 ## 2. Admin Sections & Routes
 

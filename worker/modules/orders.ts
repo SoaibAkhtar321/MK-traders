@@ -1,4 +1,8 @@
-import { BUSINESS_CONFIG } from '../../src/config/business';
+import {
+  BUSINESS_CONFIG,
+  areBankTransferDetailsConfigured,
+  isDemoPromosEnabled,
+} from '../../src/config/business';
 import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
 import type { Product, ProductVariant } from '../../src/types/store';
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
@@ -360,7 +364,7 @@ function validateCustomerAddress(
   };
 }
 
-async function validateAndPriceOrderItems(
+export async function validateAndPriceOrderItems(
   env: Env,
   rawItems: unknown[],
   options: {
@@ -562,7 +566,9 @@ async function validateAndPriceOrderItems(
   }
 
   const rawPromo = (options.promoCode || '').trim().toUpperCase();
-  const promoRule = rawPromo ? BUSINESS_CONFIG.demoPromoCodes[rawPromo] : undefined;
+  const promosAllowed = isDemoPromosEnabled(env.ENABLE_DEMO_PROMOS, isProductionEnv(env));
+  const promoRule =
+    rawPromo && promosAllowed ? BUSINESS_CONFIG.demoPromoCodes[rawPromo] : undefined;
   const discountINR = promoRule ? Math.round((subtotalINR * promoRule.percentOff) / 100) : 0;
   const appliedPromoCode = promoRule ? rawPromo : null;
 
@@ -623,7 +629,7 @@ function generateUniqueOrderNumber(): string {
   return `MKT-${year}-${randomHex(4).toUpperCase()}`;
 }
 
-async function computeOrderRequestHash(input: {
+export async function computeOrderRequestHash(input: {
   items: { productId: string; variantId: string; quantity: number; selectedSize?: string; selectedColor?: string }[];
   customer: { fullName: string; phone: string; email?: string; postalCode: string; countryCode: string };
   paymentMethod: string;
@@ -1248,9 +1254,21 @@ export async function applyOrderStockDelta(
       }
 
       const rows = (await rpcRes.json().catch(() => [])) as Array<{
+        ok?: boolean;
+        previous_qty?: number | null;
         new_qty?: number | null;
+        error_code?: string | null;
       }>;
       const resRow = Array.isArray(rows) ? rows[0] : rows;
+      if (resRow && resRow.ok === false) {
+        return {
+          ok: false,
+          error:
+            resRow.error_code === 'INSUFFICIENT_STOCK'
+              ? `Insufficient stock for ${productName} (available: ${resRow.previous_qty ?? 0}).`
+              : `Inventory adjustment failed (${resRow.error_code || 'UNKNOWN'}).`,
+        };
+      }
       if (direction === -1 && typeof resRow?.new_qty === 'number' && resRow.new_qty <= 10) {
         const salesEmail =
           typeof runtimeState.businessSettings?.salesEmail === 'string'
@@ -1714,6 +1732,13 @@ export async function handleOrderRoutes(
       paymentLabel = 'Cash on Delivery (Pay upon delivery)';
       orderStatus = 'order_placed';
     } else if (requestedMethod === 'bank_transfer') {
+      if (isIndia && !areBankTransferDetailsConfigured()) {
+        return jsonError(
+          'Direct bank transfer details are not configured yet. Please select Cash on Delivery or online payment.',
+          503,
+          'BANK_TRANSFER_UNAVAILABLE',
+        );
+      }
       paymentProvider = 'bank_transfer';
       orderStatus = isIndia ? 'order_placed' : 'export_enquiry_logged';
       paymentLabel = isIndia

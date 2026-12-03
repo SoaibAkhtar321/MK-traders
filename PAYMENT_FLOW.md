@@ -14,9 +14,10 @@ When the frontend calls `POST /api/payments/create-order` (`worker/modules/payme
    - Requested quantity satisfies the variant's `minOrderQty` (MOQ) and available `stockQuantity` (when numeric stock is tracked).
 3. It recalculates:
    - Applicable multi-unit volume discounts (`getApplicableVolumeDiscount`).
-   - Valid promo codes (`MKBULK5`, `FIRST100`, `EXPORT5`) against server-verified subtotals.
+   - Demo promo codes (`DEMO10`, `WELCOME5`) apply **only** when `ENABLE_DEMO_PROMOS=true` (disabled by default in production).
    - Domestic shipping rates (`standard`, `express`, free-shipping threshold) or `international_quote`.
    - GST estimate using server configuration.
+   - Direct bank transfer (`bank_transfer`) is automatically hidden and disabled on domestic checkout while partner bank credentials remain unconfigured placeholders.
 4. The authoritative `verifiedPricing.totalINR` is converted to smallest currency subunits (`Math.round(totalINR * 100)`) and used to create the provider order (Razorpay Orders API / Stripe PaymentIntent / Cashfree Order / Sandbox session).
 
 ## 2. End-to-End Checkout & Verification Sequence

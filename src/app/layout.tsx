@@ -77,7 +77,12 @@ export default async function RootLayout({
     >
       <body className="antialiased bg-[#F8F6F1] text-[#141914]">
         <JsonLd data={[buildOrganizationJsonLd(businessSettings), buildWebSiteJsonLd()]} />
-        <AppProviders initialProducts={initialProducts}>{children}</AppProviders>
+        <AppProviders
+          initialProducts={initialProducts}
+          initialBusinessSettings={businessSettings}
+        >
+          {children}
+        </AppProviders>
       </body>
     </html>
   );

@@ -14,6 +14,7 @@ import {
   Truck,
 } from 'lucide-react';
 import { ResilientImage } from '../components/ResilientImage';
+import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { usePageMeta } from '../hooks/usePageMeta';
@@ -371,6 +372,13 @@ export function TrackOrderPage() {
                         {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
                         {item.selectedColor ? ` · ${item.selectedColor}` : ''} · {formatPrice(item.unitPriceINR)} × {item.quantity}
                       </p>
+                      {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
+                        <p className="text-[11px] text-[#5B6158] mt-0.5">
+                          {formatAttributesSnapshotEntries(item.attributesSnapshot)
+                            .map((a) => `${a.label}: ${a.displayValue}`)
+                            .join(' · ')}
+                        </p>
+                      )}
                     </div>
                     <span className="font-semibold text-[#141914] tabular-nums shrink-0">
                       {formatPrice(item.unitPriceINR * item.quantity)}

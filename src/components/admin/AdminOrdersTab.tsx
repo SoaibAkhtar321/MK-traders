@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { BUSINESS_CONFIG } from '../../config/business';
+import { formatAttributesSnapshotEntries } from '../../config/categoryAttributes';
 import { useStore } from '../../context/StoreContext';
 import {
   addAdminOrderNote,
@@ -795,9 +796,18 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                                 {item.productName}
                               </td>
                               <td className="py-2.5 px-3 text-[#2E352D]">
-                                {item.variantLabel}
-                                {item.selectedSize ? ` · ${item.selectedSize}` : ''}
-                                {item.selectedColor ? ` · ${item.selectedColor}` : ''} · {item.sku}
+                                <div>
+                                  {item.variantLabel}
+                                  {item.selectedSize ? ` · ${item.selectedSize}` : ''}
+                                  {item.selectedColor ? ` · ${item.selectedColor}` : ''} · {item.sku}
+                                </div>
+                                {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
+                                  <div className="text-[10.5px] text-[#4A5248] mt-0.5">
+                                    {formatAttributesSnapshotEntries(item.attributesSnapshot)
+                                      .map((a) => `${a.label}: ${a.displayValue}`)
+                                      .join(' · ')}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-2.5 px-3 text-center font-semibold tabular-nums text-[#141914]">
                                 {item.quantity}
@@ -1329,6 +1339,13 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                           {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
                           {item.selectedColor ? ` · ${item.selectedColor}` : ''}
                         </p>
+                        {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
+                          <p className="text-[10px] text-[#454D43] mt-0.5">
+                            {formatAttributesSnapshotEntries(item.attributesSnapshot)
+                              .map((a) => `${a.label}: ${a.displayValue}`)
+                              .join(' · ')}
+                          </p>
+                        )}
                       </td>
                       <td className="py-2 px-3 font-mono text-[11px]">{item.sku}</td>
                       <td className="py-2 px-3 text-center font-bold tabular-nums">

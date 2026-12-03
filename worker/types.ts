@@ -125,6 +125,7 @@ export interface Env {
   R2_PUBLIC_BASE_URL?: string;
   PAYMENT_PROVIDER?: string;
   ENABLE_COD?: string;
+  ENABLE_DEMO_PROMOS?: string;
   CASHFREE_ENV?: string;
   SUPABASE_URL?: string;
   SUPABASE_ANON_KEY?: string;

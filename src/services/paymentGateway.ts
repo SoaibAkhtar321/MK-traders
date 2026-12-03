@@ -697,7 +697,7 @@ export async function saveAdminProduct(
   token: string,
   product: Record<string, unknown>,
   mode: 'create' | 'edit',
-): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+): Promise<{ ok: true; product?: Record<string, unknown> } | { ok: false; status: number; error: string }> {
   try {
     const url =
       mode === 'edit' && typeof product.id === 'string'
@@ -715,7 +715,10 @@ export async function saveAdminProduct(
     if (!res.ok) {
       return { ok: false, status: res.status, error: data?.error || 'Could not save product.' };
     }
-    return { ok: true };
+    return {
+      ok: true,
+      product: data?.product && typeof data.product === 'object' ? (data.product as Record<string, unknown>) : undefined,
+    };
   } catch {
     return { ok: false, status: 0, error: 'Network error while saving product.' };
   }

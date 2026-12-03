@@ -42,16 +42,10 @@ All relational schema definitions and security policies live in versioned SQL mi
 
 ## Applying Migrations
 
-Using the Supabase CLI or Supabase Dashboard SQL Editor:
-
-```bash
-supabase db push
-```
-
-Or run `0001_initial_marketplace_schema.sql` followed by `0002_row_level_security.sql` in the Supabase SQL Editor, then promote your first Super Admin user:
+Using the Supabase CLI or Supabase Dashboard SQL Editor, apply migrations `0001` through `0011` in exact numerical order (`supabase db push`), then promote your first Super Admin user:
 
 ```sql
-INSERT INTO public.user_roles (user_id, role)
-VALUES ('<YOUR_AUTH_USER_UUID>', 'super_admin')
-ON CONFLICT (user_id, role) DO NOTHING;
+SELECT public.bootstrap_first_super_admin('<YOUR_AUTH_EMAIL>');
 ```
+
+There is no separate `supabase/seed.sql` file; default storefront catalog definitions live in `src/data/products.ts` and `src/data/categories.ts`.

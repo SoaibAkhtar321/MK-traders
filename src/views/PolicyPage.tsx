@@ -1,9 +1,13 @@
 'use client';
 
 import Link from 'next/link';
-import { AlertCircle } from 'lucide-react';
+import { AlertCircle, MessageCircle, Phone } from 'lucide-react';
 import { SeoHead } from '../components/SeoHead';
-import { BUSINESS_CONFIG } from '../config/business';
+import {
+  BUSINESS_CONFIG,
+  buildTelHref,
+  buildWhatsAppChatUrl,
+} from '../config/business';
 import { useStore } from '../context/StoreContext';
 import type { BusinessSettings } from '../types/store';
 
@@ -53,7 +57,7 @@ function buildPolicies(
         {
           heading: '1. Domestic Dispatch Within India',
           paragraphs: [
-            `Orders placed with ${brand} across Rice & Grains, Natural Honey, Spices & Masala, Clothing, Copper & Brass Utensils, and Gate Hardware are packed in moisture-resistant, transit-safe cartons and dispatched via courier or surface freight partners. [Insert confirmed dispatch lead time prior to production launch.]`,
+            `Orders placed with ${brand} across Rice & Grains, Natural Honey, Spices & Masala, Clothing, Copper & Brass Utensils, and Gate Hardware are packed in moisture-resistant, transit-safe cartons and dispatched via courier or surface freight partners. Dispatch timelines are shared with your order status updates or confirmed directly by our support desk.`,
             'Domestic shipping charges are calculated dynamically at checkout based on order value and chosen service level (Standard or Express). Free standard shipping applies automatically above the active store threshold.',
           ],
         },
@@ -85,20 +89,20 @@ function buildPolicies(
           heading: '1. Consumable Food Products (Rice, Honey, Spices & Masala)',
           paragraphs: [
             'For hygiene and food safety reasons, opened or unsealed packages of rice, honey, or spices cannot be returned.',
-            'If an item arrives damaged, leaked, or materially different from your order, notify us within [Insert Claim Window, e.g., 48 hours of delivery] with unboxing photos and the order number.',
+            'If an item arrives damaged, leaked, or materially different from your order, notify our support desk promptly upon delivery with unboxing photos and your order number.',
           ],
         },
         {
           heading: '2. Clothing, Copper & Brass Utensils, and Gate Hardware',
           paragraphs: [
-            'Unused clothing with original tags, unused copper/brass utensils in original protective packaging, and uninstalled gate hardware fittings may qualify for return or exchange within [Insert Window, e.g., 7 days of delivery] subject to quality inspection.',
+            'Unused clothing with original tags, unused copper/brass utensils in original protective packaging, and uninstalled gate hardware fittings may qualify for return or exchange subject to quality inspection. Contact our support desk with your order reference to initiate verification.',
             'Subtle hammering variations in handcrafted copper/brass utensils and natural grain variations in agricultural goods are inherent qualities rather than defects.',
           ],
         },
         {
-          heading: '3. Refund Timeline',
+          heading: '3. Refund Processing',
           paragraphs: [
-            `Approved refunds for prepaid online orders are credited back to the original payment instrument within [Insert Timeline, e.g., 5–7 business days] of verification. Contact ${salesEmail} or ${phone} with your Order Number.`,
+            `Approved refunds for prepaid online orders are credited back to the original payment instrument upon verification. Contact ${salesEmail} or ${phone} with your Order Number for refund status updates.`,
           ],
         },
       ],
@@ -194,7 +198,7 @@ function buildPolicies(
         {
           heading: '4. Governing Law',
           paragraphs: [
-            'These terms are governed by the laws of India, subject to the jurisdiction of competent courts in [Insert Registered City / State, India].',
+            'These terms are governed by the laws of India, subject to the jurisdiction of competent courts in Rampur, Uttar Pradesh, India.',
           ],
         },
       ],
@@ -273,10 +277,9 @@ export function PolicyPage({ type }: { type: PolicyType }) {
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-[#8A6A34]" />
                 <div>
                   <strong className="font-semibold block">
-                    Business &amp; Legal Review Required Before Production Publication
+                    Commercial &amp; Wholesale Contract Note
                   </strong>
-                  Replace all bracketed placeholders (registered legal name, return claim windows,
-                  jurisdiction city) and review with qualified legal counsel prior to live launch.
+                  Bulk wholesale consignments and export shipments are additionally governed by the terms confirmed on your signed Proforma Invoice.
                 </div>
               </div>
             )}
@@ -293,6 +296,33 @@ export function PolicyPage({ type }: { type: PolicyType }) {
                 ))}
               </div>
             ))}
+
+            <div className="p-4 sm:p-5 rounded-xl bg-[#FAF8F3] border border-[#DED6C6] flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 text-xs">
+                <p className="font-bold text-[#141914]">
+                  {businessSettings.brandName} Trade &amp; Order Support
+                </p>
+                <p className="text-[#2E352D]">{businessSettings.businessHours}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                <a
+                  href={buildTelHref(businessSettings.phoneNumber)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white border border-[#173F32] text-[#173F32] font-semibold hover:bg-[#EDF3EF]"
+                >
+                  <Phone className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{businessSettings.phoneNumber}</span>
+                </a>
+                <a
+                  href={buildWhatsAppChatUrl(businessSettings.whatsappNumber)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#25D366] hover:bg-[#1FB858] text-[#0B2214] font-bold"
+                >
+                  <MessageCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Chat on WhatsApp</span>
+                </a>
+              </div>
+            </div>
 
             <div className="pt-6 border-t border-[#DED6C6] flex flex-wrap gap-5 text-xs font-semibold text-[#173F32]">
               <Link href="/shipping-policy" className="hover:underline">Shipping Policy</Link>

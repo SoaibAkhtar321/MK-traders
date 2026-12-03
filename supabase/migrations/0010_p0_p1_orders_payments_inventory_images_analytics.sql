@@ -521,12 +521,17 @@ $$;
 -- -----------------------------------------------------------------------------
 
 alter table public.products
+  add column if not exists in_stock boolean not null default true,
   add column if not exists attributes_schema jsonb not null default '{}'::jsonb,
   add column if not exists reserved_quantity integer not null default 0 check (reserved_quantity >= 0),
   add column if not exists sold_quantity integer not null default 0 check (sold_quantity >= 0),
   add column if not exists received_quantity integer not null default 0 check (received_quantity >= 0),
   add column if not exists damaged_quantity integer not null default 0 check (damaged_quantity >= 0),
   add column if not exists returned_quantity integer not null default 0 check (returned_quantity >= 0);
+
+update public.products
+set in_stock = (availability <> 'out_of_stock')
+where in_stock is distinct from (availability <> 'out_of_stock');
 
 alter table public.inventory
   add column if not exists product_id text references public.products(id) on delete cascade,
@@ -542,6 +547,16 @@ set product_id = pv.product_id
 from public.product_variants pv
 where inv.variant_id = pv.id
   and inv.product_id is null;
+
+alter table public.stock_reservations drop constraint if exists stock_reservations_status_check;
+alter table public.stock_reservations
+  add constraint stock_reservations_status_check check (
+    status in ('active', 'reserved', 'committed', 'released', 'expired')
+  );
+
+update public.stock_reservations
+set status = 'reserved'
+where status = 'active';
 
 alter table public.stock_movements
   add column if not exists movement_type text not null default 'manual_adjustment';
@@ -565,29 +580,37 @@ alter table public.stock_movements
 create index if not exists idx_inventory_product_id on public.inventory(product_id);
 create index if not exists idx_stock_movements_type_created on public.stock_movements(movement_type, created_at desc);
 
--- Fix adjust_inventory_atomic:
---   - When p_variant_id is provided and exists in `inventory` (or `product_variants`),
---     adjust THAT variant row's `quantity_available` independently and recompute
---     product `stock_quantity` from the sum of variant stocks (NEVER overwrite variant
---     stock with product-level total!).
---   - Otherwise adjust product-level `stock_quantity`.
+-- Unify adjust_inventory_atomic into ONE authoritative function:
+--   - Preserves 0007 parameter order + optional p_movement_type default 'manual_adjustment'
+--   - Preserves 0007 return columns (ok, previous_qty, new_qty, low_stock_threshold,
+--     crossed_low_stock, error_code) and adds (product_id, variant_id, in_stock)
+--   - Returns ok=false with error_code PRODUCT_NOT_FOUND / INSUFFICIENT_STOCK
+--   - Adjusts variant inventory independently and recomputes product total when p_variant_id matches
+drop function if exists public.adjust_inventory_atomic(text, text, text, integer, text, text, uuid, text);
+drop function if exists public.adjust_inventory_atomic(text, integer, text, text, text, text, uuid, text, text);
+drop function if exists public.adjust_inventory_atomic(text, text, text, integer, text, text, uuid, text, text);
+
 create or replace function public.adjust_inventory_atomic(
   p_product_id text,
-  p_delta integer,
-  p_reason text default 'Manual adjustment',
-  p_reference_id text default null,
   p_variant_id text default null,
   p_sku text default null,
+  p_delta integer default 0,
+  p_reason text default 'Manual adjustment',
+  p_reference_id text default null,
   p_actor_user_id uuid default null,
-  p_actor_role text default 'system',
+  p_actor_role text default 'admin',
   p_movement_type text default 'manual_adjustment'
 )
 returns table (
-  product_id text,
+  ok boolean,
   previous_qty integer,
   new_qty integer,
-  in_stock boolean,
-  variant_id text
+  low_stock_threshold integer,
+  crossed_low_stock boolean,
+  error_code text,
+  product_id text,
+  variant_id text,
+  in_stock boolean
 )
 language plpgsql
 security definer
@@ -600,19 +623,33 @@ declare
   v_var_next integer;
   v_var_reserved integer := 0;
   v_prod_reserved integer := 0;
+  v_threshold integer := 10;
+  v_availability text := 'in_stock';
+  v_next_availability text;
   v_has_variant_row boolean := false;
   v_payload jsonb;
+  v_delta integer := coalesce(p_delta, 0);
   v_mtype text := coalesce(nullif(trim(p_movement_type), ''), 'manual_adjustment');
 begin
   -- Lock product row first for deterministic lock ordering
-  select p.stock_quantity, p.reserved_quantity, p.payload
-  into v_prod_prev, v_prod_reserved, v_payload
+  select p.stock_quantity, p.reserved_quantity, coalesce(p.low_stock_threshold, 10), p.availability, p.payload
+  into v_prod_prev, v_prod_reserved, v_threshold, v_availability, v_payload
   from public.products p
   where p.id = p_product_id
   for update;
 
   if not found then
-    raise exception 'PRODUCT_NOT_FOUND';
+    return query select
+      false,
+      null::integer,
+      null::integer,
+      10,
+      false,
+      'PRODUCT_NOT_FOUND'::text,
+      p_product_id,
+      p_variant_id,
+      false;
+    return;
   end if;
 
   if p_variant_id is not null and trim(p_variant_id) <> '' then
@@ -642,21 +679,28 @@ begin
   end if;
 
   if v_has_variant_row then
-    v_var_next := v_var_prev + p_delta;
-    if v_var_next < 0 then
-      raise exception 'INSUFFICIENT_STOCK';
-    end if;
-    if p_delta < 0 and v_var_next < v_var_reserved and v_mtype <> 'sale' then
-      raise exception 'INSUFFICIENT_AVAILABLE_STOCK';
+    v_var_next := v_var_prev + v_delta;
+    if v_var_next < 0 or (v_delta < 0 and v_var_next < coalesce(v_var_reserved, 0) and v_mtype <> 'sale') then
+      return query select
+        false,
+        v_var_prev,
+        v_var_prev,
+        v_threshold,
+        false,
+        'INSUFFICIENT_STOCK'::text,
+        p_product_id,
+        p_variant_id,
+        (v_var_prev > 0);
+      return;
     end if;
 
     update public.inventory
     set
       quantity_available = v_var_next,
-      sold_qty = sold_qty + case when v_mtype = 'sale' and p_delta < 0 then abs(p_delta) else 0 end,
-      received_qty = received_qty + case when v_mtype in ('received', 'restock') and p_delta > 0 then p_delta else 0 end,
-      damaged_qty = damaged_qty + case when v_mtype = 'damaged' then abs(p_delta) else 0 end,
-      returned_qty = returned_qty + case when v_mtype in ('return_pending', 'return_restocked') then abs(p_delta) else 0 end,
+      sold_qty = sold_qty + case when v_mtype = 'sale' and v_delta < 0 then abs(v_delta) else 0 end,
+      received_qty = received_qty + case when v_mtype in ('received', 'restock') and v_delta > 0 then v_delta else 0 end,
+      damaged_qty = damaged_qty + case when v_mtype = 'damaged' then abs(v_delta) else 0 end,
+      returned_qty = returned_qty + case when v_mtype in ('return_pending', 'return_restocked') then abs(v_delta) else 0 end,
       updated_at = now()
     where public.inventory.variant_id = p_variant_id;
 
@@ -666,18 +710,30 @@ begin
     from public.inventory i
     where i.product_id = p_product_id;
 
+    v_next_availability := case
+      when v_prod_next = 0 then 'out_of_stock'
+      when v_availability = 'out_of_stock' and v_prod_next > 0 then 'in_stock'
+      else v_availability
+    end;
+
     update public.products
     set
       stock_quantity = v_prod_next,
       in_stock = (v_prod_next > 0),
-      sold_quantity = sold_quantity + case when v_mtype = 'sale' and p_delta < 0 then abs(p_delta) else 0 end,
-      received_quantity = received_quantity + case when v_mtype in ('received', 'restock') and p_delta > 0 then p_delta else 0 end,
-      damaged_quantity = damaged_quantity + case when v_mtype = 'damaged' then abs(p_delta) else 0 end,
-      returned_quantity = returned_quantity + case when v_mtype in ('return_pending', 'return_restocked') then abs(p_delta) else 0 end,
+      availability = v_next_availability,
+      sold_quantity = sold_quantity + case when v_mtype = 'sale' and v_delta < 0 then abs(v_delta) else 0 end,
+      received_quantity = received_quantity + case when v_mtype in ('received', 'restock') and v_delta > 0 then v_delta else 0 end,
+      damaged_quantity = damaged_quantity + case when v_mtype = 'damaged' then abs(v_delta) else 0 end,
+      returned_quantity = returned_quantity + case when v_mtype in ('return_pending', 'return_restocked') then abs(v_delta) else 0 end,
       payload = jsonb_set(
-        jsonb_set(coalesce(v_payload, '{}'::jsonb), '{stockQuantity}', to_jsonb(v_prod_next), true),
-        '{inStock}',
-        to_jsonb(v_prod_next > 0),
+        jsonb_set(
+          jsonb_set(coalesce(v_payload, '{}'::jsonb), '{stockQuantity}', to_jsonb(v_prod_next), true),
+          '{inStock}',
+          to_jsonb(v_prod_next > 0),
+          true
+        ),
+        '{availability}',
+        to_jsonb(v_next_availability),
         true
       ),
       updated_at = now()
@@ -688,42 +744,65 @@ begin
       reason, reference_id, actor_user_id, actor_role, movement_type
     )
     values (
-      p_product_id, p_variant_id, p_sku, p_delta, v_var_prev, v_var_next,
+      p_product_id, p_variant_id, p_sku, v_delta, v_var_prev, v_var_next,
       coalesce(nullif(trim(p_reason), ''), 'Manual adjustment'),
-      p_reference_id, p_actor_user_id, coalesce(p_actor_role, 'system'), v_mtype
+      p_reference_id, p_actor_user_id, coalesce(nullif(trim(p_actor_role), ''), 'admin'), v_mtype
     );
 
-    product_id := p_product_id;
-    previous_qty := v_var_prev;
-    new_qty := v_var_next;
-    in_stock := (v_var_next > 0);
-    variant_id := p_variant_id;
-    return next;
+    return query select
+      true,
+      v_var_prev,
+      v_var_next,
+      v_threshold,
+      (v_var_prev > v_threshold and v_var_next <= v_threshold),
+      null::text,
+      p_product_id,
+      p_variant_id,
+      (v_var_next > 0);
     return;
   end if;
 
   -- Product-level stock path
   v_prod_prev := coalesce(v_prod_prev, 0);
-  v_prod_next := v_prod_prev + p_delta;
-  if v_prod_next < 0 then
-    raise exception 'INSUFFICIENT_STOCK';
+  v_prod_next := v_prod_prev + v_delta;
+  if v_prod_next < 0 or (v_delta < 0 and v_prod_next < coalesce(v_prod_reserved, 0) and v_mtype <> 'sale') then
+    return query select
+      false,
+      v_prod_prev,
+      v_prod_prev,
+      v_threshold,
+      false,
+      'INSUFFICIENT_STOCK'::text,
+      p_product_id,
+      p_variant_id,
+      (v_prod_prev > 0);
+    return;
   end if;
-  if p_delta < 0 and v_prod_next < v_prod_reserved and v_mtype <> 'sale' then
-    raise exception 'INSUFFICIENT_AVAILABLE_STOCK';
-  end if;
+
+  v_next_availability := case
+    when v_prod_next = 0 then 'out_of_stock'
+    when v_availability = 'out_of_stock' and v_prod_next > 0 then 'in_stock'
+    else v_availability
+  end;
 
   update public.products
   set
     stock_quantity = v_prod_next,
     in_stock = (v_prod_next > 0),
-    sold_quantity = sold_quantity + case when v_mtype = 'sale' and p_delta < 0 then abs(p_delta) else 0 end,
-    received_quantity = received_quantity + case when v_mtype in ('received', 'restock') and p_delta > 0 then p_delta else 0 end,
-    damaged_quantity = damaged_quantity + case when v_mtype = 'damaged' then abs(p_delta) else 0 end,
-    returned_quantity = returned_quantity + case when v_mtype in ('return_pending', 'return_restocked') then abs(p_delta) else 0 end,
+    availability = v_next_availability,
+    sold_quantity = sold_quantity + case when v_mtype = 'sale' and v_delta < 0 then abs(v_delta) else 0 end,
+    received_quantity = received_quantity + case when v_mtype in ('received', 'restock') and v_delta > 0 then v_delta else 0 end,
+    damaged_quantity = damaged_quantity + case when v_mtype = 'damaged' then abs(v_delta) else 0 end,
+    returned_quantity = returned_quantity + case when v_mtype in ('return_pending', 'return_restocked') then abs(v_delta) else 0 end,
     payload = jsonb_set(
-      jsonb_set(coalesce(v_payload, '{}'::jsonb), '{stockQuantity}', to_jsonb(v_prod_next), true),
-      '{inStock}',
-      to_jsonb(v_prod_next > 0),
+      jsonb_set(
+        jsonb_set(coalesce(v_payload, '{}'::jsonb), '{stockQuantity}', to_jsonb(v_prod_next), true),
+        '{inStock}',
+        to_jsonb(v_prod_next > 0),
+        true
+      ),
+      '{availability}',
+      to_jsonb(v_next_availability),
       true
     ),
     updated_at = now()
@@ -734,25 +813,32 @@ begin
     reason, reference_id, actor_user_id, actor_role, movement_type
   )
   values (
-    p_product_id, p_variant_id, p_sku, p_delta, v_prod_prev, v_prod_next,
+    p_product_id, p_variant_id, p_sku, v_delta, v_prod_prev, v_prod_next,
     coalesce(nullif(trim(p_reason), ''), 'Manual adjustment'),
-    p_reference_id, p_actor_user_id, coalesce(p_actor_role, 'system'), v_mtype
+    p_reference_id, p_actor_user_id, coalesce(nullif(trim(p_actor_role), ''), 'admin'), v_mtype
   );
 
-  product_id := p_product_id;
-  previous_qty := v_prod_prev;
-  new_qty := v_prod_next;
-  in_stock := (v_prod_next > 0);
-  variant_id := p_variant_id;
-  return next;
+  return query select
+    true,
+    v_prod_prev,
+    v_prod_next,
+    v_threshold,
+    (v_prod_prev > v_threshold and v_prod_next <= v_threshold),
+    null::text,
+    p_product_id,
+    p_variant_id,
+    (v_prod_next > 0);
 end;
 $$;
 
 -- Fix reserve_stock_atomic:
+--   - Drop 0007 table-returning signature cleanly before replacing with boolean return
 --   - Deterministic locking order by (productId, variantId) to prevent deadlocks
 --   - Checks variant inventory row first if present, else product stock_quantity
 --   - NEVER silently bypasses NULL stock when product is out of stock (in_stock = false)
 --   - Tracks `reserved_qty` / `reserved_quantity` accurately
+drop function if exists public.reserve_stock_atomic(text, text, jsonb, integer);
+
 create or replace function public.reserve_stock_atomic(
   p_gateway_order_id text,
   p_order_number text,
@@ -1174,15 +1260,15 @@ begin
       );
     else
       perform public.adjust_inventory_atomic(
-        v_item.product_id,
-        v_item.qty,
-        coalesce(nullif(trim(p_reason), ''), 'Approved return restocked'),
-        p_order_number,
-        v_item.variant_id,
-        v_item.sku,
-        p_actor_user_id,
-        coalesce(p_actor_role, 'admin'),
-        'return_restocked'
+        p_product_id => v_item.product_id,
+        p_variant_id => v_item.variant_id,
+        p_sku => v_item.sku,
+        p_delta => v_item.qty,
+        p_reason => coalesce(nullif(trim(p_reason), ''), 'Approved return restocked'),
+        p_reference_id => p_order_number,
+        p_actor_user_id => p_actor_user_id,
+        p_actor_role => coalesce(p_actor_role, 'admin'),
+        p_movement_type => 'return_restocked'
       );
     end if;
 
@@ -1202,7 +1288,13 @@ $$;
 -- 5. AUTHORITATIVE ATOMIC ORDER CREATION + IDEMPOTENCY + STOCK LOCKING
 -- -----------------------------------------------------------------------------
 
--- Drop previous overload from 0003 so PostgREST resolves one clean authoritative signature
+-- Drop previous overloads from 0003 (28 args) and any intermediate signature so PostgREST resolves one clean authoritative signature
+drop function if exists public.create_order_atomic(
+  text, text, uuid, boolean, text, text, text, text, text, text,
+  jsonb, text, text, text, text, text, text, text,
+  numeric, numeric, text, numeric, numeric, numeric,
+  text, text, jsonb, jsonb
+);
 drop function if exists public.create_order_atomic(
   text, text, uuid, text, text, text, text, text, text, text,
   text, text, text, text, text, text, text,
@@ -1660,7 +1752,7 @@ begin
       v_key,
       v_url,
       coalesce(nullif(trim(coalesce(v_elem->>'alt', v_elem->>'alt_text', '')), ''), 'Product image'),
-      nullif(trim(coalesce(v_elem->>'caption', '')), ''),
+      coalesce(trim(coalesce(v_elem->>'caption', '')), ''),
       coalesce((v_elem->>'sortOrder')::integer, (v_elem->>'sort_order')::integer, v_idx),
       v_is_primary,
       nullif(trim(coalesce(v_elem->>'contentType', v_elem->>'content_type', '')), ''),
@@ -1678,6 +1770,8 @@ $$;
 -- -----------------------------------------------------------------------------
 -- 7. REVENUE ANALYTICS BACKED BY VERIFIED PAYMENT LEDGER (`get_admin_analytics`)
 -- -----------------------------------------------------------------------------
+
+drop function if exists public.get_admin_analytics(timestamptz, timestamptz, text);
 
 create or replace function public.get_admin_analytics(
   p_from timestamptz default (now() - interval '30 days'),
@@ -1955,8 +2049,8 @@ grant execute on function public.complete_webhook_processing(text, text) to serv
 revoke all on function public.fail_webhook_processing(text, text, text) from public, anon, authenticated;
 grant execute on function public.fail_webhook_processing(text, text, text) to service_role;
 
-revoke all on function public.adjust_inventory_atomic(text, integer, text, text, text, text, uuid, text, text) from public, anon, authenticated;
-grant execute on function public.adjust_inventory_atomic(text, integer, text, text, text, text, uuid, text, text) to service_role;
+revoke all on function public.adjust_inventory_atomic(text, text, text, integer, text, text, uuid, text, text) from public, anon, authenticated;
+grant execute on function public.adjust_inventory_atomic(text, text, text, integer, text, text, uuid, text, text) to service_role;
 
 revoke all on function public.reserve_stock_atomic(text, text, jsonb, integer) from public, anon, authenticated;
 grant execute on function public.reserve_stock_atomic(text, text, jsonb, integer) to service_role;

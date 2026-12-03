@@ -14,7 +14,13 @@ import {
   ShoppingCart,
   User,
 } from 'lucide-react';
-import { BUSINESS_CONFIG, REGIONS } from '../config/business';
+import {
+  BUSINESS_CONFIG,
+  REGIONS,
+  buildTelHref,
+  buildWhatsAppChatUrl,
+  resolveShowroomLocation,
+} from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { CurrencyCode } from '../types/store';
@@ -560,13 +566,33 @@ export function Layout({ children }: { children: React.ReactNode }) {
                     {businessSettings.salesEmail || businessSettings.exportEmail}
                   </a>
                 </p>
-                <p>
+                <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
                   <a
-                    href={`tel:${(businessSettings.phoneNumber || '').replace(/[^\d+]/g, '')}`}
+                    href={buildTelHref(businessSettings.phoneNumber)}
                     className="hover:text-[#F0D89B] transition-colors"
                   >
                     {businessSettings.phoneNumber}
                   </a>
+                  <span aria-hidden="true" className="text-[#F6F1E7]/35">·</span>
+                  <a
+                    href={buildWhatsAppChatUrl(businessSettings.whatsappNumber)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[#F0D89B] hover:text-white transition-colors"
+                  >
+                    Chat on WhatsApp
+                  </a>
+                </p>
+                <p>
+                  <Link
+                    href="/contact#visit-showroom"
+                    className="inline-flex items-center gap-1.5 text-[#F0D89B] hover:text-white transition-colors font-medium"
+                  >
+                    <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      Visit {resolveShowroomLocation(businessSettings).label} (Map &amp; Directions)
+                    </span>
+                  </Link>
                 </p>
                 <div className="pt-2 mt-2 border-t border-[#F6F1E7]/10 text-[11px] text-[#DCE6DF] space-y-0.5 font-mono">
                   <p>GSTIN: {BUSINESS_CONFIG.credentialsPlaceholders.gstin}</p>

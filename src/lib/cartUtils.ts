@@ -71,13 +71,24 @@ export function buildCartItemFromProduct(
   const discountPct = getApplicableVolumeDiscount(variant.volumeDiscounts, requestedQty);
   const effectivePrice = Math.round(variant.priceINR * (1 - discountPct / 100));
 
+  const primaryImg = product.images.find((i) => i.isPrimary) || product.images[0];
+  const attributesSnapshot: Record<string, unknown> = {
+    ...(product.categoryAttributes || {}),
+    ...(variant.attributes || {}),
+    categorySlug: product.category,
+    sellingUnit: variant.sellingUnit,
+    ...(variant.weightOrSize ? { weightOrSize: variant.weightOrSize } : {}),
+    ...(chosenSize ? { size: chosenSize } : {}),
+    ...(chosenColor ? { color: chosenColor } : {}),
+  };
+
   return {
     productId: product.id,
     productSlug: product.slug,
     productName: product.name,
     categoryName: product.categoryName,
-    imageSrc: product.images[0]?.src || '',
-    imageAlt: product.images[0]?.alt || product.name,
+    imageSrc: primaryImg?.src || '',
+    imageAlt: primaryImg?.alt || product.name,
     variantId: compositeVariantId,
     variantLabel: variant.label,
     sellingUnit: variant.sellingUnit,
@@ -90,6 +101,7 @@ export function buildCartItemFromProduct(
     minOrderQty: minQty,
     volumeDiscounts: variant.volumeDiscounts,
     quantity: requestedQty,
+    attributesSnapshot,
   };
 }
 
@@ -183,14 +195,17 @@ export function reconcileCartWithCatalog(
         ? Math.min(500, catalogProduct.stockQuantity)
         : 500;
 
+    const catalogPrimaryImg =
+      catalogProduct.images.find((i) => i.isPrimary) || catalogProduct.images[0];
+
     if (outOfStock) {
       return {
         item: {
           ...item,
           productName: catalogProduct.name,
           productSlug: catalogProduct.slug,
-          imageSrc: catalogProduct.images[0]?.src || item.imageSrc,
-          imageAlt: catalogProduct.images[0]?.alt || catalogProduct.name,
+          imageSrc: catalogPrimaryImg?.src || item.imageSrc,
+          imageAlt: catalogPrimaryImg?.alt || catalogProduct.name,
         },
         baseVariantId,
         catalogProduct,
@@ -212,13 +227,24 @@ export function reconcileCartWithCatalog(
       item.baseUnitPriceINR !== catalogVariant.priceINR ||
       item.unitPriceINR !== currentEffectivePrice;
 
+    const syncedAttributesSnapshot: Record<string, unknown> = {
+      ...(catalogProduct.categoryAttributes || {}),
+      ...(catalogVariant.attributes || {}),
+      ...(item.attributesSnapshot || {}),
+      categorySlug: catalogProduct.category,
+      sellingUnit: catalogVariant.sellingUnit,
+      ...(catalogVariant.weightOrSize ? { weightOrSize: catalogVariant.weightOrSize } : {}),
+      ...(item.selectedSize ? { size: item.selectedSize } : {}),
+      ...(item.selectedColor ? { color: item.selectedColor } : {}),
+    };
+
     const syncedItem: CartItem = {
       ...item,
       productName: catalogProduct.name,
       productSlug: catalogProduct.slug,
       categoryName: catalogProduct.categoryName,
-      imageSrc: catalogProduct.images[0]?.src || item.imageSrc,
-      imageAlt: catalogProduct.images[0]?.alt || catalogProduct.name,
+      imageSrc: catalogPrimaryImg?.src || item.imageSrc,
+      imageAlt: catalogPrimaryImg?.alt || catalogProduct.name,
       variantLabel: catalogVariant.label,
       sellingUnit: catalogVariant.sellingUnit,
       sku: catalogVariant.sku,
@@ -228,6 +254,7 @@ export function reconcileCartWithCatalog(
       minOrderQty: minQty,
       volumeDiscounts: catalogVariant.volumeDiscounts,
       quantity: effectiveQty,
+      attributesSnapshot: syncedAttributesSnapshot,
     };
 
     return {

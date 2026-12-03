@@ -1,4 +1,8 @@
-import { BUSINESS_CONFIG } from '../../src/config/business';
+import {
+  BUSINESS_CONFIG,
+  areBankTransferDetailsConfigured,
+  isDemoPromosEnabled,
+} from '../../src/config/business';
 import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
 import type { Product, ProductVariant } from '../../src/types/store';
 import {
@@ -142,6 +146,8 @@ export function detectGatewayConfig(env: Env) {
 
   const codEnabled = isCodEnabled(env);
   const onlinePaymentsConfigured = activeProvider !== 'sandbox';
+  const bankTransferConfigured = areBankTransferDetailsConfigured();
+  const demoPromosEnabled = isDemoPromosEnabled(env.ENABLE_DEMO_PROMOS, isProductionEnv(env));
 
   return {
     mode: onlinePaymentsConfigured ? ('live' as const) : ('sandbox' as const),
@@ -150,6 +156,8 @@ export function detectGatewayConfig(env: Env) {
     codEnabled,
     codMaxOrderINR: BUSINESS_CONFIG.paymentSettings.codMaxOrderINR,
     onlinePaymentsConfigured,
+    bankTransferConfigured,
+    demoPromosEnabled,
     providers: {
       razorpay: {
         configured: razorpayReady,
@@ -170,6 +178,9 @@ export function detectGatewayConfig(env: Env) {
     enabledMethods: {
       ...runtimeState.gatewayPrefs.enabledMethods,
       cod: codEnabled,
+      bank_transfer: Boolean(
+        runtimeState.gatewayPrefs.enabledMethods.bank_transfer && bankTransferConfigured,
+      ),
     },
     webhookPaths: {
       razorpay: '/api/payments/webhook/razorpay',
@@ -1051,6 +1062,14 @@ export async function handlePaymentRoutes(
       );
     }
 
+    if (method === 'bank_transfer' && !areBankTransferDetailsConfigured()) {
+      return jsonError(
+        'Direct bank transfer credentials are not configured on this store yet. Use Cash on Delivery or online payment.',
+        503,
+        'BANK_TRANSFER_UNAVAILABLE',
+      );
+    }
+
     if (!config.enabledMethods[method]) {
       return jsonError(
         'This payment method is currently disabled by store administration.',
@@ -1182,7 +1201,9 @@ export async function handlePaymentRoutes(
     }
 
     const rawPromo = typeof body.promoCode === 'string' ? body.promoCode.trim().toUpperCase() : '';
-    const promoRule = rawPromo ? BUSINESS_CONFIG.demoPromoCodes[rawPromo] : undefined;
+    const promosAllowed = isDemoPromosEnabled(env.ENABLE_DEMO_PROMOS, isProductionEnv(env));
+    const promoRule =
+      rawPromo && promosAllowed ? BUSINESS_CONFIG.demoPromoCodes[rawPromo] : undefined;
     const discountINR = promoRule
       ? Math.round((computedSubtotalINR * promoRule.percentOff) / 100)
       : 0;

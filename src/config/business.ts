@@ -16,6 +16,11 @@ export const BUSINESS_CONFIG = {
   addressPlaceholder:
     'House No. 286, Village Lalpur Kalan, Tehsil Tanda, District Rampur, Uttar Pradesh – 244927, India',
   businessHoursPlaceholder: 'Monday – Saturday, 09:30 AM – 06:30 PM IST',
+  showroom: {
+    label: 'MK Traders Showroom',
+    latitude: 28.905575,
+    longitude: 79.0057781,
+  },
   credentialsPlaceholders: {
     gstin: '09AEOPH3299C2Z8',
     iec: 'AEOPH3299C',
@@ -54,6 +59,9 @@ export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
   exportEmail: BUSINESS_CONFIG.exportEmailPlaceholder,
   address: BUSINESS_CONFIG.addressPlaceholder,
   businessHours: BUSINESS_CONFIG.businessHoursPlaceholder,
+  showroomLabel: BUSINESS_CONFIG.showroom.label,
+  showroomLatitude: BUSINESS_CONFIG.showroom.latitude,
+  showroomLongitude: BUSINESS_CONFIG.showroom.longitude,
   bulkEnquiryHeading: 'Interested in Bulk Buying?',
   bulkEnquiryDescription:
     'Looking to purchase in larger quantities? Contact our team to discuss bulk pricing, product availability, packaging and customised order requirements.',
@@ -77,37 +85,135 @@ export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
   },
 };
 
+export function isPlaceholderCredentialValue(value?: string | null): boolean {
+  const trimmed = (value || '').trim();
+  if (!trimmed) return true;
+  return /\[insert|placeholder|example\.com/i.test(trimmed);
+}
+
+export function areBankTransferDetailsConfigured(): boolean {
+  const b = BUSINESS_CONFIG.bankTransferPlaceholders;
+  return (
+    !isPlaceholderCredentialValue(b.accountName) &&
+    !isPlaceholderCredentialValue(b.bankName) &&
+    !isPlaceholderCredentialValue(b.accountNumber) &&
+    !isPlaceholderCredentialValue(b.ifscCode)
+  );
+}
+
+/**
+ * Demo promo codes (DEMO10 / WELCOME5) are disabled in production unless explicitly enabled.
+ */
+export function isDemoPromosEnabled(
+  enableFlag?: string | null,
+  isProduction = false,
+): boolean {
+  const raw = (enableFlag || '').trim().toLowerCase();
+  if (raw === 'true' || raw === '1' || raw === 'yes') return true;
+  if (raw === 'false' || raw === '0' || raw === 'no') return false;
+  return !isProduction;
+}
+
+export function isClientDemoPromosEnabled(): boolean {
+  const isProd = process.env.NODE_ENV === 'production';
+  return isDemoPromosEnabled(process.env.NEXT_PUBLIC_ENABLE_DEMO_PROMOS, isProd);
+}
+
+/**
+ * Normalizes a WhatsApp phone number to digits only with India country code (91) applied when 10 digits.
+ */
+export function normalizeWhatsAppDigits(rawWhatsapp?: string | null): string {
+  const cleaned = (rawWhatsapp || '').replace(/\D/g, '');
+  if (cleaned && !/^(91)?0+$/.test(cleaned)) {
+    return cleaned.length === 10 ? `91${cleaned}` : cleaned;
+  }
+  return BUSINESS_CONFIG.whatsappPlaceholder.replace(/\D/g, '');
+}
+
 /**
  * Strips non-numeric characters (preserving leading +) to build a valid clickable tel: link.
+ * Falls back to the primary configured business telephone when empty or placeholder zeroes.
  */
-export function buildTelHref(rawPhone: string): string {
+export function buildTelHref(rawPhone?: string | null): string {
   const trimmed = (rawPhone || '').trim();
   const hasPlus = trimmed.startsWith('+');
   const digits = trimmed.replace(/\D/g, '');
-  if (!digits) return 'tel:+910000000000';
-  return `tel:${hasPlus ? '+' : ''}${digits}`;
+  if (!digits || /^(91)?0+$/.test(digits)) {
+    return `tel:+${BUSINESS_CONFIG.phonePlaceholder.replace(/\D/g, '')}`;
+  }
+  return `tel:${hasPlus ? '+' : digits.length === 10 ? '+91' : ''}${digits}`;
+}
+
+/**
+ * Builds a clean WhatsApp chat link (`https://wa.me/<digits>`) for direct messaging.
+ */
+export function buildWhatsAppChatUrl(rawWhatsapp?: string | null, text?: string): string {
+  const digits = normalizeWhatsAppDigits(rawWhatsapp);
+  if (text && text.trim()) {
+    return `https://wa.me/${digits}?text=${encodeURIComponent(text.trim())}`;
+  }
+  return `https://wa.me/${digits}`;
 }
 
 /**
  * Builds a WhatsApp link with a prefilled product bulk enquiry message.
- * Uses wa.me/<digits> when a real WhatsApp number is configured, or api.whatsapp.com/send?text=... as fallback.
  */
 export function buildWhatsAppEnquiryUrl(
   rawWhatsapp: string,
   productName: string,
   options?: { variantLabel?: string; productUrl?: string },
 ): string {
-  const digits = (rawWhatsapp || '').replace(/\D/g, '');
   const variantSegment = options?.variantLabel ? ` (${options.variantLabel})` : '';
   const urlSegment = options?.productUrl ? `\nProduct link: ${options.productUrl}` : '';
   const message = `Hello MK Traders, I am interested in bulk purchasing ${productName}${variantSegment}. Please share the available quantities, wholesale pricing and other details.${urlSegment}`;
-  const encoded = encodeURIComponent(message);
+  return buildWhatsAppChatUrl(rawWhatsapp, message);
+}
 
-  // If digits exist and are not purely placeholder zeros, target that exact number directly
-  if (digits.length >= 8 && !/^910+$|^0+$/.test(digits)) {
-    return `https://wa.me/${digits}?text=${encoded}`;
-  }
-  return `https://wa.me/${digits || '910000000000'}?text=${encoded}`;
+export function formatCoordinate(coord: number): string {
+  return Number(coord).toFixed(7);
+}
+
+export function resolveShowroomLocation(settings?: Partial<BusinessSettings>): {
+  label: string;
+  latitude: number;
+  longitude: number;
+  latText: string;
+  lngText: string;
+} {
+  const rawLat = settings?.showroomLatitude;
+  const rawLng = settings?.showroomLongitude;
+  const latitude =
+    typeof rawLat === 'number' && Number.isFinite(rawLat) && rawLat >= -90 && rawLat <= 90
+      ? rawLat
+      : BUSINESS_CONFIG.showroom.latitude;
+  const longitude =
+    typeof rawLng === 'number' && Number.isFinite(rawLng) && rawLng >= -180 && rawLng <= 180
+      ? rawLng
+      : BUSINESS_CONFIG.showroom.longitude;
+  const label =
+    typeof settings?.showroomLabel === 'string' && settings.showroomLabel.trim()
+      ? settings.showroomLabel.trim()
+      : BUSINESS_CONFIG.showroom.label;
+
+  return {
+    label,
+    latitude,
+    longitude,
+    latText: formatCoordinate(latitude),
+    lngText: formatCoordinate(longitude),
+  };
+}
+
+export function buildGoogleMapsEmbedUrl(latitude: number, longitude: number, zoom = 17): string {
+  return `https://www.google.com/maps?q=${formatCoordinate(latitude)},${formatCoordinate(longitude)}&z=${zoom}&output=embed`;
+}
+
+export function buildGoogleMapsPlaceUrl(latitude: number, longitude: number): string {
+  return `https://www.google.com/maps/search/?api=1&query=${formatCoordinate(latitude)},${formatCoordinate(longitude)}`;
+}
+
+export function buildGoogleMapsDirectionsUrl(latitude: number, longitude: number): string {
+  return `https://www.google.com/maps/dir/?api=1&destination=${formatCoordinate(latitude)},${formatCoordinate(longitude)}`;
 }
 
 export const REGIONS: RegionOption[] = [

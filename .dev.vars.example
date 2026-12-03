@@ -21,6 +21,9 @@ TURNSTILE_SECRET_KEY=""
 # Optional: enforce Supabase TOTP MFA (AAL2) for /api/admin/* (default true in production)
 REQUIRE_ADMIN_MFA=""
 
+# Optional: enable demo promo codes (DEMO10 / WELCOME5) in production (default false)
+ENABLE_DEMO_PROMOS="false"
+
 # Optional: shared secret for scheduled payment reconciliation jobs
 CRON_SECRET=""
 

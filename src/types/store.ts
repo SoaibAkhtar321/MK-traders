@@ -398,6 +398,9 @@ export interface BusinessSettings {
   exportEmail: string;
   address: string;
   businessHours: string;
+  showroomLabel?: string;
+  showroomLatitude?: number;
+  showroomLongitude?: number;
   bulkEnquiryHeading: string;
   bulkEnquiryDescription: string;
   announcementMessages?: string[];
@@ -411,6 +414,7 @@ export interface BusinessSettings {
     facebook?: string;
     youtube?: string;
   };
+  updatedAt?: string;
 }
 
 export interface PaginationMeta {

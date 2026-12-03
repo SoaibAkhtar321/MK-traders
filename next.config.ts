@@ -16,22 +16,19 @@ function buildContentSecurityPolicy(): string {
     "font-src 'self' data: https://fonts.gstatic.com",
     // API calls to self, Supabase, Razorpay, Stripe, Cashfree, Cloudflare Turnstile, R2
     "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.razorpay.com https://lumberjack.razorpay.com https://checkout.razorpay.com https://api.stripe.com https://api.cashfree.com https://sandbox.cashfree.com https://challenges.cloudflare.com https://*.r2.dev https://*.r2.cloudflarestorage.com",
-    // Hosted payment popups & Cloudflare Turnstile iframes
-    "frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://js.stripe.com https://hooks.stripe.com https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://challenges.cloudflare.com",
+    // Hosted payment popups, Cloudflare Turnstile, & Google Maps showroom embed
+    "frame-src 'self' https://www.google.com https://api.razorpay.com https://checkout.razorpay.com https://js.stripe.com https://hooks.stripe.com https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://challenges.cloudflare.com",
     "worker-src 'self' blob:",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self' https://api.razorpay.com https://checkout.razorpay.com https://checkout.stripe.com https://api.cashfree.com https://sandbox.cashfree.com",
-    ...(isProduction ? ["frame-ancestors 'none'", 'upgrade-insecure-requests'] : []),
   ];
 
   return directives.join('; ');
 }
 
 const nextConfig: NextConfig = {
-  // Cloudflare Workers runs on workerd without Node.js `sharp`.
-  // Keeping images unoptimized preserves local `/assets/images/*`, `/api/media/*`,
-  // and custom Cloudflare R2 CDN delivery cleanly across dev and Workers.
+  output: 'standalone',
   images: {
     unoptimized: true,
   },
@@ -62,7 +59,6 @@ const nextConfig: NextConfig = {
         key: 'Permissions-Policy',
         value: 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
       },
-      ...(isProduction ? [{ key: 'X-Frame-Options', value: 'DENY' }] : []),
     ];
 
     const noStoreHeaders = [

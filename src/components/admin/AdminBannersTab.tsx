@@ -312,7 +312,7 @@ export function AdminBannersTab({ adminToken }: AdminBannersTabProps) {
                 </div>
                 <p className="text-xs text-[#2E352D] mt-0.5 line-clamp-1">{banner.subtitle}</p>
                 <p className="text-[11px] font-mono text-[#173F32] mt-0.5">
-                  CTA: "{banner.ctaText}" → {banner.ctaLink}
+                  CTA: &ldquo;{banner.ctaText}&rdquo; → {banner.ctaLink}
                 </p>
               </div>
             </div>

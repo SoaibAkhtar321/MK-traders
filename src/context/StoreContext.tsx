@@ -7,6 +7,7 @@ import {
   REGIONS,
   formatMoney,
   getRegionByCurrency,
+  isClientDemoPromosEnabled,
 } from '../config/business';
 import { ASSETS, CATEGORIES } from '../data/categories';
 import { PRODUCTS } from '../data/products';
@@ -311,9 +312,11 @@ function loadSavedBusinessSettings(): BusinessSettings | null {
 export function StoreProvider({
   children,
   initialProducts,
+  initialBusinessSettings,
 }: {
   children: React.ReactNode;
   initialProducts?: Product[];
+  initialBusinessSettings?: BusinessSettings;
 }) {
   // Deterministic initial state on SSR and first client render prevents React hydration mismatches
   const [hasHydrated, setHasHydrated] = useState(false);
@@ -329,9 +332,10 @@ export function StoreProvider({
     DEFAULT_MANAGED_CATEGORIES,
   );
   const [promoBanners, setPromoBanners] = useState<PromoBanner[]>(DEFAULT_PROMO_BANNERS);
-  const [businessSettings, setBusinessSettings] = useState<BusinessSettings>(
-    DEFAULT_BUSINESS_SETTINGS,
-  );
+  const [businessSettings, setBusinessSettings] = useState<BusinessSettings>(() => ({
+    ...DEFAULT_BUSINESS_SETTINGS,
+    ...(initialBusinessSettings || {}),
+  }));
 
   const products = useMemo(
     () => allProducts.filter((p) => (p.status || 'published') === 'published'),
@@ -405,7 +409,16 @@ export function StoreProvider({
       if (savedBanners) setPromoBanners(savedBanners);
 
       const savedSettings = loadSavedBusinessSettings();
-      if (savedSettings) setBusinessSettings(savedSettings);
+      if (
+        savedSettings &&
+        (!initialBusinessSettings?.updatedAt ||
+          (savedSettings.updatedAt && savedSettings.updatedAt > initialBusinessSettings.updatedAt))
+      ) {
+        setBusinessSettings({
+          ...DEFAULT_BUSINESS_SETTINGS,
+          ...savedSettings,
+        });
+      }
 
       const savedCart = localStorage.getItem(CART_KEY);
       if (savedCart) {
@@ -770,7 +783,10 @@ export function StoreProvider({
     [reconciledCartItems],
   );
 
-  const promoInfo = promoCode ? BUSINESS_CONFIG.demoPromoCodes[promoCode] : undefined;
+  const promoInfo =
+    promoCode && isClientDemoPromosEnabled()
+      ? BUSINESS_CONFIG.demoPromoCodes[promoCode]
+      : undefined;
   const discountINR = useMemo(() => {
     if (!promoInfo || subtotalINR === 0) return 0;
     return Math.round((subtotalINR * promoInfo.percentOff) / 100);
@@ -979,6 +995,9 @@ export function StoreProvider({
   }, []);
 
   const applyPromoCode = useCallback((rawCode: string) => {
+    if (!isClientDemoPromosEnabled()) {
+      return { ok: false, message: 'Promotional codes are not currently active.' };
+    }
     const normalized = rawCode.trim().toUpperCase();
     if (!normalized) {
       return { ok: false, message: 'Please enter a promo code.' };
@@ -1217,7 +1236,11 @@ export function StoreProvider({
 
   const updateBusinessSettings = useCallback(
     (next: BusinessSettings) => {
-      setBusinessSettings(next);
+      setBusinessSettings({
+        ...DEFAULT_BUSINESS_SETTINGS,
+        ...next,
+        updatedAt: new Date().toISOString(),
+      });
       showToast('Business contact settings updated across the storefront.');
     },
     [showToast],

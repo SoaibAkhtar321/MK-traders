@@ -35,7 +35,6 @@
     "src/**/*.tsx",
     ".next/types/**/*.ts",
     "next.config.ts",
-    "open-next.config.ts",
     ".next/dev/types/**/*.ts"
   ],
   "exclude": [

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import {
@@ -51,7 +51,18 @@ import { AdminOrdersTab } from '../components/admin/AdminOrdersTab';
 import { AdminPaymentsTab } from '../components/admin/AdminPaymentsTab';
 import { AdminReviewsTab } from '../components/admin/AdminReviewsTab';
 import { AdminUsersRolesTab } from '../components/admin/AdminUsersRolesTab';
-import { buildTelHref, buildWhatsAppEnquiryUrl } from '../config/business';
+import {
+  BUSINESS_CONFIG,
+  buildTelHref,
+  buildWhatsAppEnquiryUrl,
+} from '../config/business';
+import {
+  CATEGORY_ATTRIBUTE_SCHEMAS,
+  type CategoryAttributeValue,
+  formatCategoryAttributeEntries,
+  getUnitOptionsForCategory,
+  sanitizeCategoryAttributes,
+} from '../config/categoryAttributes';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { ASSETS } from '../data/categories';
@@ -226,6 +237,8 @@ function createBlankProduct(): Product {
         src: ASSETS.rice,
         alt: 'Product preview image',
         caption: 'Primary product view',
+        isPrimary: true,
+        sortOrder: 0,
       },
     ],
     variants: [
@@ -444,7 +457,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   const [customImageUrl, setCustomImageUrl] = useState('');
   const [selectedAssetSrc, setSelectedAssetSrc] = useState(ASSET_LIBRARY[0].src);
   const [uploadingImages, setUploadingImages] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const sessionUploadedR2KeysRef = useRef<Set<string>>(new Set());
 
   // Business & Storefront settings form state
   const [settingsForm, setSettingsForm] = useState<BusinessSettings>(businessSettings);
@@ -742,9 +757,21 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     };
   }, [products, orderHistory, enquiries]);
 
+  const ensureSinglePrimaryImage = (images: ProductGalleryImage[]): ProductGalleryImage[] => {
+    if (images.length === 0) return [];
+    const firstPrimaryIdx = images.findIndex((img) => Boolean(img.isPrimary));
+    const primaryIdx = firstPrimaryIdx >= 0 ? firstPrimaryIdx : 0;
+    return images.map((img, idx) => ({
+      ...img,
+      sortOrder: idx,
+      isPrimary: idx === primaryIdx,
+    }));
+  };
+
   const openCreateEditor = () => {
+    sessionUploadedR2KeysRef.current.clear();
     const blank = createBlankProduct();
-    setDraft(blank);
+    setDraft({ ...blank, images: ensureSinglePrimaryImage(blank.images) });
     setHighlightsText(blank.highlights.join('\n'));
     setSizesText('');
     setColorsText('');
@@ -755,9 +782,11 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   };
 
   const openEditEditor = (product: Product) => {
+    sessionUploadedR2KeysRef.current.clear();
     const cloned: Product = JSON.parse(JSON.stringify(product));
     setDraft({
       ...cloned,
+      images: ensureSinglePrimaryImage(cloned.images || []),
       enableBuyNow: cloned.enableBuyNow ?? true,
       enableBulkEnquiry: cloned.enableBulkEnquiry ?? true,
     });
@@ -771,6 +800,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   };
 
   const closeEditor = () => {
+    sessionUploadedR2KeysRef.current.clear();
     setEditingMode('none');
     setFormError(null);
   };
@@ -825,7 +855,50 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       category: slug,
       categoryName: found?.name || prev.categoryName,
       subcategory: found?.subcategories[0] || prev.subcategory,
+      categoryAttributes: sanitizeCategoryAttributes(slug, prev.categoryAttributes),
     }));
+  };
+
+  const handleCategoryAttributeChange = (
+    key: string,
+    value: CategoryAttributeValue | undefined,
+  ) => {
+    setDraft((prev) => {
+      const next = { ...(prev.categoryAttributes || {}) };
+      if (
+        value === undefined ||
+        value === '' ||
+        (Array.isArray(value) && value.length === 0)
+      ) {
+        delete next[key];
+      } else {
+        next[key] = value;
+      }
+      return {
+        ...prev,
+        categoryAttributes: Object.keys(next).length > 0 ? next : undefined,
+      };
+    });
+  };
+
+  const handleToggleMultiselectAttribute = (key: string, option: string) => {
+    setDraft((prev) => {
+      const current = prev.categoryAttributes?.[key];
+      const existing = Array.isArray(current) ? current : [];
+      const nextList = existing.includes(option)
+        ? existing.filter((item) => item !== option)
+        : [...existing, option];
+      const next = { ...(prev.categoryAttributes || {}) };
+      if (nextList.length > 0) {
+        next[key] = nextList;
+      } else {
+        delete next[key];
+      }
+      return {
+        ...prev,
+        categoryAttributes: Object.keys(next).length > 0 ? next : undefined,
+      };
+    });
   };
 
   const handleUploadDeviceImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -837,6 +910,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       let uploadedToR2Count = 0;
       for (const file of Array.from(files)) {
         let imageUrl: string | null = null;
+        let objectKey: string | undefined;
+        let contentType: string | undefined;
+        let sizeBytes: number | undefined;
         if (adminToken) {
           const r2Res = await uploadImageToR2(adminToken, file, {
             folder: 'products',
@@ -845,6 +921,12 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
           });
           if (r2Res?.url) {
             imageUrl = r2Res.url;
+            objectKey = r2Res.objectKey;
+            contentType = r2Res.contentType;
+            sizeBytes = r2Res.sizeBytes;
+            if (r2Res.objectKey) {
+              sessionUploadedR2KeysRef.current.add(r2Res.objectKey);
+            }
             uploadedToR2Count += 1;
           }
         }
@@ -855,9 +937,16 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
           src: imageUrl,
           alt: draft.name || file.name.replace(/\.[^.]+$/, ''),
           caption: file.name.replace(/\.[^.]+$/, ''),
+          isPrimary: false,
+          ...(objectKey ? { objectKey } : {}),
+          ...(contentType ? { contentType } : {}),
+          ...(sizeBytes ? { sizeBytes } : {}),
         });
       }
-      setDraft((prev) => ({ ...prev, images: [...prev.images, ...nextImages] }));
+      setDraft((prev) => ({
+        ...prev,
+        images: ensureSinglePrimaryImage([...prev.images, ...nextImages]),
+      }));
       const suffix = uploadedToR2Count > 0 ? ' (stored in Cloudflare R2)' : '';
       showToast(
         `Added ${nextImages.length} ${nextImages.length === 1 ? 'image' : 'images'} to gallery${suffix}.`,
@@ -875,14 +964,15 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     if (!asset) return;
     setDraft((prev) => ({
       ...prev,
-      images: [
+      images: ensureSinglePrimaryImage([
         ...prev.images,
         {
           src: asset.src,
           alt: draft.name ? `${draft.name} — ${asset.label}` : asset.label,
           caption: asset.label,
+          isPrimary: false,
         },
-      ],
+      ]),
     }));
   };
 
@@ -896,26 +986,28 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     setFormError(null);
     setDraft((prev) => ({
       ...prev,
-      images: [
+      images: ensureSinglePrimaryImage([
         ...prev.images,
         {
           src: trimmed,
           alt: draft.name || 'Product image',
           caption: 'Custom image',
+          isPrimary: false,
         },
-      ],
+      ]),
     }));
     setCustomImageUrl('');
   };
 
-  const handleSetMainImage = (idx: number) => {
-    if (idx === 0) return;
-    setDraft((prev) => {
-      const next = [...prev.images];
-      const [picked] = next.splice(idx, 1);
-      next.unshift(picked);
-      return { ...prev, images: next };
-    });
+  const handleSetPrimaryImage = (idx: number) => {
+    setDraft((prev) => ({
+      ...prev,
+      images: prev.images.map((img, i) => ({
+        ...img,
+        sortOrder: i,
+        isPrimary: i === idx,
+      })),
+    }));
   };
 
   const handleMoveImage = (idx: number, direction: -1 | 1) => {
@@ -924,7 +1016,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       if (target < 0 || target >= prev.images.length) return prev;
       const next = [...prev.images];
       [next[idx], next[target]] = [next[target], next[idx]];
-      return { ...prev, images: next };
+      return { ...prev, images: ensureSinglePrimaryImage(next) };
     });
   };
 
@@ -933,14 +1025,18 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     const removed = draft.images[idx];
     setDraft((prev) => {
       if (prev.images.length <= 1) return prev;
-      return { ...prev, images: prev.images.filter((_, i) => i !== idx) };
+      const filtered = prev.images.filter((_, i) => i !== idx);
+      return { ...prev, images: ensureSinglePrimaryImage(filtered) };
     });
     if (removed && adminToken) {
-      const r2Key = extractR2ObjectKey(removed.src);
-      if (r2Key) {
+      const r2Key = removed.objectKey || extractR2ObjectKey(removed.src);
+      // Unsaved R2 uploads from this session can be deleted immediately;
+      // previously-persisted R2 objects are cleaned up atomically on Save so Cancel never breaks saved products.
+      if (r2Key && sessionUploadedR2KeysRef.current.has(r2Key)) {
+        sessionUploadedR2KeysRef.current.delete(r2Key);
         deleteImageFromR2(adminToken, r2Key).then((deleted) => {
           if (deleted) {
-            showToast('Removed image from product gallery and Cloudflare R2 storage.');
+            showToast('Removed unsaved image from Cloudflare R2 storage.');
           }
         });
       }
@@ -965,11 +1061,12 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
 
   const handleAddVariantRow = () => {
     const uid = String(Date.now()).slice(-4);
+    const defaultUnit = getUnitOptionsForCategory(draft.category)[0] || 'pack';
     const nextRow: ProductVariant = {
       id: `var-${Date.now()}-${Math.floor(Math.random() * 100)}`,
-      label: 'New Pack',
-      sellingUnit: 'Pack',
-      weightOrSize: '1 unit',
+      label: defaultUnit,
+      sellingUnit: defaultUnit,
+      weightOrSize: defaultUnit,
       priceINR: 500,
       sku: `MK-${uid}`,
       inStock: true,
@@ -1015,8 +1112,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     }));
   };
 
-  const handleSaveProduct = (e: React.FormEvent) => {
+  const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingProduct) return;
     setFormError(null);
 
     const trimmedName = draft.name.trim();
@@ -1064,11 +1162,19 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       });
 
     const cleanedSpecs = draft.specifications.filter((s) => s.label.trim() && s.value.trim());
+    const orderedImages = ensureSinglePrimaryImage(draft.images);
+    const cleanedCategoryAttributes = sanitizeCategoryAttributes(
+      draft.category,
+      draft.categoryAttributes,
+    );
 
     const finalProduct: Product = {
       ...draft,
       name: trimmedName,
       slug: finalSlug,
+      images: orderedImages,
+      categoryAttributes:
+        Object.keys(cleanedCategoryAttributes).length > 0 ? cleanedCategoryAttributes : undefined,
       shortSubtitle: draft.shortSubtitle.trim() || `${draft.categoryName} · Retail & Bulk Supply`,
       description:
         draft.description.trim() ||
@@ -1092,27 +1198,42 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
         .filter((f) => f.question && f.answer),
     };
 
+    let persistedProduct: Product = finalProduct;
     if (adminToken) {
+      setSavingProduct(true);
       const apiMode = editingMode === 'edit' ? 'edit' : 'create';
-      void saveAdminProduct(
+      const res = await saveAdminProduct(
         adminToken,
         finalProduct as unknown as Record<string, unknown>,
         apiMode,
-      ).then((res) => {
-        if (!res.ok && res.status === 401) {
+      );
+      setSavingProduct(false);
+      if (!res.ok) {
+        if (res.status === 401) {
           handleSessionExpired(res.error);
-        } else if (!res.ok && res.status === 403) {
+        } else {
+          setFormError(res.error);
           showToast(res.error);
         }
-      });
+        return;
+      }
+      if (res.product) {
+        persistedProduct = res.product as unknown as Product;
+      }
     }
 
+    sessionUploadedR2KeysRef.current.clear();
     if (editingMode === 'create') {
-      addProduct(finalProduct);
+      addProduct(persistedProduct);
     } else {
-      updateProduct(finalProduct);
+      updateProduct(persistedProduct);
     }
     setEditingMode('none');
+    showToast(
+      editingMode === 'create'
+        ? `Created "${persistedProduct.name}".`
+        : `Saved "${persistedProduct.name}".`,
+    );
   };
 
   const handleAddProductFaq = () => {
@@ -1244,6 +1365,24 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       brandName: settingsForm.brandName.trim() || 'MK Traders',
       phoneNumber: settingsForm.phoneNumber.trim() || businessSettings.phoneNumber,
       whatsappNumber: settingsForm.whatsappNumber.trim() || settingsForm.phoneNumber.trim(),
+      address: settingsForm.address.trim(),
+      businessHours: settingsForm.businessHours.trim(),
+      showroomLabel:
+        (settingsForm.showroomLabel || '').trim() || BUSINESS_CONFIG.showroom.label,
+      showroomLatitude:
+        typeof settingsForm.showroomLatitude === 'number' &&
+        Number.isFinite(settingsForm.showroomLatitude) &&
+        settingsForm.showroomLatitude >= -90 &&
+        settingsForm.showroomLatitude <= 90
+          ? settingsForm.showroomLatitude
+          : BUSINESS_CONFIG.showroom.latitude,
+      showroomLongitude:
+        typeof settingsForm.showroomLongitude === 'number' &&
+        Number.isFinite(settingsForm.showroomLongitude) &&
+        settingsForm.showroomLongitude >= -180 &&
+        settingsForm.showroomLongitude <= 180
+          ? settingsForm.showroomLongitude
+          : BUSINESS_CONFIG.showroom.longitude,
       bulkEnquiryHeading:
         settingsForm.bulkEnquiryHeading.trim() || 'Interested in Bulk Buying?',
       bulkEnquiryDescription:
@@ -2097,11 +2236,13 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                     </div>
 
                     <div className="space-y-2.5">
-                      {draft.images.map((img, idx) => (
+                      {draft.images.map((img, idx) => {
+                        const isPrimary = Boolean(img.isPrimary) || (!draft.images.some((i) => i.isPrimary) && idx === 0);
+                        return (
                         <div
                           key={`${img.src.slice(0, 32)}-${idx}`}
                           className={`p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center gap-3 ${
-                            idx === 0
+                            isPrimary
                               ? 'border-[#173F32] bg-[#EDF3EF]/60'
                               : 'border-[#DFD7C8] bg-white'
                           }`}
@@ -2142,23 +2283,23 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            {extractR2ObjectKey(img.src) && (
+                            {(img.objectKey || extractR2ObjectKey(img.src)) && (
                               <span className="px-2 py-0.5 rounded bg-[#EDF3EF] border border-[#173F32]/20 text-[#173F32] text-[10px] font-bold">
                                 R2
                               </span>
                             )}
-                            {idx === 0 ? (
+                            {isPrimary ? (
                               <span className="px-2.5 py-1 rounded-md bg-[#173F32] text-white text-[11px] font-bold inline-flex items-center gap-1">
                                 <Star className="w-3 h-3 text-[#F0D89B]" fill="currentColor" />
-                                <span>Main</span>
+                                <span>Primary</span>
                               </span>
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => handleSetMainImage(idx)}
+                                onClick={() => handleSetPrimaryImage(idx)}
                                 className="h-8 px-2.5 rounded-md border border-[#173F32] bg-white text-[#173F32] hover:bg-[#EDF3EF] text-[11px] font-bold cursor-pointer"
                               >
-                                Set Main
+                                Set as primary
                               </button>
                             )}
                             <button
@@ -2190,7 +2331,8 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                             </button>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -2219,6 +2361,12 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                       </div>
                     </div>
 
+                    <datalist id={`adm-units-${draft.category}`}>
+                      {getUnitOptionsForCategory(draft.category).map((unitOpt) => (
+                        <option key={unitOpt} value={unitOpt} />
+                      ))}
+                    </datalist>
+
                     <div className="space-y-2.5">
                       {draft.variants.map((v, idx) => (
                         <div
@@ -2235,9 +2383,24 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                               onChange={(e) =>
                                 handleUpdateVariant(idx, {
                                   label: e.target.value,
-                                  sellingUnit: e.target.value,
+                                  sellingUnit: v.sellingUnit?.trim() ? v.sellingUnit : e.target.value,
                                 })
                               }
+                              className="w-full h-9 px-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs text-[#141914]"
+                            />
+                          </div>
+                          <div className="lg:col-span-2">
+                            <label className="block text-[11px] font-bold text-[#141914] mb-1">
+                              Selling Unit *
+                            </label>
+                            <input
+                              type="text"
+                              list={`adm-units-${draft.category}`}
+                              value={v.sellingUnit}
+                              onChange={(e) =>
+                                handleUpdateVariant(idx, { sellingUnit: e.target.value })
+                              }
+                              placeholder={getUnitOptionsForCategory(draft.category)[0] || 'pack'}
                               className="w-full h-9 px-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs text-[#141914]"
                             />
                           </div>
@@ -2268,9 +2431,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                               className="w-full h-9 px-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs font-semibold tabular-nums text-[#141914]"
                             />
                           </div>
-                          <div className="lg:col-span-2">
+                          <div className="lg:col-span-1">
                             <label className="block text-[11px] font-bold text-[#141914] mb-1">
-                              Compare MRP (₹)
+                              MRP (₹)
                             </label>
                             <input
                               type="number"
@@ -2283,10 +2446,10 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                                     : undefined,
                                 })
                               }
-                              className="w-full h-9 px-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs tabular-nums text-[#141914]"
+                              className="w-full h-9 px-2 rounded-lg bg-white border border-[#CFC6B4] text-xs tabular-nums text-[#141914]"
                             />
                           </div>
-                          <div className="lg:col-span-2">
+                          <div className="lg:col-span-1">
                             <label className="block text-[11px] font-bold text-[#141914] mb-1">
                               SKU
                             </label>
@@ -2294,7 +2457,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                               type="text"
                               value={v.sku}
                               onChange={(e) => handleUpdateVariant(idx, { sku: e.target.value })}
-                              className="w-full h-9 px-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs font-mono text-[#141914]"
+                              className="w-full h-9 px-2 rounded-lg bg-white border border-[#CFC6B4] text-xs font-mono text-[#141914]"
                             />
                           </div>
                           <div className="lg:col-span-1 flex justify-end">
@@ -2495,6 +2658,147 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                         <span>Featured Bestseller</span>
                       </label>
                     </div>
+
+                    {/* Category-Specific Structured Attributes */}
+                    {CATEGORY_ATTRIBUTE_SCHEMAS[draft.category] && (
+                      <div className="p-4 rounded-xl bg-[#FAF8F4] border border-[#E6E0D4] space-y-3">
+                        <div>
+                          <h4 className="text-xs font-bold text-[#173F32] uppercase tracking-wider">
+                            {CATEGORY_ATTRIBUTE_SCHEMAS[draft.category].title}
+                          </h4>
+                          <p className="text-[11px] text-[#454D43] mt-0.5">
+                            {CATEGORY_ATTRIBUTE_SCHEMAS[draft.category].description} Valid units:{' '}
+                            {getUnitOptionsForCategory(draft.category).join(', ')}.
+                          </p>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {CATEGORY_ATTRIBUTE_SCHEMAS[draft.category].fields.map((field) => {
+                            const currentVal = draft.categoryAttributes?.[field.key];
+                            const fieldId = `adm-attr-${draft.category}-${field.key}`;
+
+                            if (field.type === 'boolean') {
+                              return (
+                                <label
+                                  key={field.key}
+                                  htmlFor={fieldId}
+                                  className="sm:col-span-2 inline-flex items-center gap-2.5 p-2.5 rounded-lg bg-white border border-[#DFD7C8] text-xs font-semibold text-[#141914] cursor-pointer"
+                                >
+                                  <input
+                                    id={fieldId}
+                                    type="checkbox"
+                                    checked={Boolean(currentVal)}
+                                    onChange={(e) =>
+                                      handleCategoryAttributeChange(
+                                        field.key,
+                                        e.target.checked ? true : undefined,
+                                      )
+                                    }
+                                    className="accent-[#173F32] w-4 h-4"
+                                  />
+                                  <span>{field.label}</span>
+                                </label>
+                              );
+                            }
+
+                            if (field.type === 'multiselect' && field.options) {
+                              const selectedArr = Array.isArray(currentVal) ? currentVal : [];
+                              return (
+                                <div key={field.key} className="sm:col-span-2 space-y-1.5">
+                                  <span className="block text-xs font-bold text-[#141914]">
+                                    {field.label}
+                                  </span>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {field.options.map((opt) => {
+                                      const active = selectedArr.includes(opt);
+                                      return (
+                                        <button
+                                          key={opt}
+                                          type="button"
+                                          onClick={() =>
+                                            handleToggleMultiselectAttribute(field.key, opt)
+                                          }
+                                          className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold cursor-pointer transition-colors ${
+                                            active
+                                              ? 'bg-[#173F32] border-[#173F32] text-white'
+                                              : 'bg-white border-[#CFC6B4] text-[#141914] hover:border-[#173F32]'
+                                          }`}
+                                        >
+                                          {opt}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              );
+                            }
+
+                            if (field.type === 'select' && field.options) {
+                              return (
+                                <div key={field.key}>
+                                  <label
+                                    htmlFor={fieldId}
+                                    className="block text-xs font-bold text-[#141914] mb-1"
+                                  >
+                                    {field.label}
+                                  </label>
+                                  <select
+                                    id={fieldId}
+                                    value={typeof currentVal === 'string' ? currentVal : ''}
+                                    onChange={(e) =>
+                                      handleCategoryAttributeChange(
+                                        field.key,
+                                        e.target.value || undefined,
+                                      )
+                                    }
+                                    className="w-full h-9 px-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs text-[#141914] cursor-pointer"
+                                  >
+                                    <option value="">Select {field.label}...</option>
+                                    {field.options.map((opt) => (
+                                      <option key={opt} value={opt}>
+                                        {opt}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <div key={field.key}>
+                                <label
+                                  htmlFor={fieldId}
+                                  className="block text-xs font-bold text-[#141914] mb-1"
+                                >
+                                  {field.label}
+                                </label>
+                                <input
+                                  id={fieldId}
+                                  type={field.type === 'number' ? 'number' : 'text'}
+                                  value={
+                                    typeof currentVal === 'string' || typeof currentVal === 'number'
+                                      ? String(currentVal)
+                                      : ''
+                                  }
+                                  onChange={(e) =>
+                                    handleCategoryAttributeChange(
+                                      field.key,
+                                      field.type === 'number'
+                                        ? e.target.value
+                                          ? Number(e.target.value)
+                                          : undefined
+                                        : e.target.value,
+                                    )
+                                  }
+                                  placeholder={field.placeholder || ''}
+                                  className="w-full h-9 px-2.5 rounded-lg bg-white border border-[#CFC6B4] text-xs text-[#141914]"
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     {/* Specifications */}
                     <div className="pt-2 space-y-2">
@@ -2706,10 +3010,17 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                     </button>
                     <button
                       type="submit"
-                      className="h-10 px-6 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                      disabled={savingProduct}
+                      className="h-10 px-6 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
                     >
                       <Save className="w-4 h-4 text-[#F0D89B]" />
-                      <span>{editingMode === 'create' ? 'Publish Product' : 'Save Changes'}</span>
+                      <span>
+                        {savingProduct
+                          ? 'Saving...'
+                          : editingMode === 'create'
+                          ? 'Publish Product'
+                          : 'Save Changes'}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -2913,7 +3224,10 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                             />
                             <div className="w-16 h-16 rounded-lg overflow-hidden bg-[#F3EFE6] border border-[#DDD4C4] shrink-0">
                               <ResilientImage
-                                src={product.images[0]?.src || ''}
+                                src={
+                                  (product.images.find((i) => i.isPrimary) || product.images[0])
+                                    ?.src || ''
+                                }
                                 alt={product.name}
                                 className="w-full h-full object-cover"
                               />
@@ -3353,6 +3667,69 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                   />
                 </div>
 
+                {/* Showroom Location Coordinates & Label */}
+                <div className="pt-4 border-t border-[#EFEAE0] space-y-3">
+                  <h3 className="text-sm font-bold text-[#173F32] uppercase tracking-wider">
+                    Showroom Location &amp; Google Maps Pin
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-[#141914] mb-1">
+                        Showroom Label
+                      </label>
+                      <input
+                        type="text"
+                        value={settingsForm.showroomLabel ?? BUSINESS_CONFIG.showroom.label}
+                        onChange={(e) =>
+                          setSettingsForm((prev) => ({
+                            ...prev,
+                            showroomLabel: e.target.value,
+                          }))
+                        }
+                        className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-sm text-[#141914]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-[#141914] mb-1">
+                        Latitude
+                      </label>
+                      <input
+                        type="number"
+                        step="0.0000001"
+                        min={-90}
+                        max={90}
+                        value={settingsForm.showroomLatitude ?? BUSINESS_CONFIG.showroom.latitude}
+                        onChange={(e) =>
+                          setSettingsForm((prev) => ({
+                            ...prev,
+                            showroomLatitude: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-sm tabular-nums text-[#141914]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-[#141914] mb-1">
+                        Longitude
+                      </label>
+                      <input
+                        type="number"
+                        step="0.0000001"
+                        min={-180}
+                        max={180}
+                        value={settingsForm.showroomLongitude ?? BUSINESS_CONFIG.showroom.longitude}
+                        onChange={(e) =>
+                          setSettingsForm((prev) => ({
+                            ...prev,
+                            showroomLongitude: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-sm tabular-nums text-[#141914]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 {/* Domestic Shipping & GST Controls */}
                 <div className="pt-4 border-t border-[#EFEAE0] space-y-3">
                   <h3 className="text-sm font-bold text-[#173F32] uppercase tracking-wider">
@@ -3601,7 +3978,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                       className="h-10 px-4 rounded-lg bg-[#1F7A4D] hover:bg-[#17613D] text-white text-xs font-bold inline-flex items-center justify-center gap-2"
                     >
                       <MessageCircle className="w-4 h-4" />
-                      <span>WhatsApp Enquiry</span>
+                      <span>Chat on WhatsApp</span>
                     </a>
                     <a
                       href={previewTelHref}
@@ -3710,6 +4087,25 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                   <p className="text-[#141914]">
                     <strong>Colours:</strong> {previewProduct.colors.map((c) => c.name).join(', ')}
                   </p>
+                )}
+                {formatCategoryAttributeEntries(
+                  previewProduct.category,
+                  previewProduct.categoryAttributes,
+                ).length > 0 && (
+                  <div className="space-y-1 pt-2 border-t border-[#EFEAE0]">
+                    <p className="font-bold text-[#141914]">Category Attributes:</p>
+                    <div className="grid grid-cols-1 gap-1">
+                      {formatCategoryAttributeEntries(
+                        previewProduct.category,
+                        previewProduct.categoryAttributes,
+                      ).map((attr) => (
+                        <p key={attr.key} className="text-[#2E352D]">
+                          <strong className="text-[#141914]">{attr.label}:</strong>{' '}
+                          {attr.displayValue}
+                        </p>
+                      ))}
+                    </div>
+                  </div>
                 )}
                 <div className="space-y-1.5 pt-2 border-t border-[#EFEAE0]">
                   <p className="font-bold text-[#141914]">Pack Variants ({previewProduct.variants.length}):</p>

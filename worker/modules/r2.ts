@@ -88,12 +88,118 @@ function verifyImageMagicBytes(bytes: Uint8Array, mimeType: string): boolean {
   return false;
 }
 
-function isApprovedPublicKey(objectKey: string): boolean {
+export function isApprovedPublicKey(objectKey: string): boolean {
   if (!objectKey || objectKey.includes('..') || objectKey.startsWith('/') || objectKey.includes('\\')) {
     return false;
   }
   const topFolder = objectKey.split('/')[0];
   return APPROVED_PUBLIC_FOLDERS.has(topFolder);
+}
+
+export function extractR2ObjectKeyFromUrl(src: string, env: Env): string | null {
+  const trimmed = (src || '').trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('/api/media/')) {
+    try {
+      const key = decodeURIComponent(trimmed.slice('/api/media/'.length));
+      return isApprovedPublicKey(key) ? key : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const publicBase = env.R2_PUBLIC_BASE_URL?.trim().replace(/\/+$/, '');
+  if (publicBase && trimmed.startsWith(`${publicBase}/`)) {
+    try {
+      const key = decodeURIComponent(trimmed.slice(publicBase.length + 1));
+      return isApprovedPublicKey(key) ? key : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (isApprovedPublicKey(trimmed)) {
+    return trimmed;
+  }
+
+  return null;
+}
+
+export async function deleteR2ObjectsIfOrphaned(
+  env: Env,
+  objectKeys: string[],
+  excludeProductId: string,
+  actor: { id?: string | null; role: 'admin' | 'super_admin' | 'system' },
+): Promise<string[]> {
+  const uniqueKeys = Array.from(
+    new Set(objectKeys.map((k) => k.trim()).filter((k) => isApprovedPublicKey(k))),
+  );
+  if (uniqueKeys.length === 0) return [];
+
+  const deletedKeys: string[] = [];
+
+  for (const objectKey of uniqueKeys) {
+    // Verify no other product still references this R2 key in runtimeState
+    let stillReferenced = false;
+    for (const [pid, imgs] of runtimeState.productImages.entries()) {
+      if (pid === excludeProductId) continue;
+      if (
+        imgs.some(
+          (img) =>
+            img.objectKey === objectKey ||
+            extractR2ObjectKeyFromUrl(String(img.src || ''), env) === objectKey,
+        )
+      ) {
+        stillReferenced = true;
+        break;
+      }
+    }
+
+    // Verify no other product still references this R2 key in Supabase product_images
+    if (!stillReferenced) {
+      const checkRes = await supabaseAdminFetch(
+        env,
+        `product_images?object_key=eq.${encodeURIComponent(objectKey)}&product_id=neq.${encodeURIComponent(excludeProductId)}&select=id&limit=1`,
+        { method: 'GET' },
+      );
+      if (checkRes && checkRes.ok) {
+        const rows = (await checkRes.json()) as unknown[];
+        if (Array.isArray(rows) && rows.length > 0) {
+          stillReferenced = true;
+        }
+      }
+    }
+
+    if (stillReferenced) continue;
+
+    if (env.MEDIA_BUCKET) {
+      await env.MEDIA_BUCKET.delete(objectKey);
+    }
+
+    runtimeState.mediaMetadata = runtimeState.mediaMetadata.filter(
+      (m) => m.object_key !== objectKey,
+    );
+
+    await supabaseAdminFetch(
+      env,
+      `product_media?object_key=eq.${encodeURIComponent(objectKey)}`,
+      { method: 'DELETE' },
+    );
+
+    await recordAuditLog(env, {
+      actorUserId: actor.id,
+      actorRole: actor.role,
+      action: 'media_object_deleted',
+      entityType: 'media',
+      entityId: objectKey,
+      changes: { deleted: true, reason: 'orphaned_product_image', productId: excludeProductId },
+    });
+
+    deletedKeys.push(objectKey);
+  }
+
+  return deletedKeys;
 }
 
 function buildPublicMediaUrl(objectKey: string, env: Env): string {

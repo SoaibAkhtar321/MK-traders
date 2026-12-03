@@ -18,7 +18,13 @@ import {
 import { AnimatedSuccessMark } from '../components/MotionPrimitives';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
-import { buildTelHref, formatMoney, getRegionByCurrency } from '../config/business';
+import {
+  buildTelHref,
+  buildWhatsAppChatUrl,
+  formatMoney,
+  getRegionByCurrency,
+} from '../config/business';
+import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { consumeOrderConfirmationHandoff, storeTrackingHandoff } from '../lib/handoff';
@@ -90,10 +96,10 @@ export function OrderConfirmationPage() {
     }
   };
 
-  const whatsappDigits = businessSettings.whatsappNumber.replace(/\D/g, '');
-  const whatsappHelpUrl = `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(
+  const whatsappHelpUrl = buildWhatsAppChatUrl(
+    businessSettings.whatsappNumber,
     `Hello MK Traders, I have a question regarding my order ${order.orderNumber}.`,
-  )}`;
+  );
 
   return (
     <>
@@ -354,6 +360,13 @@ export function OrderConfirmationPage() {
                         {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
                         {item.selectedColor ? ` · ${item.selectedColor}` : ''} · {fmt(item.unitPriceINR)} × {item.quantity}
                       </p>
+                      {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
+                        <p className="text-[11px] text-[#5B6158] mt-0.5">
+                          {formatAttributesSnapshotEntries(item.attributesSnapshot)
+                            .map((a) => `${a.label}: ${a.displayValue}`)
+                            .join(' · ')}
+                        </p>
+                      )}
                     </div>
                     <span className="font-bold text-sm text-[#141914] tabular-nums shrink-0">
                       {fmt(item.unitPriceINR * item.quantity)}
@@ -424,7 +437,7 @@ export function OrderConfirmationPage() {
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-[#DED6C6] text-[#141914] font-semibold hover:border-[#173F32]"
                 >
                   <MessageCircle className="w-3.5 h-3.5 text-[#173F32]" />
-                  <span>WhatsApp Support</span>
+                  <span>Chat on WhatsApp</span>
                 </a>
                 <a
                   href={`mailto:${businessSettings.salesEmail}?subject=${encodeURIComponent(`Order ${order.orderNumber}`)}`}

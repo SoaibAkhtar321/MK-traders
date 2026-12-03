@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { Mail, MapPin, MessageSquare, Phone } from 'lucide-react';
+import { ExternalLink, Mail, MapPin, MessageSquare, Navigation, Phone } from 'lucide-react';
 import {
   AnimatedSuccessMark,
   RevealBlock,
@@ -17,9 +17,14 @@ import {
 import {
   BUSINESS_CONFIG,
   INTERNATIONAL_COUNTRIES,
+  buildGoogleMapsDirectionsUrl,
+  buildGoogleMapsEmbedUrl,
+  buildGoogleMapsPlaceUrl,
   buildTelHref,
-  buildWhatsAppEnquiryUrl,
+  buildWhatsAppChatUrl,
+  resolveShowroomLocation,
 } from '../config/business';
+import { sanitizeBusinessValue } from '../lib/seo';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { CATEGORIES } from '../data/categories';
@@ -545,18 +550,21 @@ export function ContactPage() {
 
                 <div className="flex items-start gap-3 pt-3 border-t border-[#F6F1E7]/12">
                   <MessageSquare className="w-4 h-4 text-[#F0D89B] shrink-0 mt-1" />
-                  <div>
-                    <p className="text-xs text-[#EAF1EC]">WhatsApp Business Desk</p>
+                  <div className="space-y-2">
+                    <div>
+                      <p className="text-xs text-[#EAF1EC]">WhatsApp Business Desk</p>
+                      <p className="font-medium text-white">
+                        {businessSettings.whatsappNumber}
+                      </p>
+                    </div>
                     <a
-                      href={buildWhatsAppEnquiryUrl(
-                        businessSettings.whatsappNumber,
-                        'MK Traders Bulk Supply',
-                      )}
+                      href={buildWhatsAppChatUrl(businessSettings.whatsappNumber)}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="font-medium text-white hover:text-[#F0D89B] transition-colors"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#25D366] hover:bg-[#1FB858] text-[#0B2214] text-xs font-bold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F0D89B]"
                     >
-                      {businessSettings.whatsappNumber}
+                      <MessageSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Chat on WhatsApp</span>
                     </a>
                   </div>
                 </div>
@@ -601,6 +609,129 @@ export function ContactPage() {
             </div>
           </aside>
         </div>
+
+        {/* Visit Our Showroom Section & Lazy-Loaded Google Maps Embed */}
+        {(() => {
+          const showroom = resolveShowroomLocation(businessSettings);
+          const embedUrl = buildGoogleMapsEmbedUrl(showroom.latitude, showroom.longitude, 17);
+          const directionsUrl = buildGoogleMapsDirectionsUrl(showroom.latitude, showroom.longitude);
+          const placeUrl = buildGoogleMapsPlaceUrl(showroom.latitude, showroom.longitude);
+          const verifiedAddress = sanitizeBusinessValue(businessSettings.address);
+          const hours = sanitizeBusinessValue(businessSettings.businessHours);
+
+          return (
+            <section
+              id="visit-showroom"
+              aria-labelledby="visit-showroom-heading"
+              className="mk-container mt-10 lg:mt-14"
+            >
+              <div className="bg-white border border-[#DED6C6] p-5 sm:p-8 lg:p-10 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+                <div className="lg:col-span-5 space-y-4 min-w-0">
+                  <div>
+                    <p className="eyebrow-label text-[#785926] mb-1">Showroom &amp; Location</p>
+                    <h2
+                      id="visit-showroom-heading"
+                      className="font-serif text-3xl sm:text-4xl font-semibold text-[#252821]"
+                    >
+                      Visit our showroom
+                    </h2>
+                  </div>
+
+                  <div className="space-y-2.5 text-sm text-[#262D25]">
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-[#5B6158]">
+                        Showroom Label
+                      </p>
+                      <p className="font-semibold text-[#141914] mt-0.5">{showroom.label}</p>
+                    </div>
+
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-wider text-[#5B6158]">
+                        Verified Coordinates
+                      </p>
+                      <p className="font-mono text-xs sm:text-sm text-[#141914] mt-0.5 tabular-nums">
+                        {showroom.latText}, {showroom.lngText}
+                      </p>
+                    </div>
+
+                    {verifiedAddress && (
+                      <div>
+                        <p className="text-xs font-semibold uppercase tracking-wider text-[#5B6158]">
+                          Registered Office Address
+                        </p>
+                        <p className="text-sm text-[#262D25] leading-relaxed mt-0.5">
+                          {verifiedAddress}
+                        </p>
+                      </div>
+                    )}
+
+                    {hours && (
+                      <div>
+                        <p className="text-xs font-semibold uppercase tracking-wider text-[#5B6158]">
+                          Visiting &amp; Trade Hours
+                        </p>
+                        <p className="text-sm text-[#262D25] mt-0.5">{hours}</p>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="pt-2 flex flex-wrap gap-2.5">
+                    <a
+                      href={directionsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs sm:text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#173F32]"
+                    >
+                      <Navigation className="w-4 h-4 text-[#F0D89B] shrink-0" aria-hidden="true" />
+                      <span>Get directions</span>
+                    </a>
+
+                    <a
+                      href={placeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-[#173F32] bg-white hover:bg-[#EDF3EF] text-[#173F32] text-xs sm:text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#173F32]"
+                    >
+                      <ExternalLink className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Open in Google Maps</span>
+                    </a>
+                  </div>
+
+                  <div className="pt-3 border-t border-[#ECE6DA] flex flex-wrap items-center gap-3 text-xs">
+                    <a
+                      href={buildTelHref(businessSettings.phoneNumber)}
+                      className="inline-flex items-center gap-1.5 font-semibold text-[#173F32] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#173F32]"
+                    >
+                      <Phone className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Call {businessSettings.phoneNumber}</span>
+                    </a>
+                    <a
+                      href={buildWhatsAppChatUrl(businessSettings.whatsappNumber)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-semibold text-[#173F32] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#173F32]"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Chat on WhatsApp</span>
+                    </a>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-7 min-w-0">
+                  <div className="w-full h-[260px] sm:h-[340px] lg:h-[380px] rounded-xl overflow-hidden border border-[#DED6C6] bg-[#F2ECE0]">
+                    <iframe
+                      title={`${showroom.label} Location Map`}
+                      src={embedUrl}
+                      loading="lazy"
+                      referrerPolicy="no-referrer-when-downgrade"
+                      className="w-full h-full border-0"
+                    />
+                  </div>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
       </section>
     </>
   );

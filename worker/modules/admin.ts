@@ -1384,6 +1384,22 @@ export async function handleAdminRoutes(
     const exportEmail = cleanString(parsed.data.exportEmail, 120);
     const address = cleanString(parsed.data.address, 300);
     const businessHours = cleanString(parsed.data.businessHours, 160);
+    const showroomLabel = cleanString(parsed.data.showroomLabel, 120);
+
+    const showroomLatitude =
+      typeof parsed.data.showroomLatitude === 'number' &&
+      Number.isFinite(parsed.data.showroomLatitude) &&
+      parsed.data.showroomLatitude >= -90 &&
+      parsed.data.showroomLatitude <= 90
+        ? parsed.data.showroomLatitude
+        : undefined;
+    const showroomLongitude =
+      typeof parsed.data.showroomLongitude === 'number' &&
+      Number.isFinite(parsed.data.showroomLongitude) &&
+      parsed.data.showroomLongitude >= -180 &&
+      parsed.data.showroomLongitude <= 180
+        ? parsed.data.showroomLongitude
+        : undefined;
 
     const freeShippingThresholdINR =
       typeof parsed.data.freeShippingThresholdINR === 'number' &&
@@ -1421,6 +1437,9 @@ export async function handleAdminRoutes(
       ...(exportEmail !== undefined ? { exportEmail } : {}),
       ...(address !== undefined ? { address } : {}),
       ...(businessHours !== undefined ? { businessHours } : {}),
+      ...(showroomLabel !== undefined ? { showroomLabel } : {}),
+      ...(showroomLatitude !== undefined ? { showroomLatitude } : {}),
+      ...(showroomLongitude !== undefined ? { showroomLongitude } : {}),
       ...(freeShippingThresholdINR !== undefined ? { freeShippingThresholdINR } : {}),
       ...(standardShippingINR !== undefined ? { standardShippingINR } : {}),
       ...(expressShippingINR !== undefined ? { expressShippingINR } : {}),
@@ -1435,13 +1454,22 @@ export async function handleAdminRoutes(
       headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({
         id: 'default',
-        brand_name: String(updated.brandName || 'MK Traders'),
-        phone_number: String(updated.phoneNumber || ''),
-        whatsapp_number: String(updated.whatsappNumber || ''),
-        sales_email: String(updated.salesEmail || ''),
-        export_email: String(updated.exportEmail || ''),
+        brand_name: String(updated.brandName || BUSINESS_CONFIG.brandName),
+        phone_number: String(updated.phoneNumber || BUSINESS_CONFIG.phonePlaceholder),
+        whatsapp_number: String(updated.whatsappNumber || BUSINESS_CONFIG.whatsappPlaceholder),
+        sales_email: String(updated.salesEmail || BUSINESS_CONFIG.emailPlaceholder),
+        export_email: String(updated.exportEmail || BUSINESS_CONFIG.exportEmailPlaceholder),
         address: String(updated.address || ''),
         business_hours: String(updated.businessHours || ''),
+        showroom_label: String(updated.showroomLabel || BUSINESS_CONFIG.showroom.label),
+        showroom_latitude:
+          typeof updated.showroomLatitude === 'number'
+            ? updated.showroomLatitude
+            : BUSINESS_CONFIG.showroom.latitude,
+        showroom_longitude:
+          typeof updated.showroomLongitude === 'number'
+            ? updated.showroomLongitude
+            : BUSINESS_CONFIG.showroom.longitude,
         shipping_config: {
           freeThresholdINR: updated.freeShippingThresholdINR,
           standardRateINR: updated.standardShippingINR,

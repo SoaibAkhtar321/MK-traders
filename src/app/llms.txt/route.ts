@@ -1,4 +1,9 @@
-import { BUSINESS_CONFIG } from '../../config/business';
+import {
+  BUSINESS_CONFIG,
+  buildGoogleMapsPlaceUrl,
+  buildWhatsAppChatUrl,
+  resolveShowroomLocation,
+} from '../../config/business';
 import { getSiteUrl, sanitizeBusinessValue } from '../../lib/seo';
 import {
   getServerBusinessSettings,
@@ -24,8 +29,11 @@ export async function GET(): Promise<Response> {
   const salesEmail = sanitizeBusinessValue(settings.salesEmail);
   const exportEmail = sanitizeBusinessValue(settings.exportEmail);
   const phone = sanitizeBusinessValue(settings.phoneNumber);
+  const whatsapp = sanitizeBusinessValue(settings.whatsappNumber) || phone;
   const address = sanitizeBusinessValue(settings.address);
   const hours = sanitizeBusinessValue(settings.businessHours);
+  const showroom = resolveShowroomLocation(settings);
+  const showroomMapUrl = buildGoogleMapsPlaceUrl(showroom.latitude, showroom.longitude);
 
   const lines: string[] = [
     `# ${brandName}`,
@@ -37,6 +45,7 @@ export async function GET(): Promise<Response> {
     `- [Full Catalog](${siteUrl}/shop): Browse all published retail and wholesale packs with live INR pricing.`,
     `- [All Categories](${siteUrl}/categories): Explore all ${categories.length} product categories.`,
     `- [Bulk & Wholesale Orders](${siteUrl}/bulk-orders): Request wholesale pricing, custom carton packing, and export quotations.`,
+    `- [Contact & Showroom](${siteUrl}/contact): Contact trade desk, view showroom map (${showroom.latText}, ${showroom.lngText}), and submit bulk enquiries.`,
     `- [Frequently Asked Questions](${siteUrl}/faq): Ordering, MOQ, shipping, GST invoicing, and export documentation.`,
     `- [Full Catalog Index for AI Agents](${siteUrl}/llms-full.txt): Complete structured product specifications, pack variants, and pricing.`,
     '',
@@ -69,12 +78,15 @@ export async function GET(): Promise<Response> {
   if (udyam) contactLines.push(`- Udyam Registration (MSME): ${udyam}`);
   if (salesEmail) contactLines.push(`- Sales Email: ${salesEmail}`);
   if (exportEmail && exportEmail !== salesEmail) contactLines.push(`- Export Desk Email: ${exportEmail}`);
-  if (phone) contactLines.push(`- Phone / WhatsApp: ${phone}`);
+  if (phone) contactLines.push(`- Telephone: ${phone}`);
+  if (whatsapp) contactLines.push(`- WhatsApp: ${whatsapp} (${buildWhatsAppChatUrl(whatsapp)})`);
   if (address) contactLines.push(`- Registered Address: ${address}`);
+  contactLines.push(`- Showroom Location: ${showroom.label} (${showroom.latText}, ${showroom.lngText})`);
+  contactLines.push(`- Showroom Google Maps: ${showroomMapUrl}`);
   if (hours) contactLines.push(`- Business Hours: ${hours}`);
 
   if (contactLines.length > 0) {
-    lines.push('', '## Business Contact & Registrations', ...contactLines);
+    lines.push('', '## Business Contact & Showroom', ...contactLines);
   }
 
   return new Response(`${lines.join('\n')}\n`, {

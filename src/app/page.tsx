@@ -9,7 +9,7 @@ export const metadata: Metadata = buildPageMetadata({
   description:
     'Shop premium Basmati & Sona Masoori rice, natural forest honey, authentic Indian spices & masala, traditional clothing, solid copper & brass utensils, and heavy-duty gate hardware directly from MK Traders.',
   path: '/',
-  image: '/assets/images/hero-basmati.jpg',
+  image: '/assets/images/hero_mk_traders_export_1795808401964.jpg',
 });
 
 export default function Page() {

@@ -1,78 +1,68 @@
-# MK Traders — Production Readiness & Launch Checklist (Parts 1–7)
+# MK Traders — Production Readiness & Verification Status
 
-This checklist separates **completed codebase implementation across Parts 1–7** from **external credentials, third-party dashboard setup, and business sign-off** required before serving live production traffic.
-
----
-
-## A. Completed & Verified in Codebase (Parts 1–7)
-
-- [x] **Part 1 — Security Hardening & Persistence**:
-  - Persisted rate limiting (`worker/lib/rateLimit.ts`, `supabase/migrations/0006_security_persistence_and_rate_limits.sql`) returning `429` with `Retry-After` and `RATE_LIMITED`, plus progressive lockout on failed admin logins.
-  - Cloudflare Turnstile verification (`worker/lib/turnstile.ts`, `TurnstileWidget.tsx`) enforced on signup, forgot-password, enquiry forms, and guest checkout (fail-closed in production).
-  - Shared `ADMIN_PASSCODE` and first-run setup flow completely removed; admin authentication requires a verified Supabase JWT + `public.user_roles` (`admin` / `super_admin`) + AAL2 MFA enforcement in production, with `no-store` cache headers on `/api/admin/*`.
-  - All critical state persisted in Supabase tables (`revoked_admin_sessions`, `processed_webhooks`, `pending_payment_sessions`, `idempotent_orders`, `customer_carts`), removing in-memory production fallbacks.
-  - Startup env validation (`worker/lib/env.ts`, `SESSION_SECRET >= 32` chars in production) surfaced via `/api/health` without leaking secrets.
-  - Security headers in `next.config.ts` (strict CSP, HSTS, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `frame-ancestors 'none'`), strict CORS on `/api/*`, JSON body size validation, R2 MIME/magic-byte upload validation, and sanitized error responses.
-- [x] **Part 2 — Complete Admin Panel (`/admin/*`)**:
-  - SQL-computed Revenue & Analytics Dashboard (`GET /api/admin/analytics`, `AdminAnalyticsTab.tsx`) in `Asia/Kolkata` timezone with date presets, period-over-period KPIs, SVG/CSS charts, category/product breakdowns, and server-generated CSV exports (`worker/lib/csv.ts`).
-  - Inventory Control (`AdminInventoryTab.tsx`, `0007_admin_analytics_inventory_orders_seo.sql`): atomic stock decrements/restocks, stock movement audit trail, expired reservation hold release, configurable low-stock alerts, and bulk CSV import with validation preview.
-  - Products & Categories (`AdminPage.tsx`, `AdminCategoriesTab.tsx`): live Supabase catalog authority (static catalog limited to dev seed `supabase/seed.sql`), bulk CSV import/export, product duplication, bulk Draft/Published/Archived status actions, full SEO editor (meta title, description, canonical, OG image, FAQs, image alt text) with live Google snippet preview.
-  - Orders & Customers (`AdminOrdersTab.tsx`, `AdminCustomersTab.tsx`): order timeline, internal notes, live gateway refunds, in-app printable GST Tax Invoice (with verified GSTIN & IEC) and Packing Slip, bulk order status updates, and server-paginated customer directory + CSV export.
-  - Verified Reviews Moderation (`AdminReviewsTab.tsx`).
-- [x] **Part 3 — Live Payment Gateways & Reconciliation**:
-  - Razorpay, Stripe, and Cashfree server-side verification, persisted webhook idempotency (`processed_webhooks`), gateway refund endpoints, automated reconciliation (`reconcilePendingPayments` + Cloudflare Workers `scheduled()` cron every 15 minutes in `wrangler.api.jsonc`), and Admin Payment Setup Checklist (`AdminPaymentsTab.tsx`).
-- [x] **Part 4 — Storefront Features**:
-  - Account-synced Wishlist (`customer_wishlists`), Recently Viewed products strip, interactive Back-in-Stock email/phone alerts (`back_in_stock_subscriptions`), Verified-Purchaser Product Reviews (`product_reviews`), Product FAQ accordions, and responsive multi-category filtering/search (`ShopPage`, `CategoryPage`, `ProductDetailPage`).
-- [x] **Parts 5 & 6 — Technical SEO, Schema.org JSON-LD, AEO & GEO**:
-  - Server-rendered canonicals, OpenGraph, and Twitter metadata using per-product/category `canonicalUrl` and `ogImage` overrides.
-  - Truthful Schema.org JSON-LD (`Organization`, `WebSite`, `Product` with real verified reviews only, `CollectionPage`, `BreadcrumbList`, `FAQPage`) pulling live business settings from Supabase and strictly stripping placeholder strings.
-  - Dynamic `/sitemap.xml`, AI-crawler-aware `/robots.txt`, and live catalog `/llms.txt` & `/llms-full.txt` endpoints.
-- [x] **Part 7 — Official Business Registration & Launch Readiness**:
-  - Verified M.K. Traders credentials (`GSTIN: 09AEOPH3299C2Z8`, `IEC: AEOPH3299C`, `Udyam: UDYAM-UP-63-0020123`, Registered Address in Lalpur Kalan, Tehsil Tanda, Rampur, UP 244927, Phone/WhatsApp `+91 80573 84418`, Email `mktrader8057@gmail.com`) embedded across storefront Footer, About, Contact, Tax Invoices, Schema JSON-LD, `llms.txt`, and migration `0009_official_business_settings.sql`.
+This document records **verified codebase implementation**, **test suites**, and **external credentials/manual verification steps** required before serving live production traffic.
 
 ---
 
-## B. External Credentials & Setup Required Before Production Launch
+## 1. Implemented in Codebase
 
-### 1. Supabase Database Migrations & Super Admin Bootstrap
-- [ ] Run all 9 SQL migrations in exact order in your production Supabase project:
-  1. `supabase/migrations/0001_initial_marketplace_schema.sql`
-  2. `supabase/migrations/0002_row_level_security.sql`
-  3. `supabase/migrations/0003_phase_c_order_idempotency_and_cod.sql`
-  4. `supabase/migrations/0004_phase_d_customer_account_and_bulk_enquiries.sql`
-  5. `supabase/migrations/0005_phase_e_rbac_rls_hardening.sql`
-  6. `supabase/migrations/0006_security_persistence_and_rate_limits.sql`
-  7. `supabase/migrations/0007_admin_analytics_inventory_orders_seo.sql`
-  8. `supabase/migrations/0008_storefront_wishlist_restock_reviews.sql`
-  9. `supabase/migrations/0009_official_business_settings.sql`
-- [ ] Create your owner account via Supabase Auth, enable TOTP MFA on that account, and promote to `super_admin`:
-  ```sql
-  select public.bootstrap_first_super_admin('mktrader8057@gmail.com');
-  ```
-- [ ] Configure **Supabase Auth → URL Configuration** (`Site URL` and Redirect URLs for `/auth/callback`, `/reset-password`, `/verify-email`) and Google OAuth client credentials if using Google Sign-In.
+### Database Migrations (`supabase/migrations/`)
+1. `0001_initial_marketplace_schema.sql` — Core tables, indexes, constraints, triggers.
+2. `0002_row_level_security.sql` — RLS policies and role helper functions (`has_role`, `is_admin`, `is_super_admin`).
+3. `0003_phase_c_order_idempotency_and_cod.sql` — Order idempotency and COD tracking.
+4. `0004_phase_d_customer_account_and_bulk_enquiries.sql` — Customer accounts and trade enquiries.
+5. `0005_phase_e_rbac_rls_hardening.sql` — RBAC and RLS hardening.
+6. `0006_security_persistence_and_rate_limits.sql` — Persisted rate limits, webhook deduplication, sessions, carts.
+7. `0007_admin_analytics_inventory_orders_seo.sql` — Admin analytics, inventory movements, SEO fields.
+8. `0008_storefront_wishlist_restock_reviews.sql` — Wishlists, restock alerts, verified product reviews.
+9. `0009_official_business_settings.sql` — Verified M.K. Traders GSTIN, IEC, Udyam MSME, address, phone `+91 80573 84418`, email `mktrader8057@gmail.com`.
+10. `0010_p0_p1_orders_payments_inventory_images_analytics.sql` — Atomic order creation with advisory-lock idempotency, unified `adjust_inventory_atomic` RPC, payment-based `get_admin_analytics`, payment ledger (`upsert_payment_ledger`), webhook lifecycle (`claim/complete/fail`), and `sync_product_images_atomic`. Explicit `DROP FUNCTION IF EXISTS` statements precede replaced signatures.
+11. `0011_showroom_location_settings.sql` — Adds `showroom_label`, `showroom_latitude` (`28.9055750`), and `showroom_longitude` (`79.0057781`) columns to `public.business_settings`.
 
-### 2. Required Environment Variables & Cloudflare Secrets
-- [ ] **Public Frontend (`NEXT_PUBLIC_*`)**:
-  - `NEXT_PUBLIC_SITE_URL` (e.g. `https://mktraders.in`)
-  - `NEXT_PUBLIC_SUPABASE_URL`
-  - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-  - `NEXT_PUBLIC_R2_PUBLIC_BASE_URL` (e.g. `https://media.mktraders.in`)
-  - `NEXT_PUBLIC_TURNSTILE_SITE_KEY`
-- [ ] **Worker Non-Secret Vars (`wrangler.jsonc` / `wrangler.api.jsonc`)**:
-  - `APP_ENV="production"`
-  - `APP_URL="https://mktraders.in"`
-  - `API_WORKER_URL` (if deploying `mk-traders-api` separately)
-  - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `R2_PUBLIC_BASE_URL`
-  - `PAYMENT_PROVIDER` (`razorpay` / `stripe` / `cashfree`), `RAZORPAY_KEY_ID` (and/or `STRIPE_PUBLISHABLE_KEY`), `EMAIL_FROM`
-- [ ] **Server-Only Worker Secrets (`wrangler secret put ...`)**:
-  - `SESSION_SECRET` (cryptographically random string, min 32 chars)
-  - `SUPABASE_SERVICE_ROLE_KEY`
-  - `TURNSTILE_SECRET_KEY`
-  - `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (and/or Stripe/Cashfree secret & webhook keys)
-  - Optional: `EMAIL_API_KEY` (Resend), `SHIPROCKET_EMAIL`, `SHIPROCKET_PASSWORD`, `CRON_SECRET`
+> Note: There is no standalone `supabase/seed.sql` file; initial catalog definitions live in `src/data/products.ts` and `src/data/categories.ts`.
 
-### 3. Cloudflare R2, Webhooks & Deployment
-- [ ] Provision R2 bucket (`npx wrangler r2 bucket create mk-traders-media`) and attach custom media domain.
-- [ ] Register production webhook URL (`https://<your-domain>/api/payments/webhook/razorpay`) in your payment gateway dashboard.
-- [ ] Deploy storefront (`npm run build && npx opennextjs-cloudflare deploy`) and API Worker (`npx wrangler deploy --config wrangler.api.jsonc --env production`) so the 15-minute reconciliation Cron Trigger is active.
-- [ ] Verify `/api/health` returns `200` with `ready: true`, run a ₹1 live order + refund test, and add your FSSAI license number (for Rice, Honey, Spices) and bank transfer details once ready.
+### Storefront, Admin & Worker Features
+- **Security & Auth**: Persisted rate limiting (`worker/lib/rateLimit.ts`), Turnstile verification on signup/enquiries/guest checkout, Supabase Auth JWT + `public.user_roles` (`admin`/`super_admin`) + AAL2 MFA enforcement (`REQUIRE_ADMIN_MFA`), guest order privacy via SHA-256 hashed access tokens (`POST /api/orders/lookup` and `X-Order-Token` header).
+- **Inventory & Media**: Unified `adjust_inventory_atomic` RPC with `manual_adjustment` / order stock tracking; multi-image persistence via `sync_product_images_atomic`, primary image toggle, last-image guard, and R2 orphaned object deletion (`worker/modules/r2.ts`).
+- **Category Attributes & Units**: `src/config/categoryAttributes.ts` wired across Admin product editor, `ProductDetailPage`, `CartDrawer`/`CartPage`, `CheckoutPage`, `TrackOrderPage`, order confirmation/invoices, and validated server-side in `worker/modules/products.ts`.
+- **Contact & Showroom Consistency**: Single source of truth in `BusinessSettings` defaulting to `+91 80573 84418` (`tel:+918057384418` and `https://wa.me/918057384418` "Chat on WhatsApp" buttons across Contact, Product/Bulk Enquiries, Footer, Policies, Order Emails, `llms.txt`, `llms-full.txt`, and `Organization`/`LocalBusiness` JSON-LD). Showroom map section (`#visit-showroom`) with lazy Google Maps embed (`28.9055750, 79.0057781`), directions link, and `GeoCoordinates` + `hasMap` schema.
+- **Launch Hygiene**:
+  - Demo promo codes (`DEMO10`, `WELCOME5`) are disabled in production unless `ENABLE_DEMO_PROMOS=true` (Worker) and `NEXT_PUBLIC_ENABLE_DEMO_PROMOS=true` (client) are explicitly set.
+  - Direct Bank Transfer option & placeholder bank credentials remain hidden and rejected (`503 BANK_TRANSFER_UNAVAILABLE`) while `BUSINESS_CONFIG.bankTransferPlaceholders` contains `[Insert ...]` strings.
+  - Bracketed `[Insert ...]` strings are filtered from `ProductDetailPage` specification tables and removed from public policy copy.
+  - Manual dispatch tracking in `worker/modules/shipping.ts` persists courier name & tracking numbers without fabricating events.
+
+---
+
+## 2. Payment Provider Code-Trace Status
+
+| Provider | Server Order Creation (`POST /api/payments/create-order`) | Server Verification (`POST /api/payments/verify`) | Webhook Handler (`POST /api/payments/webhook/:provider`) | Client Checkout UI (`src/views/PaymentPage.tsx`) | Live API Test Status |
+|---|---|---|---|---|---|
+| **Razorpay** | Implemented (`https://api.razorpay.com/v1/orders`, Basic Auth, subunit `INR * 100`, `reserveStockForPendingPayment`, `upsertPaymentLedger`) | Implemented (HMAC-SHA256 `orderId\|paymentId` with `RAZORPAY_KEY_SECRET`, commits reservation, updates order & ledger) | Implemented (`x-razorpay-signature` HMAC-SHA256 check with `RAZORPAY_WEBHOOK_SECRET`, amount/currency validation, two-phase webhook claim/complete/fail) | **Implemented** (loads `checkout.razorpay.com/v1/checkout.js`, opens Razorpay Checkout modal, calls `/api/payments/verify`) | **Not run locally** (no live/test Razorpay credentials in sandbox) |
+| **Stripe** | Implemented (`https://api.stripe.com/v1/payment_intents`, INR subunits, `reserveStockForPendingPayment`, `upsertPaymentLedger`) | Implemented (queries Stripe PaymentIntent API, verifies `status === 'succeeded'`, amount, currency) | Implemented (`stripe-signature` timestamp + HMAC-SHA256 verification with `STRIPE_WEBHOOK_SECRET`, two-phase webhook lifecycle) | Partial (`PaymentPage.tsx` does not embed Stripe Elements Card UI; relies on redirect/external completion or verify call) | **Not run locally** (no Stripe keys in sandbox) |
+| **Cashfree** | Implemented (`api.cashfree.com` / `sandbox.cashfree.com`, creates `payment_session_id`) | Implemented (queries Cashfree Orders API, verifies `order_status === 'PAID'`) | Implemented (`x-webhook-signature` + timestamp HMAC-SHA256 verification with `CASHFREE_WEBHOOK_SECRET`) | Partial (`PaymentPage.tsx` does not embed Cashfree JS SDK drop-in modal; relies on verify call) | **Not run locally** (no Cashfree keys in sandbox) |
+
+---
+
+## 3. Automated Checks
+
+- `npm run typecheck` — TypeScript check across Next.js app & Worker.
+- `npm run lint` — ESLint flat config (`eslint-config-next` + `typescript-eslint`).
+- `npm test` — Vitest unit tests (`tests/unit/*.test.{ts,tsx}`).
+- `npm run test:integration` — Postgres/Supabase RPC integration tests (`tests/integration/supabase.test.ts`), gated on `SUPABASE_TEST_URL` and `SUPABASE_TEST_SERVICE_KEY`.
+- `npx playwright test` — Playwright smoke & `@axe-core/playwright` accessibility checks (`tests/e2e/smoke.spec.ts`).
+
+---
+
+## 4. External Setup & Manual Steps Before Live Launch
+
+1. **Apply Migrations 0001–0011** in exact numerical order against the production Supabase Postgres database (verify with `SELECT count(*) FROM pg_proc WHERE proname = 'adjust_inventory_atomic'` returning `1`).
+2. **Bootstrap Super Admin**: Create owner account in Supabase Auth, enable TOTP MFA (AAL2), and run `SELECT public.bootstrap_first_super_admin('mktrader8057@gmail.com');`.
+3. **Configure Production Secrets & Vars** (`wrangler secret put` / Cloudflare dashboard):
+   - `SESSION_SECRET` (min 32 chars), `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
+   - `TURNSTILE_SECRET_KEY`, `NEXT_PUBLIC_TURNSTILE_SITE_KEY`
+   - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (and/or Stripe/Cashfree keys)
+   - `EMAIL_API_KEY`, `EMAIL_FROM`, `CRON_SECRET`
+4. **Provision Cloudflare R2 Bucket** (`mk-traders-media`), custom media domain (`R2_PUBLIC_BASE_URL` / `NEXT_PUBLIC_R2_PUBLIC_BASE_URL`), and register gateway webhook URLs (`https://<domain>/api/payments/webhook/razorpay`).
+5. **Business Credentials When Available**: Populate confirmed FSSAI license number (`credentialsPlaceholders.fssai`) and bank beneficiary details (`bankTransferPlaceholders`) in `src/config/business.ts` if direct bank transfer is desired.
+6. **Live E2E Sanity Check**: Verify `/api/health` returns `200`, run `SUPABASE_TEST_URL` integration suite, and execute a ₹1 Razorpay test transaction + refund.
