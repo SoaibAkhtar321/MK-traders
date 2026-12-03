@@ -8,6 +8,12 @@ export interface WorkerR2ObjectBody {
   writeHttpMetadata(headers: Headers): void;
 }
 
+export interface WorkerR2ListResult {
+  objects: { key: string; size?: number; uploaded?: Date }[];
+  truncated: boolean;
+  cursor?: string;
+}
+
 export interface WorkerR2Bucket {
   get(key: string): Promise<WorkerR2ObjectBody | null>;
   put(
@@ -19,6 +25,7 @@ export interface WorkerR2Bucket {
     },
   ): Promise<unknown>;
   delete(keys: string | string[]): Promise<void>;
+  list?(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<WorkerR2ListResult>;
 }
 
 export type PaymentMethodKey =
@@ -35,6 +42,8 @@ export type FulfillmentStatusValue =
   | 'packed'
   | 'shipped'
   | 'delivered'
+  | 'failed_delivery'
+  | 'returned'
   | 'cancelled';
 
 export type PaymentStatusValue =
@@ -42,7 +51,66 @@ export type PaymentStatusValue =
   | 'sandbox_paid'
   | 'pending'
   | 'failed'
+  | 'abandoned'
+  | 'partially_refunded'
   | 'refunded';
+
+export type PaymentLedgerStatus =
+  | 'initiated'
+  | 'pending'
+  | 'created'
+  | 'authorized'
+  | 'captured'
+  | 'failed'
+  | 'cancelled'
+  | 'refund_initiated'
+  | 'partially_refunded'
+  | 'fully_refunded'
+  | 'refunded';
+
+export type PaymentRefundStatus =
+  | 'none'
+  | 'initiated'
+  | 'partially_refunded'
+  | 'fully_refunded'
+  | 'failed';
+
+export interface PaymentLedgerRecord {
+  id: string;
+  orderId: string | null;
+  orderNumber: string;
+  provider: string;
+  gatewayOrderId: string | null;
+  gatewayPaymentId: string | null;
+  webhookEventId: string | null;
+  amountSubunits: number;
+  currency: string;
+  status: PaymentLedgerStatus;
+  attemptNumber: number;
+  failureCode: string | null;
+  failureReason: string | null;
+  refundedAmountSubunits: number;
+  refundStatus: PaymentRefundStatus;
+  verifiedAt: string | null;
+  capturedAt: string | null;
+  failedAt: string | null;
+  refundedAt: string | null;
+  rawMeta: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WebhookProcessingRecord {
+  provider: string;
+  eventId: string;
+  eventType: string | null;
+  status: 'processing' | 'processed' | 'failed';
+  attemptCount: number;
+  lastError: string | null;
+  startedAt: string;
+  processedAt: string | null;
+  updatedAt: string;
+}
 
 export type EnquiryStatusValue = 'new' | 'contacted' | 'quoted' | 'closed';
 
@@ -106,6 +174,7 @@ export interface PendingPaymentSession {
 export interface IdempotentOrderRecord {
   orderNumber: string;
   orderId?: string | null;
+  requestHash?: string | null;
   guestAccessToken?: string;
   createdAt: number;
 }

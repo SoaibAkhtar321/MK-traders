@@ -2,7 +2,7 @@ import { BUSINESS_CONFIG } from '../../src/config/business';
 import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
 import type { Product, ProductVariant } from '../../src/types/store';
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
-import { assertProductionPersistence } from '../lib/env';
+import { assertProductionPersistence, isProductionEnv } from '../lib/env';
 import {
   buildPaginationMeta,
   isValidEmail,
@@ -14,38 +14,50 @@ import {
 } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
-  findIdempotentOrder,
   isSupabaseConfigured,
+  listPaymentsForOrder,
+  readSupabaseErrorMessage,
   recordAuditLog,
   recordOrderEvent,
   recordStockMovement,
   runtimeState,
-  saveIdempotentOrder,
   supabaseAdminFetch,
+  upsertPaymentLedger,
   upsertRuntimeOrder,
+  withKeyLock,
   type OrderInternalNote,
   type OrderRefundRecord,
+  type StockMovementType,
 } from '../lib/state';
 import { verifyTurnstileToken } from '../lib/turnstile';
-import type { Env, FulfillmentStatusValue, PaymentMethodKey, PaymentStatusValue } from '../types';
+import type {
+  Env,
+  FulfillmentStatusValue,
+  PaymentMethodKey,
+  PaymentStatusValue,
+} from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
 import { sendLowStockAdminNotification, sendOrderNotification } from './notifications';
 import { buildPublicTrackingUrl, detectGatewayConfig, isCodEnabled } from './payments';
 
-const VALID_FULFILLMENT_STATUSES = new Set<FulfillmentStatusValue>([
+export const VALID_FULFILLMENT_STATUSES = new Set<FulfillmentStatusValue>([
   'pending',
   'confirmed',
   'packed',
   'shipped',
   'delivered',
+  'failed_delivery',
+  'returned',
   'cancelled',
 ]);
 
-const VALID_PAYMENT_STATUSES = new Set<PaymentStatusValue>([
+export const VALID_PAYMENT_STATUSES = new Set<PaymentStatusValue>([
   'paid',
   'sandbox_paid',
   'pending',
   'failed',
+  'abandoned',
+  'partially_refunded',
   'refunded',
 ]);
 
@@ -56,10 +68,12 @@ const ONLINE_PAYMENT_METHODS = new Set<PaymentMethodKey>([
   'international_card',
 ]);
 
+const PRE_DISPATCH_STATUSES = new Set<string>(['pending', 'confirmed', 'packed']);
+
 const INDIA_PIN_REGEX = /^[1-9][0-9]{5}$/;
 const INDIA_MOBILE_REGEX = /^[6-9][0-9]{9}$/;
 
-interface VerifiedOrderItem {
+export interface VerifiedOrderItem {
   productId: string;
   productSlug: string;
   productName: string;
@@ -72,6 +86,7 @@ interface VerifiedOrderItem {
   sku: string;
   selectedSize?: string;
   selectedColor?: string;
+  attributesSnapshot?: Record<string, unknown>;
   baseUnitPriceINR: number;
   unitPriceINR: number;
   volumeDiscountPercent: number;
@@ -80,7 +95,7 @@ interface VerifiedOrderItem {
   lineTotalINR: number;
 }
 
-interface ValidatedCustomerAddress {
+export interface ValidatedCustomerAddress {
   fullName: string;
   email: string;
   phone: string;
@@ -99,7 +114,12 @@ interface ValidatedCustomerAddress {
   countryName: string;
 }
 
-function findAuthoritativeProduct(productId: string): Product | null {
+function getStockKey(productId: string, variantId?: string | null): string {
+  const baseVariant = variantId ? variantId.split('__')[0] : '';
+  return baseVariant ? `${productId}::${baseVariant}` : productId;
+}
+
+function findLocalCatalogProduct(productId: string): Product | null {
   const runtimeMatch = runtimeState.products.find(
     (p) => String(p.id) === productId,
   ) as Product | undefined;
@@ -109,8 +129,79 @@ function findAuthoritativeProduct(productId: string): Product | null {
   return PRODUCTS.find((p) => p.id === productId) || null;
 }
 
+async function loadAuthoritativeProducts(
+  env: Env,
+  productIds: string[],
+): Promise<Map<string, Product>> {
+  const uniqueIds = Array.from(new Set(productIds.filter(Boolean)));
+  const result = new Map<string, Product>();
+
+  if (isSupabaseConfigured(env) && uniqueIds.length > 0) {
+    const encodedList = uniqueIds.map((id) => `"${id.replace(/"/g, '')}"`).join(',');
+    const res = await supabaseAdminFetch(
+      env,
+      `products?id=in.(${encodeURIComponent(encodedList)})&select=id,slug,name,category_slug,in_stock,stock_quantity,low_stock_threshold,availability,status,payload`,
+      { method: 'GET' },
+    );
+    if (res && res.ok) {
+      const rows = (await res.json()) as Array<{
+        id: string;
+        in_stock?: boolean;
+        stock_quantity?: number | null;
+        low_stock_threshold?: number | null;
+        availability?: string | null;
+        status?: string | null;
+        payload?: Product;
+      }>;
+      for (const row of rows) {
+        if (row.payload && Array.isArray(row.payload.variants)) {
+          result.set(row.id, {
+            ...row.payload,
+            id: row.id,
+            stockQuantity:
+              row.stock_quantity !== undefined && row.stock_quantity !== null
+                ? Number(row.stock_quantity)
+                : row.payload.stockQuantity,
+            lowStockThreshold:
+              row.low_stock_threshold !== undefined && row.low_stock_threshold !== null
+                ? Number(row.low_stock_threshold)
+                : row.payload.lowStockThreshold,
+            availability: (row.availability || row.payload.availability || 'in_stock') as Product['availability'],
+            status: (row.status || row.payload.status || 'published') as Product['status'],
+          });
+        }
+      }
+    }
+  }
+
+  // Fallback to runtime / bundled catalog for any IDs not yet hydrated in Supabase (dev/test)
+  for (const id of uniqueIds) {
+    if (!result.has(id)) {
+      const local = findLocalCatalogProduct(id);
+      if (local) {
+        const override = runtimeState.inventoryOverrides.get(id);
+        if (override) {
+          result.set(id, {
+            ...local,
+            stockQuantity:
+              typeof override.stockQuantity === 'number'
+                ? (override.stockQuantity as number)
+                : local.stockQuantity,
+            availability: (override.availability as Product['availability']) || local.availability,
+          });
+        } else {
+          result.set(id, local);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
 function findAuthoritativeVariant(product: Product, variantId: string): ProductVariant | null {
-  return product.variants.find((v) => v.id === variantId) || null;
+  const baseId = variantId.split('__')[0];
+  return product.variants.find((v) => v.id === variantId || v.id === baseId) || null;
 }
 
 function normalizePhoneDigits(raw: string): string {
@@ -122,6 +213,21 @@ function normalizePhoneDigits(raw: string): string {
     return digits.slice(1);
   }
   return digits;
+}
+
+export function formatDeliveryAddressString(c: ValidatedCustomerAddress): string {
+  return [
+    c.houseBuilding,
+    c.streetArea,
+    c.landmark ? `Near ${c.landmark}` : '',
+    c.city,
+    c.state,
+    c.postalCode,
+    c.countryName,
+  ]
+    .filter(Boolean)
+    .join(', ')
+    .slice(0, 600);
 }
 
 function validateCustomerAddress(
@@ -254,14 +360,15 @@ function validateCustomerAddress(
   };
 }
 
-function validateAndPriceOrderItems(
+async function validateAndPriceOrderItems(
+  env: Env,
   rawItems: unknown[],
   options: {
     shippingMethod: string;
     countryCode: string;
     promoCode?: string;
   },
-):
+): Promise<
   | {
       ok: true;
       items: VerifiedOrderItem[];
@@ -276,7 +383,8 @@ function validateAndPriceOrderItems(
       taxINR: number;
       totalINR: number;
     }
-  | { ok: false; status: number; code: string; message: string } {
+  | { ok: false; status: number; code: string; message: string }
+> {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     return {
       ok: false,
@@ -293,6 +401,11 @@ function validateAndPriceOrderItems(
       message: 'An order cannot exceed 100 distinct line items.',
     };
   }
+
+  const productIds = rawItems
+    .map((r) => (r && typeof r === 'object' ? String((r as Record<string, unknown>).productId || '').trim() : ''))
+    .filter(Boolean);
+  const productMap = await loadAuthoritativeProducts(env, productIds);
 
   const verifiedItems: VerifiedOrderItem[] = [];
   let subtotalINR = 0;
@@ -322,7 +435,7 @@ function validateAndPriceOrderItems(
       };
     }
 
-    const catalogProduct = findAuthoritativeProduct(productId);
+    const catalogProduct = productMap.get(productId);
     if (!catalogProduct) {
       return {
         ok: false,
@@ -344,8 +457,7 @@ function validateAndPriceOrderItems(
       };
     }
 
-    const baseVariantId = variantId.split('__')[0];
-    const catalogVariant = findAuthoritativeVariant(catalogProduct, baseVariantId);
+    const catalogVariant = findAuthoritativeVariant(catalogProduct, variantId);
     if (!catalogVariant) {
       return {
         ok: false,
@@ -379,12 +491,12 @@ function validateAndPriceOrderItems(
 
     if (
       typeof catalogProduct.stockQuantity === 'number' &&
-      catalogProduct.stockQuantity > 0 &&
+      catalogProduct.stockQuantity >= 0 &&
       qty > catalogProduct.stockQuantity
     ) {
       return {
         ok: false,
-        status: 400,
+        status: 409,
         code: 'INSUFFICIENT_STOCK',
         message: `Only ${catalogProduct.stockQuantity} unit(s) of "${catalogProduct.name}" are available.`,
       };
@@ -397,6 +509,35 @@ function validateAndPriceOrderItems(
     subtotalINR += lineTotalINR;
     volumeSavingsINR += Math.max(0, (catalogVariant.priceINR - unitPriceINR) * qty);
 
+    const selectedSize =
+      typeof item.selectedSize === 'string' && item.selectedSize.trim()
+        ? item.selectedSize.trim().slice(0, 40)
+        : undefined;
+    const selectedColor =
+      typeof item.selectedColor === 'string' && item.selectedColor.trim()
+        ? item.selectedColor.trim().slice(0, 40)
+        : undefined;
+
+    const rawAttrs =
+      item.attributesSnapshot && typeof item.attributesSnapshot === 'object'
+        ? (item.attributesSnapshot as Record<string, unknown>)
+        : {};
+    const productCategoryAttrs =
+      (catalogProduct as unknown as { categoryAttributes?: Record<string, unknown> })
+        .categoryAttributes || {};
+    const variantAttrs =
+      (catalogVariant as unknown as { attributes?: Record<string, unknown> }).attributes || {};
+    const attributesSnapshot: Record<string, unknown> = {
+      ...productCategoryAttrs,
+      ...variantAttrs,
+      ...rawAttrs,
+      categorySlug: catalogProduct.category,
+      weightOrSize: catalogVariant.weightOrSize || undefined,
+      sellingUnit: catalogVariant.sellingUnit,
+      ...(selectedSize ? { size: selectedSize } : {}),
+      ...(selectedColor ? { color: selectedColor } : {}),
+    };
+
     verifiedItems.push({
       productId: catalogProduct.id,
       productSlug: catalogProduct.slug,
@@ -408,14 +549,9 @@ function validateAndPriceOrderItems(
       variantLabel: catalogVariant.label,
       sellingUnit: catalogVariant.sellingUnit,
       sku: catalogVariant.sku,
-      selectedSize:
-        typeof item.selectedSize === 'string' && item.selectedSize.trim()
-          ? item.selectedSize.trim().slice(0, 40)
-          : undefined,
-      selectedColor:
-        typeof item.selectedColor === 'string' && item.selectedColor.trim()
-          ? item.selectedColor.trim().slice(0, 40)
-          : undefined,
+      selectedSize,
+      selectedColor,
+      attributesSnapshot,
       baseUnitPriceINR: catalogVariant.priceINR,
       unitPriceINR,
       volumeDiscountPercent: volDiscount,
@@ -487,87 +623,592 @@ function generateUniqueOrderNumber(): string {
   return `MKT-${year}-${randomHex(4).toUpperCase()}`;
 }
 
-async function persistOrderAtomically(
+async function computeOrderRequestHash(input: {
+  items: { productId: string; variantId: string; quantity: number; selectedSize?: string; selectedColor?: string }[];
+  customer: { fullName: string; phone: string; email?: string; postalCode: string; countryCode: string };
+  paymentMethod: string;
+  shippingMethod: string;
+  promoCode?: string | null;
+}): Promise<string> {
+  const canonical = {
+    items: [...input.items]
+      .map((i) => ({
+        p: i.productId,
+        v: i.variantId,
+        q: i.quantity,
+        s: i.selectedSize || '',
+        c: i.selectedColor || '',
+      }))
+      .sort((a, b) => `${a.p}:${a.v}:${a.s}:${a.c}`.localeCompare(`${b.p}:${b.v}:${b.s}:${b.c}`)),
+    customer: {
+      n: input.customer.fullName.toLowerCase(),
+      p: input.customer.phone,
+      e: (input.customer.email || '').toLowerCase(),
+      z: input.customer.postalCode,
+      cc: input.customer.countryCode,
+    },
+    pm: input.paymentMethod,
+    sm: input.shippingMethod,
+    pc: input.promoCode || '',
+  };
+  return sha256Hex(JSON.stringify(canonical));
+}
+
+export interface AuthoritativeOrderResult {
+  ok: boolean;
+  statusCode?: number;
+  code?: string;
+  error?: string;
+  orderId?: string | null;
+  orderNumber?: string;
+  wasDuplicate?: boolean;
+  conflict?: boolean;
+  order?: Record<string, unknown>;
+}
+
+/**
+ * Local atomic inventory deduction helper (dev/test mode when Supabase is not configured).
+ * Runs inside an exclusive inventory lock to enforce identical overselling prevention
+ * as PostgreSQL `FOR UPDATE` row locks.
+ */
+async function deductLocalInventoryAtomically(
   env: Env,
-  order: Record<string, unknown>,
   items: VerifiedOrderItem[],
-  customer: ValidatedCustomerAddress,
-  idempotencyKey?: string,
-): Promise<void> {
-  if (!isSupabaseConfigured(env)) return;
-
-  // Prefer transactional PostgreSQL RPC that inserts orders + order_items atomically
-  const rpcRes = await supabaseAdminFetch(env, 'rpc/create_order_atomic', {
-    method: 'POST',
-    body: JSON.stringify({
-      p_order_number: order.orderNumber,
-      p_idempotency_key: idempotencyKey || null,
-      p_user_id: order.userId || null,
-      p_is_guest: order.isGuestOrder !== false,
-      p_guest_access_token_hash: order.guestAccessTokenHash || null,
-      p_status: order.status || 'order_placed',
-      p_fulfillment_status: order.fulfillmentStatus || 'pending',
-      p_payment_status: order.paymentStatus || 'pending',
-      p_payment_provider: order.paymentProvider || 'cod',
-      p_payment_method: order.paymentMethod || 'cod',
-      p_payment_label: order.paymentLabel || '',
-      p_currency: order.currency || 'INR',
-      p_subtotal_inr: Number(order.subtotalINR) || 0,
-      p_discount_inr: Number(order.discountINR) || 0,
-      p_shipping_inr: order.shippingINR === null ? null : Number(order.shippingINR) || 0,
-      p_tax_inr: Number(order.taxINR) || 0,
-      p_total_inr: Number(order.totalINR) || 0,
-      p_customer_name: customer.fullName,
-      p_customer_email: customer.email || '',
-      p_customer_phone: customer.phone,
-      p_shipping_address: customer,
-      p_payload: order,
-      p_items: items.map((item) => ({
-        product_id: item.productId,
-        variant_id: item.variantId,
-        sku: item.sku,
-        product_name: item.productName,
-        variant_label: item.variantLabel,
-        selected_size: item.selectedSize || null,
-        selected_color: item.selectedColor || null,
-        unit_price_inr: item.unitPriceINR,
-        quantity: item.quantity,
-        line_total_inr: item.lineTotalINR,
-      })),
-    }),
-  });
-
-  if (rpcRes && rpcRes.ok) {
-    return;
+  orderNumber: string,
+  actor?: { id?: string | null; role?: string },
+): Promise<{ ok: true } | { ok: false; message: string }> {
+  const grouped = new Map<
+    string,
+    { productId: string; variantId: string | null; sku: string | null; productName: string; qty: number }
+  >();
+  for (const item of items) {
+    const baseVariantId = item.variantId ? item.variantId.split('__')[0] : null;
+    const key = getStockKey(item.productId, baseVariantId);
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.qty += item.quantity;
+    } else {
+      grouped.set(key, {
+        productId: item.productId,
+        variantId: baseVariantId,
+        sku: item.sku || null,
+        productName: item.productName,
+        qty: item.quantity,
+      });
+    }
   }
 
-  // Fallback to direct orders table upsert if migration 0003 RPC hasn't been applied yet
-  await supabaseAdminFetch(env, 'orders', {
-    method: 'POST',
-    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body: JSON.stringify({
-      order_number: order.orderNumber,
-      guest_access_token_hash: order.guestAccessTokenHash || null,
-      status: order.status || 'order_placed',
-      fulfillment_status: order.fulfillmentStatus || 'pending',
-      payment_status: order.paymentStatus || 'pending',
-      payment_provider: order.paymentProvider || 'cod',
-      total_inr: Number(order.totalINR) || 0,
-      payload: order,
-      updated_at: String(order.updatedAt || new Date().toISOString()),
-    }),
+  const entries = Array.from(grouped.values()).sort((a, b) =>
+    `${a.productId}:${a.variantId || ''}`.localeCompare(`${b.productId}:${b.variantId || ''}`),
+  );
+
+  // Release expired local reservations before checking free stock
+  const nowMs = Date.now();
+  for (const res of runtimeState.stockReservations.values()) {
+    if (res.status === 'reserved' && res.expiresAt < nowMs) {
+      res.status = 'expired';
+      for (const rItem of res.items) {
+        const k = getStockKey(rItem.productId, rItem.variantId);
+        const bucket = runtimeState.stockLedger.get(k);
+        if (bucket) {
+          bucket.reserved = Math.max(0, bucket.reserved - rItem.quantity);
+        }
+        const prodBucket = runtimeState.stockLedger.get(rItem.productId);
+        if (prodBucket && k !== rItem.productId) {
+          prodBucket.reserved = Math.max(0, prodBucket.reserved - rItem.quantity);
+        }
+      }
+    }
+  }
+
+  // First pass: validate ALL items have sufficient free stock (available - reserved >= qty)
+  const resolvedLevels: Array<{
+    entry: (typeof entries)[number];
+    stockKey: string;
+    available: number;
+    reserved: number;
+    tracked: boolean;
+  }> = [];
+
+  for (const entry of entries) {
+    const prod = findLocalCatalogProduct(entry.productId);
+    const override = runtimeState.inventoryOverrides.get(entry.productId);
+    const variantKey = entry.variantId ? getStockKey(entry.productId, entry.variantId) : entry.productId;
+    const variantBucket = runtimeState.stockLedger.get(variantKey);
+    const prodBucket = runtimeState.stockLedger.get(entry.productId);
+
+    let available: number | null = null;
+    let reserved = 0;
+    let stockKey = entry.productId;
+
+    if (variantBucket) {
+      available = variantBucket.available;
+      reserved = variantBucket.reserved;
+      stockKey = variantKey;
+    } else if (prodBucket) {
+      available = prodBucket.available;
+      reserved = prodBucket.reserved;
+      stockKey = entry.productId;
+    } else if (typeof override?.stockQuantity === 'number') {
+      available = override.stockQuantity as number;
+      stockKey = entry.productId;
+    } else if (typeof prod?.stockQuantity === 'number') {
+      available = prod.stockQuantity;
+      stockKey = entry.productId;
+    }
+
+    if (available !== null) {
+      const free = available - reserved;
+      if (free < entry.qty) {
+        return {
+          ok: false,
+          message: `Only ${Math.max(0, free)} unit(s) of "${entry.productName}" are currently available.`,
+        };
+      }
+      resolvedLevels.push({ entry, stockKey, available, reserved, tracked: true });
+    } else {
+      resolvedLevels.push({ entry, stockKey, available: 0, reserved: 0, tracked: false });
+    }
+  }
+
+  // Second pass: commit deductions atomically
+  for (const level of resolvedLevels) {
+    if (!level.tracked) continue;
+    const { entry, stockKey, available } = level;
+    const nextQty = available - entry.qty;
+    const existingBucket = runtimeState.stockLedger.get(stockKey) || {
+      available,
+      reserved: level.reserved,
+      sold: 0,
+      received: 0,
+      damaged: 0,
+      returned: 0,
+    };
+    existingBucket.available = nextQty;
+    existingBucket.sold += entry.qty;
+    runtimeState.stockLedger.set(stockKey, existingBucket);
+
+    // Keep product-level override aligned when adjusting product-level or recomputing variant sum
+    if (stockKey === entry.productId) {
+      const prevOverride = runtimeState.inventoryOverrides.get(entry.productId);
+      const prod = findLocalCatalogProduct(entry.productId);
+      runtimeState.inventoryOverrides.set(entry.productId, {
+        ...(prevOverride || {}),
+        productId: entry.productId,
+        stockQuantity: nextQty,
+        lowStockThreshold: Number(prevOverride?.lowStockThreshold ?? prod?.lowStockThreshold ?? 10),
+        availability: nextQty === 0 ? 'out_of_stock' : 'in_stock',
+        updatedAt: new Date().toISOString(),
+      });
+    } else {
+      // Recompute product total from tracked variant buckets without overwriting sibling variants
+      let totalVariantAvail = 0;
+      const prefix = `${entry.productId}::`;
+      for (const [k, b] of runtimeState.stockLedger.entries()) {
+        if (k.startsWith(prefix)) totalVariantAvail += b.available;
+      }
+      const prevOverride = runtimeState.inventoryOverrides.get(entry.productId);
+      const prod = findLocalCatalogProduct(entry.productId);
+      runtimeState.inventoryOverrides.set(entry.productId, {
+        ...(prevOverride || {}),
+        productId: entry.productId,
+        stockQuantity: totalVariantAvail,
+        lowStockThreshold: Number(prevOverride?.lowStockThreshold ?? prod?.lowStockThreshold ?? 10),
+        availability: totalVariantAvail === 0 ? 'out_of_stock' : 'in_stock',
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    await recordStockMovement(env, {
+      productId: entry.productId,
+      variantId: entry.variantId,
+      sku: entry.sku,
+      delta: -entry.qty,
+      previousQty: available,
+      newQty: nextQty,
+      movementType: 'sale',
+      reason: 'Order placed — atomic inventory deduction',
+      referenceId: orderNumber,
+      actorUserId: actor?.id || null,
+      actorRole: actor?.role || 'system',
+    });
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Single authoritative order creation path used by BOTH:
+ *   - POST /api/orders (COD & Bank Transfer)
+ *   - POST /api/payments/verify & Payment Webhooks (Razorpay / Stripe / Cashfree)
+ *
+ * Guarantees:
+ *   - Exact parameter alignment with SQL `public.create_order_atomic` (Migration 0010)
+ *   - Atomic persistence of `orders` + `order_items` + `idempotent_orders`
+ *   - Atomic inventory deduction for COD/bank_transfer (`inventoryMode: 'deduct'`)
+ *   - Never writes nonexistent columns (no `status` column on `public.orders`)
+ *   - Never silently ignores Supabase errors or returns false 201 Created
+ */
+export async function createAuthoritativeOrder(
+  env: Env,
+  params: {
+    order: Record<string, unknown>;
+    items: Array<Record<string, unknown>>;
+    customer: {
+      fullName?: string;
+      email?: string;
+      phone?: string;
+      companyName?: string;
+      gstOrTaxId?: string;
+      deliveryInstructions?: string;
+      houseBuilding?: string;
+      streetArea?: string;
+      landmark?: string;
+      city?: string;
+      state?: string;
+      postalCode?: string;
+      countryName?: string;
+    };
+    idempotencyKey?: string | null;
+    requestHash?: string | null;
+    inventoryMode: 'deduct' | 'none';
+    guestAccessToken?: string;
+  },
+): Promise<AuthoritativeOrderResult> {
+  const order = params.order;
+  const orderNumber = String(order.orderNumber || '');
+  const idempotencyKey = params.idempotencyKey?.trim() || null;
+  const requestHash = params.requestHash?.trim() || null;
+  const customer = params.customer || {};
+
+  const deliveryAddress =
+    [
+      customer.houseBuilding,
+      customer.streetArea,
+      customer.landmark ? `Near ${customer.landmark}` : '',
+      customer.city,
+      customer.state,
+      customer.postalCode,
+      customer.countryName,
+    ]
+      .filter(Boolean)
+      .join(', ')
+      .slice(0, 600) || 'Address on file';
+
+  const normalizedItems = params.items.map((item) => {
+    const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
+    const unitPrice = Math.max(0, Math.round(Number(item.unitPriceINR ?? item.unit_price_inr) || 0));
+    const lineTotal = Math.max(
+      0,
+      Math.round(Number(item.lineTotalINR ?? item.line_total_inr) || unitPrice * qty),
+    );
+    return {
+      productId: String(item.productId || item.product_id || 'unknown'),
+      variantId: String(item.variantId || item.variant_id || 'default'),
+      sku: item.sku ? String(item.sku) : null,
+      productName: String(item.productName || item.product_name || 'Product'),
+      variantLabel: String(item.variantLabel || item.variant_label || 'Standard'),
+      sellingUnit: String(item.sellingUnit || item.selling_unit || 'per piece'),
+      selectedSize: item.selectedSize ? String(item.selectedSize) : null,
+      selectedColor: item.selectedColor ? String(item.selectedColor) : null,
+      quantity: qty,
+      unitPriceINR: unitPrice,
+      lineTotalINR: lineTotal,
+      attributesSnapshot:
+        item.attributesSnapshot && typeof item.attributesSnapshot === 'object'
+          ? (item.attributesSnapshot as Record<string, unknown>)
+          : {},
+    };
+  });
+
+  if (isSupabaseConfigured(env)) {
+    const isUuid =
+      typeof order.userId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(order.userId);
+
+    const rpcRes = await supabaseAdminFetch(env, 'rpc/create_order_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_idempotency_key: idempotencyKey,
+        p_request_hash: requestHash,
+        p_order_number: orderNumber,
+        p_user_id: isUuid ? order.userId : null,
+        p_customer_name: String(customer.fullName || 'Customer'),
+        p_customer_email: customer.email ? String(customer.email) : null,
+        p_customer_phone: String(customer.phone || 'N/A'),
+        p_company_name: customer.companyName ? String(customer.companyName) : null,
+        p_gstin: customer.gstOrTaxId ? String(customer.gstOrTaxId) : null,
+        p_delivery_address: deliveryAddress,
+        p_delivery_instructions: customer.deliveryInstructions
+          ? String(customer.deliveryInstructions)
+          : null,
+        p_payment_method: String(order.paymentMethod || 'cod'),
+        p_payment_provider: order.paymentProvider ? String(order.paymentProvider) : null,
+        p_payment_status: String(order.paymentStatus || 'pending'),
+        p_fulfillment_status: String(order.fulfillmentStatus || 'pending'),
+        p_shipping_method: order.shippingMethod ? String(order.shippingMethod) : null,
+        p_shipping_label: order.shippingLabel ? String(order.shippingLabel) : null,
+        p_promo_code: order.promoCode ? String(order.promoCode) : null,
+        p_subtotal_inr: Math.max(0, Math.round(Number(order.subtotalINR) || 0)),
+        p_discount_inr: Math.max(0, Math.round(Number(order.discountINR) || 0)),
+        p_shipping_inr: Math.max(0, Math.round(Number(order.shippingINR) || 0)),
+        p_total_inr: Math.max(0, Math.round(Number(order.totalINR) || 0)),
+        p_gateway_order_id: order.gatewayOrderId ? String(order.gatewayOrderId) : null,
+        p_gateway_payment_id: order.gatewayPaymentId ? String(order.gatewayPaymentId) : null,
+        p_transaction_ref: order.transactionRef ? String(order.transactionRef) : null,
+        p_guest_access_token_hash: order.guestAccessTokenHash
+          ? String(order.guestAccessTokenHash)
+          : null,
+        p_payload: order,
+        p_items: normalizedItems,
+        p_inventory_mode: params.inventoryMode,
+      }),
+    });
+
+    if (!rpcRes || !rpcRes.ok) {
+      const errMsg = await readSupabaseErrorMessage(rpcRes, 'Order persistence failed');
+      if (errMsg.includes('INSUFFICIENT_STOCK')) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'INSUFFICIENT_STOCK',
+          error: 'One or more items in your order no longer have enough available stock.',
+        };
+      }
+      if (errMsg.includes('PRODUCT_NOT_FOUND')) {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'PRODUCT_NOT_FOUND',
+          error: 'One or more products in your order could not be found.',
+        };
+      }
+      return {
+        ok: false,
+        statusCode: 503,
+        code: 'ORDER_PERSISTENCE_FAILED',
+        error: errMsg,
+      };
+    }
+
+    const rows = (await rpcRes.json().catch(() => [])) as Array<{
+      order_id?: string;
+      order_number?: string;
+      was_duplicate?: boolean;
+      conflict?: boolean;
+    }>;
+    const row = Array.isArray(rows) ? rows[0] : rows;
+
+    if (!row || !row.order_number) {
+      return {
+        ok: false,
+        statusCode: 503,
+        code: 'ORDER_PERSISTENCE_FAILED',
+        error: 'Database did not confirm order creation.',
+      };
+    }
+
+    if (row.conflict) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'IDEMPOTENCY_KEY_CONFLICT',
+        conflict: true,
+        error:
+          'This Idempotency-Key was already used with a different order payload. Generate a new key for a new order.',
+      };
+    }
+
+    if (row.was_duplicate) {
+      const existing = await findOrderByNumber(env, row.order_number);
+      return {
+        ok: true,
+        orderId: row.order_id || null,
+        orderNumber: row.order_number,
+        wasDuplicate: true,
+        order: existing || { ...order, id: row.order_id, orderNumber: row.order_number },
+      };
+    }
+
+    const persistedOrder = { ...order, id: row.order_id || null, orderNumber: row.order_number };
+    upsertRuntimeOrder(persistedOrder);
+    if (idempotencyKey && params.guestAccessToken) {
+      runtimeState.idempotentOrders.set(idempotencyKey, {
+        orderNumber: row.order_number,
+        orderId: row.order_id || null,
+        requestHash,
+        guestAccessToken: params.guestAccessToken,
+        createdAt: Date.now(),
+      });
+    }
+
+    return {
+      ok: true,
+      orderId: row.order_id || null,
+      orderNumber: row.order_number,
+      wasDuplicate: false,
+      order: persistedOrder,
+    };
+  }
+
+  if (isProductionEnv(env)) {
+    return {
+      ok: false,
+      statusCode: 503,
+      code: 'PERSISTENCE_UNAVAILABLE',
+      error: 'Database persistence is required to create orders in production.',
+    };
+  }
+
+  // Local dev / automated test transactional lock path
+  const lockKey = idempotencyKey ? `order_idem:${idempotencyKey}` : `order_write:global`;
+  return withKeyLock(lockKey, async () => {
+    if (idempotencyKey) {
+      const existingIdemp = runtimeState.idempotentOrders.get(idempotencyKey);
+      if (existingIdemp) {
+        if (requestHash && existingIdemp.requestHash && existingIdemp.requestHash !== requestHash) {
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            conflict: true,
+            error:
+              'This Idempotency-Key was already used with a different order payload. Generate a new key for a new order.',
+          };
+        }
+        const existingOrder = runtimeState.orders.find(
+          (o) => String(o.orderNumber) === existingIdemp.orderNumber,
+        );
+        return {
+          ok: true,
+          orderId: existingIdemp.orderId || null,
+          orderNumber: existingIdemp.orderNumber,
+          wasDuplicate: true,
+          order: existingOrder || order,
+        };
+      }
+    }
+
+    const existingByNumber = runtimeState.orders.find((o) => String(o.orderNumber) === orderNumber);
+    if (existingByNumber) {
+      return {
+        ok: true,
+        orderId: (existingByNumber.id as string) || null,
+        orderNumber,
+        wasDuplicate: true,
+        order: existingByNumber,
+      };
+    }
+
+    if (params.inventoryMode === 'deduct') {
+      const stockResult = await withKeyLock('inventory:global', async () =>
+        deductLocalInventoryAtomically(env, params.items as unknown as VerifiedOrderItem[], orderNumber, {
+          id: order.userId ? String(order.userId) : null,
+          role: order.userId ? 'customer' : 'system',
+        }),
+      );
+      if (!stockResult.ok) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'INSUFFICIENT_STOCK',
+          error: stockResult.message,
+        };
+      }
+    }
+
+    const localId = `ord_${Date.now()}_${randomHex(4)}`;
+    const persistedOrder = { ...order, id: localId, requestHash };
+    upsertRuntimeOrder(persistedOrder);
+    runtimeState.orderItems.set(orderNumber, normalizedItems);
+
+    if (idempotencyKey) {
+      runtimeState.idempotentOrders.set(idempotencyKey, {
+        orderNumber,
+        orderId: localId,
+        requestHash,
+        guestAccessToken: params.guestAccessToken,
+        createdAt: Date.now(),
+      });
+    }
+
+    return {
+      ok: true,
+      orderId: localId,
+      orderNumber,
+      wasDuplicate: false,
+      order: persistedOrder,
+    };
   });
 }
 
-async function applyOrderStockDelta(
+/**
+ * Authoritative PATCH update of an existing order in `public.orders`.
+ * Writes ONLY real columns (never nonexistent `status` column!) and checks `res.ok`.
+ */
+export async function updateAuthoritativeOrder(
+  env: Env,
+  order: Record<string, unknown>,
+): Promise<{ ok: boolean; error?: string }> {
+  const orderNumber = String(order.orderNumber || '').trim();
+  if (!orderNumber) return { ok: false, error: 'Missing orderNumber' };
+
+  const nowIso = String(order.updatedAt || new Date().toISOString());
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      `orders?order_number=eq.${encodeURIComponent(orderNumber)}`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          fulfillment_status: String(order.fulfillmentStatus || 'pending'),
+          payment_status: String(order.paymentStatus || 'pending'),
+          payment_provider: order.paymentProvider ? String(order.paymentProvider) : null,
+          gateway_order_id: order.gatewayOrderId ? String(order.gatewayOrderId) : null,
+          gateway_payment_id: order.gatewayPaymentId ? String(order.gatewayPaymentId) : null,
+          transaction_ref: order.transactionRef ? String(order.transactionRef) : null,
+          courier_name: order.courierName ? String(order.courierName) : null,
+          tracking_number: order.trackingNumber ? String(order.trackingNumber) : null,
+          fulfillment_notes: order.fulfillmentNotes ? String(order.fulfillmentNotes) : null,
+          refunded_inr: Math.max(0, Math.round(Number(order.refundedINR) || 0)),
+          payload: order,
+          updated_at: nowIso,
+        }),
+      },
+    );
+
+    if (!res || !res.ok) {
+      const errMsg = await readSupabaseErrorMessage(res, 'Failed to update order');
+      return { ok: false, error: errMsg };
+    }
+
+    upsertRuntimeOrder(order);
+    return { ok: true };
+  }
+
+  if (isProductionEnv(env)) {
+    return { ok: false, error: 'Database persistence is required in production.' };
+  }
+
+  upsertRuntimeOrder(order);
+  return { ok: true };
+}
+
+export async function applyOrderStockDelta(
   env: Env,
   rawItems: unknown,
   direction: -1 | 1,
   reason: string,
   orderNumber: string,
   actor?: { id?: string | null; role?: string },
-): Promise<void> {
-  if (!Array.isArray(rawItems) || rawItems.length === 0) return;
+  movementType?: StockMovementType,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return { ok: true };
+
+  const resolvedMovementType: StockMovementType =
+    movementType || (direction === -1 ? 'sale' : 'restock');
 
   const isUuid =
     typeof actor?.id === 'string' &&
@@ -577,7 +1218,8 @@ async function applyOrderStockDelta(
     if (!rawItem || typeof rawItem !== 'object') continue;
     const item = rawItem as Record<string, unknown>;
     const productId = typeof item.productId === 'string' ? item.productId.trim() : '';
-    const variantId = typeof item.variantId === 'string' ? item.variantId.trim() : null;
+    const rawVariantId = typeof item.variantId === 'string' ? item.variantId.trim() : null;
+    const variantId = rawVariantId ? rawVariantId.split('__')[0] : null;
     const sku = typeof item.sku === 'string' ? item.sku.trim() : null;
     const productName = typeof item.productName === 'string' ? item.productName : productId;
     const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
@@ -597,64 +1239,90 @@ async function applyOrderStockDelta(
           p_reference_id: orderNumber,
           p_actor_user_id: isUuid ? actor?.id : null,
           p_actor_role: actor?.role || 'system',
+          p_movement_type: resolvedMovementType,
         }),
       });
-      if (rpcRes && rpcRes.ok) {
-        const rows = (await rpcRes.json()) as Array<{
-          ok?: boolean;
-          new_qty?: number | null;
-          low_stock_threshold?: number;
-          crossed_low_stock?: boolean;
-        }>;
-        const res = rows[0];
-        if (direction === -1 && res?.ok && res.crossed_low_stock && typeof res.new_qty === 'number') {
-          const salesEmail =
-            typeof runtimeState.businessSettings?.salesEmail === 'string'
-              ? runtimeState.businessSettings.salesEmail
-              : BUSINESS_CONFIG.emailPlaceholder;
-          if (salesEmail && !salesEmail.includes('example.com')) {
-            await sendLowStockAdminNotification(env, salesEmail, {
-              productId,
-              productName,
-              sku,
-              newQuantity: res.new_qty,
-              threshold: res.low_stock_threshold ?? 10,
-              reason: `${reason} (${orderNumber})`,
-            });
-          }
+      if (!rpcRes || !rpcRes.ok) {
+        const errMsg = await readSupabaseErrorMessage(rpcRes, 'Inventory adjustment failed');
+        return { ok: false, error: errMsg };
+      }
+
+      const rows = (await rpcRes.json().catch(() => [])) as Array<{
+        new_qty?: number | null;
+      }>;
+      const resRow = Array.isArray(rows) ? rows[0] : rows;
+      if (direction === -1 && typeof resRow?.new_qty === 'number' && resRow.new_qty <= 10) {
+        const salesEmail =
+          typeof runtimeState.businessSettings?.salesEmail === 'string'
+            ? runtimeState.businessSettings.salesEmail
+            : BUSINESS_CONFIG.emailPlaceholder;
+        if (salesEmail && !salesEmail.includes('example.com')) {
+          await sendLowStockAdminNotification(env, salesEmail, {
+            productId,
+            productName,
+            sku,
+            newQuantity: resRow.new_qty,
+            threshold: 10,
+            reason: `${reason} (${orderNumber})`,
+          });
         }
       }
       continue;
     }
 
-    // Local development fallback
-    const prod = findAuthoritativeProduct(productId);
+    // Local development / test fallback (isolated variant vs product tracking)
+    const prod = findLocalCatalogProduct(productId);
+    const variantKey = variantId ? getStockKey(productId, variantId) : productId;
+    const hasVariantBucket = Boolean(variantId && runtimeState.stockLedger.has(variantKey));
+    const stockKey = hasVariantBucket ? variantKey : productId;
+
+    const prevBucket = runtimeState.stockLedger.get(stockKey);
     const prevOverride = runtimeState.inventoryOverrides.get(productId);
-    const prevQty =
-      typeof prevOverride?.stockQuantity === 'number'
-        ? (prevOverride.stockQuantity as number)
-        : typeof prod?.stockQuantity === 'number'
-        ? prod.stockQuantity
-        : null;
+    const prevQty = prevBucket
+      ? prevBucket.available
+      : typeof prevOverride?.stockQuantity === 'number'
+      ? (prevOverride.stockQuantity as number)
+      : typeof prod?.stockQuantity === 'number'
+      ? prod.stockQuantity
+      : null;
 
     if (prevQty !== null) {
-      const nextQty = Math.max(0, prevQty + delta);
-      const threshold = Number(prevOverride?.lowStockThreshold ?? prod?.lowStockThreshold ?? 10);
-      const availability =
-        nextQty === 0
-          ? 'out_of_stock'
-          : (prevOverride?.availability ?? prod?.availability) === 'out_of_stock' && nextQty > 0
-          ? 'in_stock'
-          : String(prevOverride?.availability ?? prod?.availability ?? 'in_stock');
+      const nextQty = prevQty + delta;
+      if (nextQty < 0) {
+        return {
+          ok: false,
+          error: `Insufficient stock for ${productName} (available: ${prevQty}).`,
+        };
+      }
+      const bucket = prevBucket || {
+        available: prevQty,
+        reserved: 0,
+        sold: 0,
+        received: 0,
+        damaged: 0,
+        returned: 0,
+      };
+      bucket.available = nextQty;
+      if (resolvedMovementType === 'sale' && delta < 0) bucket.sold += Math.abs(delta);
+      if ((resolvedMovementType === 'restock' || resolvedMovementType === 'received') && delta > 0) {
+        bucket.received += delta;
+      }
+      if (resolvedMovementType === 'return_restocked' && delta > 0) {
+        bucket.returned += delta;
+      }
+      runtimeState.stockLedger.set(stockKey, bucket);
 
-      runtimeState.inventoryOverrides.set(productId, {
-        ...(prevOverride || {}),
-        productId,
-        stockQuantity: nextQty,
-        lowStockThreshold: threshold,
-        availability,
-        updatedAt: new Date().toISOString(),
-      });
+      if (stockKey === productId) {
+        const threshold = Number(prevOverride?.lowStockThreshold ?? prod?.lowStockThreshold ?? 10);
+        runtimeState.inventoryOverrides.set(productId, {
+          ...(prevOverride || {}),
+          productId,
+          stockQuantity: nextQty,
+          lowStockThreshold: threshold,
+          availability: nextQty === 0 ? 'out_of_stock' : 'in_stock',
+          updatedAt: new Date().toISOString(),
+        });
+      }
 
       await recordStockMovement(env, {
         productId,
@@ -663,6 +1331,7 @@ async function applyOrderStockDelta(
         delta,
         previousQty: prevQty,
         newQty: nextQty,
+        movementType: resolvedMovementType,
         reason,
         referenceId: orderNumber,
         actorUserId: actor?.id || null,
@@ -670,27 +1339,11 @@ async function applyOrderStockDelta(
       });
     }
   }
+
+  return { ok: true };
 }
 
-async function syncOrderToSupabase(env: Env, order: Record<string, unknown>): Promise<void> {
-  await supabaseAdminFetch(env, 'orders', {
-    method: 'POST',
-    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body: JSON.stringify({
-      order_number: order.orderNumber,
-      guest_access_token_hash: order.guestAccessTokenHash || null,
-      status: order.status || 'order_placed',
-      fulfillment_status: order.fulfillmentStatus || 'pending',
-      payment_status: order.paymentStatus || 'pending',
-      payment_provider: order.paymentProvider || 'cod',
-      total_inr: Number(order.totalINR) || 0,
-      payload: order,
-      updated_at: String(order.updatedAt || new Date().toISOString()),
-    }),
-  });
-}
-
-function stripSensitiveOrderFields(order: Record<string, unknown>): Record<string, unknown> {
+export function stripSensitiveOrderFields(order: Record<string, unknown>): Record<string, unknown> {
   const clone = { ...order };
   delete clone.guestAccessTokenHash;
   return clone;
@@ -715,6 +1368,7 @@ function formatTrackedOrderResponse(order: Record<string, unknown>): Record<stri
     shippingINR: order.shippingINR === null ? null : Number(order.shippingINR) || 0,
     taxINR: Number(order.taxINR) || 0,
     totalINR: Number(order.totalINR) || 0,
+    refundedINR: Number(order.refundedINR) || 0,
     customerName: typeof customerObj.fullName === 'string' ? customerObj.fullName : '',
     deliveryDestination: {
       houseBuilding: typeof customerObj.houseBuilding === 'string' ? customerObj.houseBuilding : '',
@@ -739,30 +1393,53 @@ function formatTrackedOrderResponse(order: Record<string, unknown>): Record<stri
   };
 }
 
-async function findOrderByNumber(
+/**
+ * Authoritative DB-first order lookup (never returns stale Worker isolate memory when Supabase is configured).
+ */
+export async function findOrderByNumber(
   env: Env,
   orderNumber: string,
 ): Promise<Record<string, unknown> | null> {
-  const memMatch = runtimeState.orders.find((o) => String(o.orderNumber) === orderNumber) || null;
-  if (memMatch) return memMatch;
-
   if (isSupabaseConfigured(env)) {
     const supaRes = await supabaseAdminFetch(
       env,
-      `orders?order_number=eq.${encodeURIComponent(orderNumber)}&select=payload&limit=1`,
+      `orders?order_number=eq.${encodeURIComponent(orderNumber)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,gateway_order_id,gateway_payment_id,transaction_ref,courier_name,tracking_number,fulfillment_notes,guest_access_token_hash,created_at,updated_at,payload&limit=1`,
       { method: 'GET' },
     );
     if (supaRes && supaRes.ok) {
-      const rows = (await supaRes.json()) as { payload?: Record<string, unknown> }[];
-      if (rows[0]?.payload) {
-        return rows[0].payload;
-      }
+      const rows = (await supaRes.json()) as Array<Record<string, unknown>>;
+      const row = rows[0];
+      if (!row) return null;
+      const payload = (row.payload && typeof row.payload === 'object'
+        ? row.payload
+        : {}) as Record<string, unknown>;
+      return {
+        ...payload,
+        id: row.id,
+        orderNumber: row.order_number || payload.orderNumber,
+        userId: row.user_id ?? payload.userId ?? null,
+        paymentMethod: row.payment_method || payload.paymentMethod,
+        paymentProvider: row.payment_provider || payload.paymentProvider,
+        paymentStatus: row.payment_status || payload.paymentStatus,
+        fulfillmentStatus: row.fulfillment_status || payload.fulfillmentStatus,
+        refundedINR: Number(row.refunded_inr ?? payload.refundedINR ?? 0),
+        totalINR: Number(row.total_inr ?? payload.totalINR ?? 0),
+        gatewayOrderId: row.gateway_order_id ?? payload.gatewayOrderId,
+        gatewayPaymentId: row.gateway_payment_id ?? payload.gatewayPaymentId,
+        transactionRef: row.transaction_ref ?? payload.transactionRef,
+        courierName: row.courier_name ?? payload.courierName,
+        trackingNumber: row.tracking_number ?? payload.trackingNumber,
+        fulfillmentNotes: row.fulfillment_notes ?? payload.fulfillmentNotes,
+        guestAccessTokenHash: row.guest_access_token_hash ?? payload.guestAccessTokenHash,
+        createdAt: row.created_at || payload.createdAt,
+        updatedAt: row.updated_at || payload.updatedAt,
+      };
     }
+    return null;
   }
-  return null;
-}
 
-// Customer JWT verification is centralized in ./auth (verifySupabaseCustomerJwt)
+  return runtimeState.orders.find((o) => String(o.orderNumber) === orderNumber) || null;
+}
 
 export async function handleOrderRoutes(
   request: Request,
@@ -791,7 +1468,7 @@ export async function handleOrderRoutes(
       typeof body.shippingMethod === 'string' ? body.shippingMethod.trim() : 'domestic_standard';
     const promoCode = typeof body.promoCode === 'string' ? body.promoCode : '';
 
-    const priced = validateAndPriceOrderItems(rawItems, {
+    const priced = await validateAndPriceOrderItems(env, rawItems, {
       shippingMethod,
       countryCode,
       promoCode,
@@ -899,8 +1576,6 @@ export async function handleOrderRoutes(
       }
     }
 
-    // Path C: Authenticated Supabase customer — strictly matched ONLY by verified user_id.
-    // NEVER exposes guest orders solely by matching email or phone numbers.
     if (!authorized && hasAuthHeader) {
       const supaUser = await verifySupabaseCustomerJwt(request, env);
       if (supaUser && order.userId && String(order.userId) === supaUser.id) {
@@ -919,7 +1594,7 @@ export async function handleOrderRoutes(
     return jsonResponse(formatTrackedOrderResponse(order));
   }
 
-  // 2. Authoritative Server-Side Order Creation (Idempotent, Never Trusts Client Prices/Totals)
+  // 2. Authoritative Server-Side Order Creation (Atomic DB Idempotency + Stock Locking)
   if (pathname === '/api/orders' && request.method === 'POST') {
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
@@ -936,73 +1611,27 @@ export async function handleOrderRoutes(
     const idPhone =
       typeof rawCustomer?.phone === 'string' ? normalizePhoneDigits(rawCustomer.phone) : '';
 
-    const rateLimited = await enforceRateLimit(request, env, {
-      scope: 'order_create',
-      limit: 12,
-      windowSeconds: 300,
-      identifier: idEmail || idPhone || null,
-      identifierLimit: 8,
-    });
-    if (rateLimited) return rateLimited;
-
-    // 2a. Persisted idempotency protection against accidental double-clicks or network retries
     const rawIdempotencyKey =
       request.headers.get('idempotency-key')?.trim() ||
       (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '');
     const idempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.slice(0, 128) : '';
 
-    if (idempotencyKey) {
-      const persistedIdemp = await findIdempotentOrder(env, idempotencyKey);
-      if (persistedIdemp) {
-        const existingOrder = await findOrderByNumber(env, persistedIdemp.orderNumber);
-        if (existingOrder) {
-          return jsonResponse(
-            {
-              ok: true,
-              idempotentReplay: true,
-              orderNumber: persistedIdemp.orderNumber,
-              guestAccessToken: persistedIdemp.guestAccessToken,
-              order: stripSensitiveOrderFields(existingOrder),
-            },
-            200,
-          );
-        }
-      }
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'order_create',
+      limit: 30,
+      windowSeconds: 300,
+      identifier: idEmail || idPhone || null,
+      identifierLimit: 25,
+    });
+    if (rateLimited) return rateLimited;
 
-      if (isSupabaseConfigured(env)) {
-        const supaIdemp = await supabaseAdminFetch(
-          env,
-          `orders?idempotency_key=eq.${encodeURIComponent(idempotencyKey)}&select=order_number,payload&limit=1`,
-          { method: 'GET' },
-        );
-        if (supaIdemp && supaIdemp.ok) {
-          const rows = (await supaIdemp.json()) as {
-            order_number?: string;
-            payload?: Record<string, unknown>;
-          }[];
-          if (rows[0]?.order_number && rows[0]?.payload) {
-            return jsonResponse(
-              {
-                ok: true,
-                idempotentReplay: true,
-                orderNumber: rows[0].order_number,
-                order: stripSensitiveOrderFields(rows[0].payload),
-              },
-              200,
-            );
-          }
-        }
-      }
-    }
-
-    // Derive customer ownership strictly from verified Bearer JWT; enforce Turnstile for guests
     const verifiedCustomer = await verifySupabaseCustomerJwt(request, env);
     if (!verifiedCustomer) {
       const turnstile = await verifyTurnstileToken(request, env, body.turnstileToken);
       if (!turnstile.ok) return turnstile.response;
     }
 
-    // 2b. Server-side validation of customer & delivery address
+    // 2a. Server-side validation of customer & delivery address
     const customerValidation = validateCustomerAddress(body.customer);
     if (!customerValidation.ok) {
       return jsonResponse(
@@ -1017,7 +1646,7 @@ export async function handleOrderRoutes(
     const customer = customerValidation.customer;
     const isIndia = customer.countryCode === 'IN';
 
-    // 2c. Authoritative server-side catalog & price verification (completely ignores browser prices/totals)
+    // 2b. Authoritative server-side catalog & price verification
     const rawItems = Array.isArray(body.items) ? body.items : [];
     const shippingMethod =
       typeof body.shippingMethod === 'string'
@@ -1027,7 +1656,7 @@ export async function handleOrderRoutes(
         : 'international_quote';
     const promoCode = typeof body.promoCode === 'string' ? body.promoCode : '';
 
-    const priced = validateAndPriceOrderItems(rawItems, {
+    const priced = await validateAndPriceOrderItems(env, rawItems, {
       shippingMethod,
       countryCode: customer.countryCode,
       promoCode,
@@ -1036,7 +1665,7 @@ export async function handleOrderRoutes(
       return jsonError(priced.message, priced.status, priced.code);
     }
 
-    // 2d. Honest payment method validation (never marks unpaid orders as paid)
+    // 2c. Payment method validation
     const requestedMethod = (
       typeof body.paymentMethod === 'string' ? body.paymentMethod.trim().toLowerCase() : 'cod'
     ) as PaymentMethodKey;
@@ -1094,7 +1723,15 @@ export async function handleOrderRoutes(
       return jsonError('Unsupported payment method.', 400, 'UNSUPPORTED_PAYMENT_METHOD');
     }
 
-    // 2e. Generate unpredictable non-sequential order reference & 256-bit guest access token
+    // 2d. Compute deterministic request hash for atomic idempotency conflict detection
+    const requestHash = await computeOrderRequestHash({
+      items: priced.items,
+      customer,
+      paymentMethod: requestedMethod,
+      shippingMethod: priced.shippingMethod,
+      promoCode: priced.promoCode,
+    });
+
     const orderNumber = generateUniqueOrderNumber();
     const guestAccessToken = randomHex(32);
     const guestAccessTokenHash = await sha256Hex(guestAccessToken);
@@ -1104,14 +1741,11 @@ export async function handleOrderRoutes(
       typeof body.currency === 'string' && ['INR', 'USD', 'GBP', 'EUR', 'AED'].includes(body.currency)
         ? body.currency
         : 'INR';
-
     const orderNotes =
       typeof body.orderNotes === 'string' ? body.orderNotes.trim().slice(0, 600) : '';
-
     const verifiedUserId = verifiedCustomer ? verifiedCustomer.id : null;
     const isGuestOrder = !verifiedUserId;
 
-    // Always force honest initial paymentStatus & fulfillmentStatus server-side
     const record: Record<string, unknown> = {
       orderNumber,
       guestAccessTokenHash,
@@ -1138,16 +1772,62 @@ export async function handleOrderRoutes(
       shippingINR: priced.shippingINR,
       taxINR: priced.taxINR,
       totalINR: priced.totalINR,
+      refundedINR: 0,
     };
 
-    upsertRuntimeOrder(record);
-    await persistOrderAtomically(env, record, priced.items, customer, idempotencyKey || undefined);
-    await applyOrderStockDelta(env, priced.items, -1, 'Order placed — stock allocated', orderNumber, {
-      id: verifiedUserId,
-      role: verifiedUserId ? 'customer' : 'system',
+    // 2e. Single atomic persistence call: checks idempotency + payload hash + locks & deducts stock + inserts order & order_items
+    const inventoryMode: 'deduct' | 'none' =
+      orderStatus === 'export_enquiry_logged' ? 'none' : 'deduct';
+
+    const persisted = await createAuthoritativeOrder(env, {
+      order: record,
+      items: priced.items as unknown as Array<Record<string, unknown>>,
+      customer,
+      idempotencyKey: idempotencyKey || null,
+      requestHash,
+      inventoryMode,
+      guestAccessToken,
     });
+
+    if (!persisted.ok) {
+      return jsonError(
+        persisted.error || 'Could not create order. Please try again.',
+        persisted.statusCode || 503,
+        persisted.code || 'ORDER_PERSISTENCE_FAILED',
+      );
+    }
+
+    if (persisted.wasDuplicate) {
+      const memIdemp = idempotencyKey ? runtimeState.idempotentOrders.get(idempotencyKey) : undefined;
+      return jsonResponse(
+        {
+          ok: true,
+          idempotentReplay: true,
+          orderNumber: persisted.orderNumber,
+          guestAccessToken: memIdemp?.guestAccessToken,
+          order: stripSensitiveOrderFields(persisted.order || record),
+        },
+        200,
+      );
+    }
+
+    // 2f. Record initial pending payment attempt in `public.payments` ledger for complete traceability
+    await upsertPaymentLedger(env, {
+      orderId: persisted.orderId || null,
+      orderNumber: persisted.orderNumber || orderNumber,
+      provider: paymentProvider,
+      gatewayOrderId: persisted.orderNumber || orderNumber,
+      amountSubunits: Math.round(priced.totalINR * 100),
+      currency,
+      status: 'pending',
+      rawMeta: {
+        paymentMethod: requestedMethod,
+        isIndia,
+      },
+    });
+
     await recordOrderEvent(env, {
-      orderNumber,
+      orderNumber: persisted.orderNumber || orderNumber,
       eventType: 'order_created',
       title: `Order placed via ${paymentProvider.toUpperCase()}`,
       details: {
@@ -1158,15 +1838,12 @@ export async function handleOrderRoutes(
       actorUserId: verifiedUserId,
       actorRole: verifiedUserId ? 'customer' : 'system',
     });
-    if (idempotencyKey) {
-      await saveIdempotentOrder(env, idempotencyKey, orderNumber, null, guestAccessToken);
-    }
 
     await recordAuditLog(env, {
       actorRole: 'system',
       action: 'guest_order_created',
       entityType: 'order',
-      entityId: orderNumber,
+      entityId: persisted.orderNumber || orderNumber,
       changes: {
         paymentMethod: requestedMethod,
         paymentStatus: 'pending',
@@ -1177,9 +1854,9 @@ export async function handleOrderRoutes(
     });
 
     if (customer.email) {
-      const trackingUrl = buildPublicTrackingUrl(env, orderNumber);
+      const trackingUrl = buildPublicTrackingUrl(env, persisted.orderNumber || orderNumber);
       await sendOrderNotification(env, 'order_received', customer.email, {
-        orderNumber,
+        orderNumber: persisted.orderNumber || orderNumber,
         customerName: customer.fullName,
         totalINR: priced.totalINR,
         trackingUrl,
@@ -1190,9 +1867,9 @@ export async function handleOrderRoutes(
       {
         ok: true,
         idempotentReplay: false,
-        orderNumber,
+        orderNumber: persisted.orderNumber || orderNumber,
         guestAccessToken,
-        order: stripSensitiveOrderFields(record),
+        order: stripSensitiveOrderFields(persisted.order || record),
       },
       201,
     );
@@ -1214,7 +1891,6 @@ export async function handleOrderRoutes(
     });
     if (rateLimited) return rateLimited;
 
-    // Security: NEVER accept guest access tokens from URL query parameters
     const providedGuestToken = request.headers.get('x-order-token')?.trim() || '';
     const hasAuthHeader = Boolean(request.headers.get('authorization')?.startsWith('Bearer '));
 
@@ -1233,7 +1909,6 @@ export async function handleOrderRoutes(
 
     let authorized = false;
 
-    // Path A: Admin Bearer session
     if (hasAuthHeader) {
       const adminGuard = await requireAdmin(request, env);
       if (adminGuard.authorized) {
@@ -1241,7 +1916,6 @@ export async function handleOrderRoutes(
       }
     }
 
-    // Path B: Valid Guest Order Access Token (constant-time SHA-256 comparison)
     if (!authorized && providedGuestToken && typeof order.guestAccessTokenHash === 'string') {
       const providedHash = await sha256Hex(providedGuestToken);
       if (timingSafeEqualString(providedHash, order.guestAccessTokenHash)) {
@@ -1249,8 +1923,6 @@ export async function handleOrderRoutes(
       }
     }
 
-    // Path C: Authenticated Supabase customer — strictly matched ONLY by verified user_id.
-    // NEVER exposes guest orders solely by matching email or phone numbers.
     if (!authorized && hasAuthHeader) {
       const supaUser = await verifySupabaseCustomerJwt(request, env);
       if (supaUser && order.userId && String(order.userId) === supaUser.id) {
@@ -1304,7 +1976,7 @@ export async function handleOrderRoutes(
 
       const query = [
         ...filters,
-        'select=payload',
+        'select=id,order_number,payment_status,fulfillment_status,refunded_inr,courier_name,tracking_number,payload',
         'order=updated_at.desc',
         `limit=${limit}`,
         `offset=${offset}`,
@@ -1314,18 +1986,40 @@ export async function handleOrderRoutes(
         method: 'GET',
         headers: { Prefer: 'count=exact' },
       });
-      if (supaRes && supaRes.ok) {
-        const rows = (await supaRes.json()) as { payload?: Record<string, unknown> }[];
-        const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
-        const orders = rows
-          .map((r) => (r.payload ? stripSensitiveOrderFields(r.payload) : null))
-          .filter((p): p is Record<string, unknown> => Boolean(p));
-        return jsonResponse({
-          orders,
-          pagination: buildPaginationMeta(page, limit, total),
-          source: 'supabase',
-        });
+      if (!supaRes || !supaRes.ok) {
+        return jsonError('Could not load orders from database.', 503, 'ORDERS_FETCH_FAILED');
       }
+      const rows = (await supaRes.json()) as Array<{
+        id?: string;
+        order_number?: string;
+        payment_status?: string;
+        fulfillment_status?: string;
+        refunded_inr?: number;
+        courier_name?: string | null;
+        tracking_number?: string | null;
+        payload?: Record<string, unknown>;
+      }>;
+      const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
+      const orders = rows
+        .map((r) => {
+          if (!r.payload) return null;
+          return stripSensitiveOrderFields({
+            ...r.payload,
+            id: r.id,
+            orderNumber: r.order_number || r.payload.orderNumber,
+            paymentStatus: r.payment_status || r.payload.paymentStatus,
+            fulfillmentStatus: r.fulfillment_status || r.payload.fulfillmentStatus,
+            refundedINR: Number(r.refunded_inr ?? r.payload.refundedINR ?? 0),
+            courierName: r.courier_name ?? r.payload.courierName,
+            trackingNumber: r.tracking_number ?? r.payload.trackingNumber,
+          });
+        })
+        .filter((p): p is Record<string, unknown> => Boolean(p));
+      return jsonResponse({
+        orders,
+        pagination: buildPaginationMeta(page, limit, total),
+        source: 'supabase',
+      });
     }
 
     let list = runtimeState.orders;
@@ -1387,6 +2081,7 @@ export async function handleOrderRoutes(
     }
 
     let updatedCount = 0;
+    const failedOrders: string[] = [];
     for (const orderNumber of orderNumbers) {
       const existing = await findOrderByNumber(env, orderNumber);
       if (!existing) continue;
@@ -1398,17 +2093,22 @@ export async function handleOrderRoutes(
         fulfillmentStatus: targetStatus,
         updatedAt: new Date().toISOString(),
       };
-      upsertRuntimeOrder(updated);
-      await syncOrderToSupabase(env, updated);
+      const persisted = await updateAuthoritativeOrder(env, updated);
+      if (!persisted.ok) {
+        failedOrders.push(orderNumber);
+        continue;
+      }
 
-      if (targetStatus === 'cancelled' && prevStatus !== 'cancelled') {
+      // Only auto-restock when cancelling an unshipped order
+      if (targetStatus === 'cancelled' && PRE_DISPATCH_STATUSES.has(prevStatus)) {
         await applyOrderStockDelta(
           env,
           existing.items,
           1,
-          'Order cancelled — stock restocked',
+          'Unshipped order cancelled — stock restocked',
           orderNumber,
           { id: guard.actor.id, role: guard.actor.role },
+          'restock',
         );
       }
 
@@ -1457,13 +2157,18 @@ export async function handleOrderRoutes(
       action: 'orders_bulk_status_updated',
       entityType: 'order',
       entityId: `bulk:${updatedCount}`,
-      changes: { targetStatus, updatedCount, orderNumbers: orderNumbers.slice(0, 20) },
+      changes: { targetStatus, updatedCount, failedOrders, orderNumbers: orderNumbers.slice(0, 20) },
     });
 
-    return jsonResponse({ ok: true, updatedCount, fulfillmentStatus: targetStatus });
+    return jsonResponse({
+      ok: failedOrders.length === 0,
+      updatedCount,
+      failedOrders,
+      fulfillmentStatus: targetStatus,
+    });
   }
 
-  // 4c. Admin Order Details: Timeline Events + Internal Notes + Refunds (`orders:manage`)
+  // 4c. Admin Order Details: Timeline Events + Internal Notes + Refunds + Payment Ledger (`orders:manage`)
   if (
     pathname.startsWith('/api/admin/orders/') &&
     pathname.endsWith('/details') &&
@@ -1487,6 +2192,11 @@ export async function handleOrderRoutes(
     let events = runtimeState.orderEvents.filter((e) => e.orderNumber === orderNumber);
     let notes = runtimeState.orderNotes.filter((n) => n.orderNumber === orderNumber);
     let refunds = runtimeState.orderRefunds.filter((r) => r.orderNumber === orderNumber);
+    const payments = await listPaymentsForOrder(
+      env,
+      orderNumber,
+      typeof order.id === 'string' ? order.id : null,
+    );
 
     if (isSupabaseConfigured(env)) {
       const [evRes, noteRes, refRes] = await Promise.all([
@@ -1553,6 +2263,7 @@ export async function handleOrderRoutes(
       events,
       notes,
       refunds,
+      payments,
     });
   }
 
@@ -1598,22 +2309,28 @@ export async function handleOrderRoutes(
       createdAt: now,
     };
 
-    runtimeState.orderNotes.unshift(record);
     const isUuid =
       typeof guard.actor.id === 'string' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.actor.id);
 
-    await supabaseAdminFetch(env, 'order_notes', {
-      method: 'POST',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify({
-        order_number: orderNumber,
-        note: noteText,
-        ...(isUuid ? { actor_user_id: guard.actor.id } : {}),
-        actor_email: guard.actor.email || null,
-        created_at: now,
-      }),
-    });
+    if (isSupabaseConfigured(env)) {
+      const noteRes = await supabaseAdminFetch(env, 'order_notes', {
+        method: 'POST',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          order_number: orderNumber,
+          note: noteText,
+          ...(isUuid ? { actor_user_id: guard.actor.id } : {}),
+          actor_email: guard.actor.email || null,
+          created_at: now,
+        }),
+      });
+      if (!noteRes || !noteRes.ok) {
+        return jsonError('Failed to save internal note.', 503, 'NOTE_PERSISTENCE_FAILED');
+      }
+    }
+
+    runtimeState.orderNotes.unshift(record);
 
     await recordOrderEvent(env, {
       orderNumber,
@@ -1636,7 +2353,10 @@ export async function handleOrderRoutes(
     return jsonResponse({ ok: true, note: record }, 201);
   }
 
-  // 4e. Admin Live Gateway Refund (`payments:manage`) — NEVER simulates gateway refunds
+  // 4e. Admin Live Gateway Refund (`payments:manage`)
+  //     - Supports partial & full refunds with strict remaining-balance bounds
+  //     - Records into `order_refunds` AND `public.payments` ledger
+  //     - NEVER automatically restocks inventory without explicit return approval!
   if (
     pathname.startsWith('/api/admin/orders/') &&
     pathname.endsWith('/refund') &&
@@ -1644,6 +2364,15 @@ export async function handleOrderRoutes(
   ) {
     const guard = await requireAdmin(request, env, 'payments:manage');
     if (!guard.authorized) return guard.response;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'admin_order_refund',
+      limit: 15,
+      windowSeconds: 300,
+      identifier: guard.actor.id,
+      identifierLimit: 15,
+    });
+    if (rateLimited) return rateLimited;
 
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
@@ -1658,7 +2387,8 @@ export async function handleOrderRoutes(
     const parsed = await parseJsonBody<{
       amountINR?: unknown;
       reason?: unknown;
-      restock?: unknown;
+      returnApproved?: unknown;
+      returnCondition?: unknown;
     }>(request);
     if (!parsed.ok) return parsed.response;
 
@@ -1668,17 +2398,28 @@ export async function handleOrderRoutes(
     }
 
     if (String(existing.paymentStatus || '') === 'refunded') {
-      return jsonError('This order has already been marked refunded.', 409, 'ALREADY_REFUNDED');
+      return jsonError('This order has already been fully refunded.', 409, 'ALREADY_REFUNDED');
     }
 
     const orderTotal = Number(existing.totalINR) || 0;
+    const alreadyRefundedINR = Math.max(0, Number(existing.refundedINR) || 0);
+    const remainingRefundableINR = Math.max(0, orderTotal - alreadyRefundedINR);
+
+    if (remainingRefundableINR <= 0) {
+      return jsonError('No remaining refundable balance on this order.', 409, 'ALREADY_REFUNDED');
+    }
+
     const requestedAmount =
       parsed.data.amountINR !== undefined && parsed.data.amountINR !== null
         ? Number(parsed.data.amountINR)
-        : orderTotal;
-    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0 || requestedAmount > orderTotal) {
+        : remainingRefundableINR;
+    if (
+      !Number.isFinite(requestedAmount) ||
+      requestedAmount <= 0 ||
+      requestedAmount > remainingRefundableINR
+    ) {
       return jsonError(
-        `Refund amount must be between ₹1 and ₹${orderTotal.toLocaleString('en-IN')}.`,
+        `Refund amount must be between ₹1 and ₹${remainingRefundableINR.toLocaleString('en-IN')}.`,
         400,
         'INVALID_REFUND_AMOUNT',
       );
@@ -1834,6 +2575,10 @@ export async function handleOrderRoutes(
     }
 
     const now = new Date().toISOString();
+    const cumulativeRefundedINR = Math.min(orderTotal, alreadyRefundedINR + requestedAmount);
+    const isFullRefund = cumulativeRefundedINR >= orderTotal;
+    const nextPaymentStatus: PaymentStatusValue = isFullRefund ? 'refunded' : 'partially_refunded';
+
     const refundRecord: OrderRefundRecord = {
       id: `rfnd_${Date.now()}_${randomHex(3)}`,
       orderNumber,
@@ -1845,51 +2590,97 @@ export async function handleOrderRoutes(
       actorUserId: guard.actor.id,
       createdAt: now,
     };
-    runtimeState.orderRefunds.unshift(refundRecord);
 
     const isUuid =
       typeof guard.actor.id === 'string' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.actor.id);
 
-    await supabaseAdminFetch(env, 'order_refunds', {
-      method: 'POST',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify({
-        order_number: orderNumber,
-        provider,
-        gateway_refund_id: gatewayRefundId,
-        amount_inr: requestedAmount,
-        reason,
-        status: 'processed',
-        ...(isUuid ? { actor_user_id: guard.actor.id } : {}),
-        created_at: now,
-      }),
-    });
+    if (isSupabaseConfigured(env)) {
+      const refRes = await supabaseAdminFetch(env, 'order_refunds', {
+        method: 'POST',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          order_number: orderNumber,
+          provider,
+          gateway_refund_id: gatewayRefundId,
+          amount_inr: requestedAmount,
+          reason,
+          status: 'processed',
+          ...(isUuid ? { actor_user_id: guard.actor.id } : {}),
+          created_at: now,
+        }),
+      });
+      if (!refRes || !refRes.ok) {
+        return jsonError('Failed to persist refund record.', 503, 'REFUND_PERSISTENCE_FAILED');
+      }
+    }
+    runtimeState.orderRefunds.unshift(refundRecord);
 
     const updatedOrder: Record<string, unknown> = {
       ...existing,
-      paymentStatus: 'refunded',
+      paymentStatus: nextPaymentStatus,
+      refundedINR: cumulativeRefundedINR,
       updatedAt: now,
     };
-    upsertRuntimeOrder(updatedOrder);
-    await syncOrderToSupabase(env, updatedOrder);
+    const updatedRes = await updateAuthoritativeOrder(env, updatedOrder);
+    if (!updatedRes.ok) {
+      return jsonError(
+        updatedRes.error || 'Failed to update order refund status.',
+        503,
+        'ORDER_UPDATE_FAILED',
+      );
+    }
 
-    if (parsed.data.restock !== false && String(existing.fulfillmentStatus || '') !== 'cancelled') {
-      await applyOrderStockDelta(
+    // Update payment ledger with partial / full refund state
+    await upsertPaymentLedger(env, {
+      orderId: typeof existing.id === 'string' ? existing.id : null,
+      orderNumber,
+      provider,
+      gatewayOrderId,
+      gatewayPaymentId: gatewayPaymentId || null,
+      amountSubunits: Math.round(orderTotal * 100),
+      currency: String(existing.currency || 'INR'),
+      status: isFullRefund ? 'fully_refunded' : 'partially_refunded',
+      refundedAmountSubunits: Math.round(cumulativeRefundedINR * 100),
+      refundStatus: isFullRefund ? 'fully_refunded' : 'partially_refunded',
+      rawMeta: {
+        lastRefundId: gatewayRefundId,
+        lastRefundAmountINR: requestedAmount,
+        reason,
+      },
+    });
+
+    // CRITICAL: Do NOT automatically restock on refund unless return was explicitly inspected & approved as restockable
+    let restocked = false;
+    if (
+      parsed.data.returnApproved === true &&
+      String(parsed.data.returnCondition || 'restockable').toLowerCase() === 'restockable' &&
+      String(existing.fulfillmentStatus || '') !== 'cancelled'
+    ) {
+      const restockRes = await applyOrderStockDelta(
         env,
         existing.items,
         1,
-        `Order refunded (${reason.slice(0, 80)}) — stock restocked`,
+        `Return inspected & approved during refund (${reason.slice(0, 80)})`,
         orderNumber,
         { id: guard.actor.id, role: guard.actor.role },
+        'return_restocked',
       );
+      restocked = restockRes.ok;
     }
 
     await recordOrderEvent(env, {
       orderNumber,
-      eventType: 'order_refunded',
-      title: `Refund processed (₹${requestedAmount.toLocaleString('en-IN')}) via ${provider.toUpperCase()}`,
-      details: { amountINR: requestedAmount, provider, gatewayRefundId, reason },
+      eventType: isFullRefund ? 'order_refunded' : 'order_partially_refunded',
+      title: `${isFullRefund ? 'Full refund' : 'Partial refund'} processed (₹${requestedAmount.toLocaleString('en-IN')}) via ${provider.toUpperCase()}`,
+      details: {
+        amountINR: requestedAmount,
+        cumulativeRefundedINR,
+        provider,
+        gatewayRefundId,
+        reason,
+        restocked,
+      },
       actorUserId: guard.actor.id,
       actorRole: guard.actor.role,
     });
@@ -1897,10 +2688,17 @@ export async function handleOrderRoutes(
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
       actorRole: guard.actor.role,
-      action: 'order_refunded',
+      action: isFullRefund ? 'order_refunded' : 'order_partially_refunded',
       entityType: 'payment',
       entityId: orderNumber,
-      changes: { provider, gatewayRefundId, amountINR: requestedAmount, reason },
+      changes: {
+        provider,
+        gatewayRefundId,
+        amountINR: requestedAmount,
+        cumulativeRefundedINR,
+        reason,
+        restocked,
+      },
     });
 
     const customerObj = (updatedOrder.customer || {}) as Record<string, unknown>;
@@ -1916,11 +2714,162 @@ export async function handleOrderRoutes(
     return jsonResponse({
       ok: true,
       refund: refundRecord,
+      restocked,
       order: stripSensitiveOrderFields(updatedOrder),
     });
   }
 
-  // 5. Admin update order fulfillment / tracking / payment status (with audit log, restock & notifications)
+  // 4f. Admin Return Inspection & Restock Approval (`inventory:write`)
+  //     Explicitly handles returned inventory (either restockable -> adds available, or damaged -> records damaged_qty only)
+  if (
+    pathname.startsWith('/api/admin/orders/') &&
+    pathname.endsWith('/return-restock') &&
+    request.method === 'POST'
+  ) {
+    const guard = await requireAdmin(request, env, 'inventory:write');
+    if (!guard.authorized) return guard.response;
+
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const orderNumber = decodeURIComponent(
+      pathname.slice('/api/admin/orders/'.length, -'/return-restock'.length),
+    ).trim();
+    if (!orderNumber) {
+      return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
+    }
+
+    const parsed = await parseJsonBody<{ condition?: unknown; reason?: unknown }>(request);
+    if (!parsed.ok) return parsed.response;
+
+    const condition =
+      typeof parsed.data.condition === 'string' &&
+      parsed.data.condition.trim().toLowerCase() === 'damaged'
+        ? 'damaged'
+        : 'restockable';
+    const reason =
+      typeof parsed.data.reason === 'string' && parsed.data.reason.trim()
+        ? parsed.data.reason.trim().slice(0, 300)
+        : condition === 'damaged'
+        ? 'Returned goods inspected as damaged — not restocked'
+        : 'Returned goods inspected and approved for restock';
+
+    const existing = await findOrderByNumber(env, orderNumber);
+    if (!existing) {
+      return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    }
+    if (existing.returnRestockProcessed === true) {
+      return jsonError(
+        'Return restock has already been processed for this order.',
+        409,
+        'RETURN_ALREADY_PROCESSED',
+      );
+    }
+
+    const isUuid =
+      typeof guard.actor.id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.actor.id);
+
+    if (isSupabaseConfigured(env)) {
+      const rpcRes = await supabaseAdminFetch(env, 'rpc/approve_return_restock_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_order_number: orderNumber,
+          p_condition: condition,
+          p_reason: reason,
+          p_actor_user_id: isUuid ? guard.actor.id : null,
+          p_actor_role: guard.actor.role,
+        }),
+      });
+      if (!rpcRes || !rpcRes.ok) {
+        const errMsg = await readSupabaseErrorMessage(rpcRes, 'Return restock approval failed');
+        return jsonError(errMsg, 503, 'RETURN_RESTOCK_FAILED');
+      }
+    } else if (condition === 'restockable') {
+      const deltaRes = await applyOrderStockDelta(
+        env,
+        existing.items,
+        1,
+        reason,
+        orderNumber,
+        { id: guard.actor.id, role: guard.actor.role },
+        'return_restocked',
+      );
+      if (!deltaRes.ok) {
+        return jsonError(deltaRes.error || 'Return restock failed.', 500, 'RETURN_RESTOCK_FAILED');
+      }
+    } else {
+      // Mark damaged return in local ledger without increasing available stock
+      const rawItems = Array.isArray(existing.items) ? existing.items : [];
+      for (const rawItem of rawItems) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const productId = String(item.productId || '');
+        const variantId = item.variantId ? String(item.variantId).split('__')[0] : null;
+        const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
+        const stockKey = variantId && runtimeState.stockLedger.has(getStockKey(productId, variantId))
+          ? getStockKey(productId, variantId)
+          : productId;
+        const bucket = runtimeState.stockLedger.get(stockKey);
+        if (bucket) {
+          bucket.damaged += qty;
+          bucket.returned += qty;
+        }
+        await recordStockMovement(env, {
+          productId,
+          variantId,
+          sku: item.sku ? String(item.sku) : null,
+          delta: 0,
+          previousQty: bucket?.available ?? null,
+          newQty: bucket?.available ?? null,
+          movementType: 'damaged',
+          reason,
+          referenceId: orderNumber,
+          actorUserId: guard.actor.id,
+          actorRole: guard.actor.role,
+        });
+      }
+    }
+
+    const updatedOrder: Record<string, unknown> = {
+      ...existing,
+      fulfillmentStatus: 'returned',
+      returnRestockProcessed: true,
+      returnCondition: condition,
+      updatedAt: new Date().toISOString(),
+    };
+    await updateAuthoritativeOrder(env, updatedOrder);
+
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'return_inspected',
+      title:
+        condition === 'restockable'
+          ? 'Return approved and inventory restocked'
+          : 'Return marked damaged — excluded from sellable inventory',
+      details: { condition, reason },
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+    });
+
+    await recordAuditLog(env, {
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+      action: 'order_return_inspected',
+      entityType: 'inventory',
+      entityId: orderNumber,
+      changes: { condition, reason },
+    });
+
+    return jsonResponse({
+      ok: true,
+      condition,
+      restocked: condition === 'restockable',
+      order: stripSensitiveOrderFields(updatedOrder),
+    });
+  }
+
+  // 5. Admin update order fulfillment / tracking / payment status (with audit log & notifications)
   if (
     pathname.startsWith('/api/admin/orders/') &&
     pathname.endsWith('/fulfillment') &&
@@ -1987,21 +2936,53 @@ export async function handleOrderRoutes(
       updated.fulfillmentNotes = patch.fulfillmentNotes.trim().slice(0, 1000);
     }
 
-    upsertRuntimeOrder(updated);
-    await syncOrderToSupabase(env, updated);
+    const saveRes = await updateAuthoritativeOrder(env, updated);
+    if (!saveRes.ok) {
+      return jsonError(
+        saveRes.error || 'Failed to persist order update.',
+        503,
+        'ORDER_UPDATE_FAILED',
+      );
+    }
 
-    const becameCancelled = updated.fulfillmentStatus === 'cancelled' && prevFulfillment !== 'cancelled';
-    const becameRefunded = updated.paymentStatus === 'refunded' && prevPayment !== 'refunded';
-    if (becameCancelled || (becameRefunded && prevFulfillment !== 'cancelled')) {
+    // If COD or bank_transfer order is marked paid by admin, record captured payment in ledger
+    if (
+      updated.paymentStatus === 'paid' &&
+      prevPayment !== 'paid' &&
+      (String(updated.paymentProvider || '') === 'cod' ||
+        String(updated.paymentProvider || '') === 'bank_transfer')
+    ) {
+      await upsertPaymentLedger(env, {
+        orderId: typeof existing.id === 'string' ? existing.id : null,
+        orderNumber,
+        provider: String(updated.paymentProvider || updated.paymentMethod || 'cod'),
+        gatewayOrderId: orderNumber,
+        gatewayPaymentId: `${String(updated.paymentProvider || 'manual')}_${orderNumber}`,
+        amountSubunits: Math.round((Number(updated.totalINR) || 0) * 100),
+        currency: String(updated.currency || 'INR'),
+        status: 'captured',
+        rawMeta: { markedPaidBy: guard.actor.id },
+      });
+    }
+
+    // Only auto-restock when cancelling a pre-dispatch order; refunds NEVER auto-restock without return approval
+    const becameCancelled =
+      updated.fulfillmentStatus === 'cancelled' && prevFulfillment !== 'cancelled';
+    if (becameCancelled && PRE_DISPATCH_STATUSES.has(prevFulfillment)) {
       await applyOrderStockDelta(
         env,
         existing.items,
         1,
-        becameCancelled ? 'Order cancelled — stock restocked' : 'Order refunded — stock restocked',
+        'Unshipped order cancelled — stock restocked',
         orderNumber,
         { id: guard.actor.id, role: guard.actor.role },
+        'restock',
       );
     }
+
+    const becameRefunded =
+      (updated.paymentStatus === 'refunded' || updated.paymentStatus === 'partially_refunded') &&
+      prevPayment !== updated.paymentStatus;
 
     await recordOrderEvent(env, {
       orderNumber,
@@ -2112,15 +3093,16 @@ export async function handleOrderRoutes(
         method: 'GET',
         headers: { Prefer: 'count=exact' },
       });
-      if (supaRes && supaRes.ok) {
-        const rows = (await supaRes.json()) as Record<string, unknown>[];
-        const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
-        return jsonResponse({
-          logs: rows,
-          pagination: buildPaginationMeta(page, limit, total),
-          source: 'supabase',
-        });
+      if (!supaRes || !supaRes.ok) {
+        return jsonError('Could not load audit logs from database.', 503, 'AUDIT_FETCH_FAILED');
       }
+      const rows = (await supaRes.json()) as Record<string, unknown>[];
+      const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
+      return jsonResponse({
+        logs: rows,
+        pagination: buildPaginationMeta(page, limit, total),
+        source: 'supabase',
+      });
     }
 
     let logs = runtimeState.auditLogs;

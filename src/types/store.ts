@@ -42,13 +42,21 @@ export interface ProductVariant {
   volumeDiscounts?: VolumeDiscountTier[];
   isBulkPack?: boolean;
   inStock: boolean;
+  /** Optional variant-level structured attributes (e.g., weight, finish, size, gauge) */
+  attributes?: Record<string, string | number | boolean>;
 }
 
 export interface ProductGalleryImage {
+  id?: string;
   src: string;
   alt: string;
   caption: string;
   cropClass?: string;
+  isPrimary?: boolean;
+  sortOrder?: number;
+  objectKey?: string;
+  contentType?: string;
+  sizeBytes?: number;
 }
 
 export interface ProductColorOption {
@@ -101,6 +109,8 @@ export interface Product {
     domestic: string;
     international: string;
   };
+  /** Structured category-specific attributes (validated per category schema) */
+  categoryAttributes?: Record<string, string | number | boolean | string[]>;
   seoTitle: string;
   seoDescription: string;
   canonicalUrl?: string;
@@ -167,6 +177,8 @@ export interface CartItem {
   minOrderQty: number;
   volumeDiscounts?: VolumeDiscountTier[];
   quantity: number;
+  /** Snapshot of structured category & variant attributes frozen at order time */
+  attributesSnapshot?: Record<string, unknown>;
 }
 
 export interface CustomerAddress {
@@ -241,6 +253,8 @@ export type FulfillmentStatus =
   | 'packed'
   | 'shipped'
   | 'delivered'
+  | 'failed_delivery'
+  | 'returned'
   | 'cancelled';
 
 export type PaymentStatus =
@@ -249,9 +263,32 @@ export type PaymentStatus =
   | 'pending'
   | 'failed'
   | 'abandoned'
+  | 'partially_refunded'
   | 'refunded';
 
 export type PaymentProviderId = 'cod' | 'razorpay' | 'stripe' | 'cashfree' | 'sandbox' | 'bank_transfer';
+
+export interface PaymentLedgerRecord {
+  id: string;
+  orderId?: string | null;
+  orderNumber: string;
+  provider: string;
+  gatewayOrderId?: string | null;
+  gatewayPaymentId?: string | null;
+  amountSubunits: number;
+  currency: string;
+  status: string;
+  attemptNumber: number;
+  failureCode?: string | null;
+  failureReason?: string | null;
+  refundedAmountSubunits: number;
+  refundStatus: string;
+  capturedAt?: string | null;
+  failedAt?: string | null;
+  refundedAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface DemoOrderRecord {
   orderNumber: string;
@@ -284,6 +321,7 @@ export interface DemoOrderRecord {
   shippingINR: number | null; // null indicates quote required (international)
   taxINR: number;
   totalINR: number;
+  refundedINR?: number;
 }
 
 export type EnquiryStatus = 'new' | 'contacted' | 'quoted' | 'closed';
@@ -390,11 +428,20 @@ export interface AdminAnalyticsPayload {
   source: 'supabase' | 'worker-memory';
   kpis: {
     revenueINR: number;
+    grossSalesINR?: number;
+    collectedRevenueINR?: number;
+    netRevenueINR?: number;
     ordersCount: number;
+    totalOrdersCount?: number;
+    pendingOrdersCount?: number;
+    cancelledOrdersCount?: number;
     aovINR: number;
     newCustomers: number;
     refundsCount: number;
     refundsINR: number;
+    partialRefundedAmountINR?: number;
+    failedPaymentsCount?: number;
+    failedPaymentsAmountINR?: number;
     codOrders: number;
     codRevenueINR: number;
     prepaidOrders: number;

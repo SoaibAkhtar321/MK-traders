@@ -1,14 +1,26 @@
+import { assertProductionPersistence } from '../lib/env';
 import { jsonError, jsonResponse, parseJsonBody } from '../lib/http';
-import { recordAuditLog, runtimeState, upsertRuntimeOrder } from '../lib/state';
-import type { Env } from '../types';
+import { recordAuditLog, recordOrderEvent } from '../lib/state';
+import type { Env, FulfillmentStatusValue } from '../types';
 import { requireAdmin } from './auth';
+import { sendOrderNotification } from './notifications';
+import { findOrderByNumber, stripSensitiveOrderFields, updateAuthoritativeOrder } from './orders';
 
 /**
  * Shipping Provider Abstraction (Manual Admin Fulfillment active by default;
  * Shiprocket / external carrier adapter interface ready for API credentials).
  *
- * Never fabricates tracking numbers or courier events.
+ * All shipment lookups and updates are persisted to Supabase (never memory-only)
+ * and never fabricate tracking numbers or courier events.
  */
+
+const SHIPPING_LIFECYCLE_STATUSES = new Set<FulfillmentStatusValue>([
+  'packed',
+  'shipped',
+  'delivered',
+  'failed_delivery',
+  'returned',
+]);
 
 export interface ShippingProviderStatus {
   activeProvider: 'manual' | 'shiprocket';
@@ -23,8 +35,7 @@ export interface ShippingProviderStatus {
 
 export function getShippingProviderStatus(env: Env): ShippingProviderStatus {
   const shiprocketConfigured = Boolean(
-    (env as unknown as Record<string, string | undefined>).SHIPROCKET_EMAIL?.trim() &&
-      (env as unknown as Record<string, string | undefined>).SHIPROCKET_PASSWORD?.trim(),
+    env.SHIPROCKET_EMAIL?.trim() && env.SHIPROCKET_PASSWORD?.trim(),
   );
 
   return {
@@ -50,7 +61,7 @@ export async function handleShippingRoutes(
     return jsonResponse(getShippingProviderStatus(env));
   }
 
-  // Record manual shipment/tracking details or hand off to Shiprocket when configured
+  // Record manual shipment/tracking details & persist atomically to database
   if (
     pathname.startsWith('/api/admin/orders/') &&
     pathname.endsWith('/shipment') &&
@@ -59,10 +70,17 @@ export async function handleShippingRoutes(
     const guard = await requireAdmin(request, env, 'orders:manage');
     if (!guard.authorized) return guard.response;
 
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
     const orderNumber = decodeURIComponent(
       pathname.slice('/api/admin/orders/'.length, -'/shipment'.length),
     ).trim();
-    const order = runtimeState.orders.find((o) => String(o.orderNumber) === orderNumber);
+    if (!orderNumber) {
+      return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
+    }
+
+    const order = await findOrderByNumber(env, orderNumber);
     if (!order) {
       return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
     }
@@ -70,6 +88,7 @@ export async function handleShippingRoutes(
     const parsed = await parseJsonBody<{
       courierName?: unknown;
       trackingNumber?: unknown;
+      fulfillmentStatus?: unknown;
       notes?: unknown;
     }>(request);
     if (!parsed.ok) return parsed.response;
@@ -81,19 +100,33 @@ export async function handleShippingRoutes(
         ? parsed.data.trackingNumber.trim().slice(0, 120)
         : '';
 
-    if (!courierName || !trackingNumber) {
+    const requestedStatus =
+      typeof parsed.data.fulfillmentStatus === 'string' && parsed.data.fulfillmentStatus.trim()
+        ? (parsed.data.fulfillmentStatus.trim() as FulfillmentStatusValue)
+        : 'shipped';
+
+    if (!SHIPPING_LIFECYCLE_STATUSES.has(requestedStatus)) {
       return jsonError(
-        'Enter a real courier name and tracking number to dispatch manually (automated Shiprocket booking requires Shiprocket credentials).',
+        'Invalid shipment status. Allowed: packed, shipped, delivered, failed_delivery, returned.',
+        400,
+        'INVALID_SHIPMENT_STATUS',
+      );
+    }
+
+    if (requestedStatus === 'shipped' && (!courierName || !trackingNumber)) {
+      return jsonError(
+        'Enter a real courier name and tracking number to mark an order shipped.',
         400,
         'MISSING_SHIPMENT_DETAILS',
       );
     }
 
-    const updated = {
+    const prevStatus = String(order.fulfillmentStatus || 'pending');
+    const updated: Record<string, unknown> = {
       ...order,
-      courierName,
-      trackingNumber,
-      fulfillmentStatus: 'shipped',
+      courierName: courierName || order.courierName || null,
+      trackingNumber: trackingNumber || order.trackingNumber || null,
+      fulfillmentStatus: requestedStatus,
       fulfillmentNotes:
         typeof parsed.data.notes === 'string'
           ? parsed.data.notes.trim().slice(0, 500)
@@ -101,17 +134,69 @@ export async function handleShippingRoutes(
       updatedAt: new Date().toISOString(),
     };
 
-    upsertRuntimeOrder(updated);
+    const persisted = await updateAuthoritativeOrder(env, updated);
+    if (!persisted.ok) {
+      return jsonError(
+        persisted.error || 'Failed to persist shipment update.',
+        503,
+        'SHIPMENT_PERSISTENCE_FAILED',
+      );
+    }
+
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'shipment_updated',
+      title: `Shipment updated: ${prevStatus} → ${requestedStatus}${courierName ? ` (${courierName})` : ''}`,
+      details: {
+        fromStatus: prevStatus,
+        toStatus: requestedStatus,
+        courierName: updated.courierName,
+        trackingNumber: updated.trackingNumber,
+      },
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+    });
+
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
       actorRole: guard.actor.role,
       action: 'shipment_recorded',
       entityType: 'order',
       entityId: orderNumber,
-      changes: { courierName, trackingNumber, fulfillmentStatus: 'shipped' },
+      changes: {
+        fromStatus: prevStatus,
+        toStatus: requestedStatus,
+        courierName: updated.courierName,
+        trackingNumber: updated.trackingNumber,
+      },
     });
 
-    return jsonResponse({ ok: true, provider: 'manual', order: updated });
+    const customerObj = (updated.customer || {}) as Record<string, unknown>;
+    const recipient = String(customerObj.email || '');
+    const customerName = String(customerObj.fullName || 'Customer');
+    if (recipient) {
+      if (requestedStatus === 'shipped' && prevStatus !== 'shipped') {
+        await sendOrderNotification(env, 'order_shipped', recipient, {
+          orderNumber,
+          customerName,
+          totalINR: Number(updated.totalINR) || 0,
+          courierName: String(updated.courierName || ''),
+          trackingNumber: String(updated.trackingNumber || ''),
+        });
+      } else if (requestedStatus === 'delivered' && prevStatus !== 'delivered') {
+        await sendOrderNotification(env, 'order_delivered', recipient, {
+          orderNumber,
+          customerName,
+          totalINR: Number(updated.totalINR) || 0,
+        });
+      }
+    }
+
+    return jsonResponse({
+      ok: true,
+      provider: getShippingProviderStatus(env).activeProvider,
+      order: stripSensitiveOrderFields(updated),
+    });
   }
 
   return null;

@@ -3,16 +3,20 @@ import type {
   Env,
   GatewayPrefs,
   IdempotentOrderRecord,
+  PaymentLedgerRecord,
+  PaymentLedgerStatus,
+  PaymentRefundStatus,
   PendingPaymentSession,
+  WebhookProcessingRecord,
 } from '../types';
 
 /**
- * Worker state, persisted security tables, audit logging & Supabase REST bridge.
+ * Worker state, persisted security tables, payment ledger, two-phase webhook tracking,
+ * audit logging & Supabase REST bridge.
  *
- * Production (`APP_ENV=production`) persists all security-critical state in Supabase
- * (`revoked_admin_sessions`, `processed_webhooks`, `pending_payment_sessions`,
- * `idempotent_orders`, `customer_carts`, `rate_limits`) and fails closed when
- * Supabase is unavailable. Isolate memory is used ONLY as a local development fallback.
+ * Production (`APP_ENV=production`) persists all security-critical and commerce state in
+ * Supabase and fails closed when Supabase is unavailable. Isolate memory is used ONLY as
+ * a local development / automated test fallback when Supabase is not configured.
  */
 
 export const DEFAULT_GATEWAY_PREFS: GatewayPrefs = {
@@ -61,6 +65,17 @@ export interface ManagedRoleAssignment {
   createdAt: string;
 }
 
+export type StockMovementType =
+  | 'sale'
+  | 'reservation'
+  | 'reservation_release'
+  | 'restock'
+  | 'received'
+  | 'damaged'
+  | 'return_pending'
+  | 'return_restocked'
+  | 'manual_adjustment';
+
 export interface StockMovementEntry {
   id: string;
   productId: string;
@@ -69,11 +84,29 @@ export interface StockMovementEntry {
   delta: number;
   previousQty: number | null;
   newQty: number | null;
+  movementType?: StockMovementType;
   reason: string;
   referenceId?: string | null;
   actorUserId?: string | null;
   actorRole: string;
   createdAt: string;
+}
+
+export interface StockLedgerBucket {
+  available: number;
+  reserved: number;
+  sold: number;
+  received: number;
+  damaged: number;
+  returned: number;
+}
+
+export interface LocalStockReservation {
+  gatewayOrderId: string;
+  orderNumber: string;
+  items: { productId: string; variantId?: string | null; quantity: number }[];
+  status: 'reserved' | 'committed' | 'released' | 'expired';
+  expiresAt: number;
 }
 
 export interface OrderTimelineEvent {
@@ -114,9 +147,14 @@ export interface WorkerRuntimeState {
   businessSettings: Record<string, unknown> | null;
   categories: Record<string, unknown>[];
   orders: Record<string, unknown>[];
+  orderItems: Map<string, Record<string, unknown>[]>;
+  paymentLedger: PaymentLedgerRecord[];
   enquiries: Record<string, unknown>[];
   products: Record<string, unknown>[];
+  productImages: Map<string, Record<string, unknown>[]>;
   inventoryOverrides: Map<string, Record<string, unknown>>;
+  stockLedger: Map<string, StockLedgerBucket>;
+  stockReservations: Map<string, LocalStockReservation>;
   stockMovements: StockMovementEntry[];
   orderEvents: OrderTimelineEvent[];
   orderNotes: OrderInternalNote[];
@@ -125,6 +163,7 @@ export interface WorkerRuntimeState {
   roleAssignments: ManagedRoleAssignment[];
   auditLogs: AuditLogEntry[];
   processedWebhookIds: Set<string>;
+  webhookEvents: Map<string, WebhookProcessingRecord>;
   pendingPayments: Map<string, PendingPaymentSession>;
   idempotentOrders: Map<string, IdempotentOrderRecord>;
   customerProfiles: Map<string, Record<string, unknown>>;
@@ -132,32 +171,73 @@ export interface WorkerRuntimeState {
   customerCarts: Map<string, Record<string, unknown>[]>;
 }
 
-export const runtimeState: WorkerRuntimeState = {
-  revokedAdminJtis: new Map<string, number>(),
-  gatewayPrefs: {
-    preferredProvider: DEFAULT_GATEWAY_PREFS.preferredProvider,
-    enabledMethods: { ...DEFAULT_GATEWAY_PREFS.enabledMethods },
-  },
-  businessSettings: null,
-  categories: [],
-  orders: [],
-  enquiries: [],
-  products: [],
-  inventoryOverrides: new Map<string, Record<string, unknown>>(),
-  stockMovements: [],
-  orderEvents: [],
-  orderNotes: [],
-  orderRefunds: [],
-  mediaMetadata: [],
-  roleAssignments: [],
-  auditLogs: [],
-  processedWebhookIds: new Set<string>(),
-  pendingPayments: new Map<string, PendingPaymentSession>(),
-  idempotentOrders: new Map<string, IdempotentOrderRecord>(),
-  customerProfiles: new Map<string, Record<string, unknown>>(),
-  customerAddresses: new Map<string, Record<string, unknown>[]>(),
-  customerCarts: new Map<string, Record<string, unknown>[]>(),
-};
+function createInitialRuntimeState(): WorkerRuntimeState {
+  return {
+    revokedAdminJtis: new Map<string, number>(),
+    gatewayPrefs: {
+      preferredProvider: DEFAULT_GATEWAY_PREFS.preferredProvider,
+      enabledMethods: { ...DEFAULT_GATEWAY_PREFS.enabledMethods },
+    },
+    businessSettings: null,
+    categories: [],
+    orders: [],
+    orderItems: new Map<string, Record<string, unknown>[]>(),
+    paymentLedger: [],
+    enquiries: [],
+    products: [],
+    productImages: new Map<string, Record<string, unknown>[]>(),
+    inventoryOverrides: new Map<string, Record<string, unknown>>(),
+    stockLedger: new Map<string, StockLedgerBucket>(),
+    stockReservations: new Map<string, LocalStockReservation>(),
+    stockMovements: [],
+    orderEvents: [],
+    orderNotes: [],
+    orderRefunds: [],
+    mediaMetadata: [],
+    roleAssignments: [],
+    auditLogs: [],
+    processedWebhookIds: new Set<string>(),
+    webhookEvents: new Map<string, WebhookProcessingRecord>(),
+    pendingPayments: new Map<string, PendingPaymentSession>(),
+    idempotentOrders: new Map<string, IdempotentOrderRecord>(),
+    customerProfiles: new Map<string, Record<string, unknown>>(),
+    customerAddresses: new Map<string, Record<string, unknown>[]>(),
+    customerCarts: new Map<string, Record<string, unknown>[]>(),
+  };
+}
+
+export const runtimeState: WorkerRuntimeState = createInitialRuntimeState();
+
+/**
+ * Resets all in-memory dev/test state cleanly (used by automated test suites).
+ */
+export function resetRuntimeState(): void {
+  const fresh = createInitialRuntimeState();
+  Object.assign(runtimeState, fresh);
+}
+
+// Per-key async serialization mutex (guarantees atomic ordering for concurrent local/test calls)
+const keyLocks = new Map<string, Promise<unknown>>();
+
+export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = keyLocks.get(key) || Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  keyLocks.set(key, chained);
+
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (keyLocks.get(key) === chained) {
+      keyLocks.delete(key);
+    }
+  }
+}
 
 const SENSITIVE_AUDIT_KEY_PATTERN =
   /pass(word|code)|token|secret|authorization|cookie|signature|cvv|cardnumber|otp|apikey|service_role|privatekey|hash/i;
@@ -220,8 +300,20 @@ export async function supabaseAdminFetch(
   }
 }
 
+export async function readSupabaseErrorMessage(res: Response | null, fallback: string): Promise<string> {
+  if (!res) return `${fallback}: database unreachable`;
+  const text = await res.text().catch(() => '');
+  if (!text) return `${fallback}: HTTP ${res.status}`;
+  try {
+    const parsed = JSON.parse(text) as { message?: string; details?: string; code?: string };
+    return parsed.message || parsed.details || `${fallback}: HTTP ${res.status}`;
+  } catch {
+    return `${fallback}: ${text.slice(0, 200)}`;
+  }
+}
+
 // =============================================================================
-// PERSISTED SECURITY STATE HELPERS (Migration 0006)
+// PERSISTED SECURITY STATE HELPERS (Migrations 0006 & 0010)
 // =============================================================================
 
 export async function isAdminSessionRevoked(env: Env, jti: string): Promise<boolean> {
@@ -240,7 +332,6 @@ export async function isAdminSessionRevoked(env: Env, jti: string): Promise<bool
       const rows = (await res.json()) as { jti?: string }[];
       return rows.length > 0;
     }
-    // Fail closed in production if revocation table cannot be checked
     if (isProductionEnv(env)) return true;
   }
 
@@ -283,72 +374,476 @@ export async function revokeAdminSession(
   return !isProductionEnv(env);
 }
 
+// =============================================================================
+// TWO-PHASE RETRY-SAFE WEBHOOK LIFECYCLE (Migration 0010)
+// =============================================================================
+
+export type WebhookBeginOutcome = 'claimed' | 'duplicate' | 'in_progress' | 'error';
+
 /**
- * Atomically claims a webhook (provider, event_id) in `public.processed_webhooks`.
- * Returns:
- * - 'claimed': first time seen, proceed with processing
- * - 'duplicate': already processed by this or another isolate, skip safely
- * - 'error': persistence unavailable in production (caller returns 503 so gateway retries)
+ * Phase 1 of two-phase webhook processing.
+ * Marks the event `processing` (never `processed`!) before business logic runs.
+ * If a previous attempt failed (or stalled > 5m), allows safe retry.
+ */
+export async function beginWebhookProcessing(
+  env: Env,
+  provider: string,
+  eventId: string,
+  eventType?: string | null,
+  payload?: Record<string, unknown> | null,
+): Promise<{ outcome: WebhookBeginOutcome; attemptCount: number }> {
+  const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
+  const normalizedEventId = eventId.trim().slice(0, 200);
+  const memKey = `${normalizedProvider}:${normalizedEventId}`;
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(env, 'rpc/begin_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: normalizedProvider,
+        p_event_id: normalizedEventId,
+        p_event_type: eventType || null,
+        p_payload: payload ? sanitizeAuditValue(payload) : null,
+      }),
+    });
+
+    if (res && res.ok) {
+      const rows = (await res.json()) as { outcome?: string; attempt_count?: number }[];
+      const row = Array.isArray(rows) ? rows[0] : (rows as { outcome?: string; attempt_count?: number });
+      const outcome = (row?.outcome || 'error') as WebhookBeginOutcome;
+      const attemptCount = Number(row?.attempt_count) || 1;
+      if (outcome === 'duplicate') {
+        runtimeState.processedWebhookIds.add(memKey);
+      }
+      return { outcome, attemptCount };
+    }
+
+    return { outcome: 'error', attemptCount: 0 };
+  }
+
+  if (isProductionEnv(env)) {
+    return { outcome: 'error', attemptCount: 0 };
+  }
+
+  // Local dev / test atomic two-phase tracking
+  return withKeyLock(`webhook:${memKey}`, async () => {
+    const nowIso = new Date().toISOString();
+    const existing = runtimeState.webhookEvents.get(memKey);
+
+    if (!existing) {
+      runtimeState.webhookEvents.set(memKey, {
+        provider: normalizedProvider,
+        eventId: normalizedEventId,
+        eventType: eventType || null,
+        status: 'processing',
+        attemptCount: 1,
+        lastError: null,
+        startedAt: nowIso,
+        processedAt: null,
+        updatedAt: nowIso,
+      });
+      return { outcome: 'claimed' as const, attemptCount: 1 };
+    }
+
+    if (existing.status === 'processed') {
+      return { outcome: 'duplicate' as const, attemptCount: existing.attemptCount };
+    }
+
+    const updatedMs = new Date(existing.updatedAt).getTime() || 0;
+    if (existing.status === 'processing' && Date.now() - updatedMs < 5 * 60 * 1000) {
+      return { outcome: 'in_progress' as const, attemptCount: existing.attemptCount };
+    }
+
+    const nextAttempt = existing.attemptCount + 1;
+    runtimeState.webhookEvents.set(memKey, {
+      ...existing,
+      eventType: eventType || existing.eventType,
+      status: 'processing',
+      attemptCount: nextAttempt,
+      lastError: null,
+      startedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    return { outcome: 'claimed' as const, attemptCount: nextAttempt };
+  });
+}
+
+/**
+ * Phase 2a: Mark webhook event permanently `processed` ONLY after all DB writes succeeded.
+ */
+export async function completeWebhookProcessing(
+  env: Env,
+  provider: string,
+  eventId: string,
+): Promise<boolean> {
+  const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
+  const normalizedEventId = eventId.trim().slice(0, 200);
+  const memKey = `${normalizedProvider}:${normalizedEventId}`;
+  const nowIso = new Date().toISOString();
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(env, 'rpc/complete_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: normalizedProvider,
+        p_event_id: normalizedEventId,
+      }),
+    });
+    if (!res || !res.ok) return false;
+  }
+
+  runtimeState.processedWebhookIds.add(memKey);
+  const existing = runtimeState.webhookEvents.get(memKey);
+  if (existing) {
+    runtimeState.webhookEvents.set(memKey, {
+      ...existing,
+      status: 'processed',
+      lastError: null,
+      processedAt: nowIso,
+      updatedAt: nowIso,
+    });
+  }
+  return true;
+}
+
+/**
+ * Phase 2b: Mark webhook event `failed` so gateway retries will re-execute business logic.
+ */
+export async function failWebhookProcessing(
+  env: Env,
+  provider: string,
+  eventId: string,
+  errorMessage: string,
+): Promise<boolean> {
+  const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
+  const normalizedEventId = eventId.trim().slice(0, 200);
+  const memKey = `${normalizedProvider}:${normalizedEventId}`;
+  const nowIso = new Date().toISOString();
+  const safeError = String(errorMessage || 'Webhook processing failed').slice(0, 1000);
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(env, 'rpc/fail_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: normalizedProvider,
+        p_event_id: normalizedEventId,
+        p_error: safeError,
+      }),
+    });
+    if (!res || !res.ok) return false;
+  }
+
+  runtimeState.processedWebhookIds.delete(memKey);
+  const existing = runtimeState.webhookEvents.get(memKey);
+  if (existing) {
+    runtimeState.webhookEvents.set(memKey, {
+      ...existing,
+      status: 'failed',
+      lastError: safeError,
+      processedAt: null,
+      updatedAt: nowIso,
+    });
+  }
+  return true;
+}
+
+/**
+ * @deprecated Prefer two-phase `beginWebhookProcessing` + `completeWebhookProcessing` / `failWebhookProcessing`.
  */
 export async function claimProcessedWebhook(
   env: Env,
   provider: string,
   eventId: string,
 ): Promise<'claimed' | 'duplicate' | 'error'> {
-  const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
-  const normalizedEventId = eventId.trim().slice(0, 200);
-  const memKey = `${normalizedProvider}:${normalizedEventId}`;
+  const result = await beginWebhookProcessing(env, provider, eventId);
+  if (result.outcome === 'in_progress') return 'duplicate';
+  return result.outcome;
+}
+
+// =============================================================================
+// PAYMENT LEDGER PERSISTENCE (`public.payments`)
+// =============================================================================
+
+export interface UpsertPaymentLedgerInput {
+  orderId?: string | null;
+  orderNumber: string;
+  provider: string;
+  gatewayOrderId?: string | null;
+  gatewayPaymentId?: string | null;
+  webhookEventId?: string | null;
+  amountSubunits: number;
+  currency?: string;
+  status: PaymentLedgerStatus;
+  attemptNumber?: number | null;
+  failureCode?: string | null;
+  failureReason?: string | null;
+  refundedAmountSubunits?: number | null;
+  refundStatus?: PaymentRefundStatus | null;
+  rawMeta?: Record<string, unknown>;
+}
+
+const TERMINAL_CAPTURED_STATUSES = new Set<PaymentLedgerStatus>([
+  'captured',
+  'partially_refunded',
+  'fully_refunded',
+  'refunded',
+]);
+const PRE_CAPTURE_OR_FAILED_STATUSES = new Set<PaymentLedgerStatus>([
+  'initiated',
+  'pending',
+  'created',
+  'authorized',
+  'failed',
+  'cancelled',
+]);
+
+export async function upsertPaymentLedger(
+  env: Env,
+  input: UpsertPaymentLedgerInput,
+): Promise<{ ok: boolean; paymentId?: string; status?: PaymentLedgerStatus; attemptNumber?: number; error?: string }> {
+  const provider = input.provider.trim().toLowerCase();
+  const currency = (input.currency || 'INR').trim().toUpperCase();
+  const amountSubunits = Math.max(0, Math.round(input.amountSubunits || 0));
+  const sanitizedMeta = sanitizeAuditValue(input.rawMeta || {}) as Record<string, unknown>;
 
   if (isSupabaseConfigured(env)) {
-    const res = await supabaseAdminFetch(env, 'processed_webhooks', {
+    const isUuid =
+      typeof input.orderId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.orderId);
+
+    const res = await supabaseAdminFetch(env, 'rpc/upsert_payment_ledger', {
       method: 'POST',
-      headers: { Prefer: 'return=minimal' },
       body: JSON.stringify({
-        provider: normalizedProvider,
-        event_id: normalizedEventId,
-        processed_at: new Date().toISOString(),
+        p_order_id: isUuid ? input.orderId : null,
+        p_order_number: input.orderNumber,
+        p_provider: provider,
+        p_gateway_order_id: input.gatewayOrderId || null,
+        p_gateway_payment_id: input.gatewayPaymentId || null,
+        p_webhook_event_id: input.webhookEventId || null,
+        p_amount_subunits: amountSubunits,
+        p_currency: currency,
+        p_status: input.status,
+        p_attempt_number: input.attemptNumber ?? null,
+        p_failure_code: input.failureCode || null,
+        p_failure_reason: input.failureReason ? input.failureReason.slice(0, 500) : null,
+        p_refunded_amount_subunits:
+          input.refundedAmountSubunits !== undefined && input.refundedAmountSubunits !== null
+            ? Math.max(0, Math.round(input.refundedAmountSubunits))
+            : null,
+        p_refund_status: input.refundStatus || null,
+        p_raw_meta: sanitizedMeta,
       }),
     });
 
-    if (res && (res.status === 200 || res.status === 201 || res.status === 204)) {
-      runtimeState.processedWebhookIds.add(memKey);
-      return 'claimed';
+    if (!res || !res.ok) {
+      const errMsg = await readSupabaseErrorMessage(res, 'Failed to persist payment ledger');
+      return { ok: false, error: errMsg };
     }
 
-    if (res && res.status === 409) {
-      runtimeState.processedWebhookIds.add(memKey);
-      return 'duplicate';
-    }
-
-    if (res) {
-      const errText = await res.text().catch(() => '');
-      if (errText.includes('23505') || errText.toLowerCase().includes('duplicate')) {
-        runtimeState.processedWebhookIds.add(memKey);
-        return 'duplicate';
-      }
-    }
-
-    if (isProductionEnv(env)) {
-      return 'error';
-    }
-  } else if (isProductionEnv(env)) {
-    return 'error';
+    const rows = (await res.json().catch(() => [])) as {
+      payment_id?: string;
+      status?: PaymentLedgerStatus;
+      attempt_number?: number;
+    }[];
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    return {
+      ok: true,
+      paymentId: row?.payment_id,
+      status: row?.status || input.status,
+      attemptNumber: Number(row?.attempt_number) || 1,
+    };
   }
 
-  // Development-only isolate fallback
-  if (runtimeState.processedWebhookIds.has(memKey)) {
-    return 'duplicate';
+  if (isProductionEnv(env)) {
+    return { ok: false, error: 'Database persistence is required for payment ledger in production.' };
   }
-  runtimeState.processedWebhookIds.add(memKey);
-  return 'claimed';
+
+  // Local dev / test ledger with identical out-of-order & deduplication rules
+  const nowIso = new Date().toISOString();
+  let existing = input.gatewayPaymentId
+    ? runtimeState.paymentLedger.find(
+        (p) => p.provider === provider && p.gatewayPaymentId === input.gatewayPaymentId,
+      )
+    : undefined;
+
+  if (!existing && input.gatewayOrderId) {
+    existing = runtimeState.paymentLedger.find(
+      (p) =>
+        p.orderNumber === input.orderNumber &&
+        p.provider === provider &&
+        p.gatewayOrderId === input.gatewayOrderId &&
+        (!p.gatewayPaymentId || p.gatewayPaymentId === input.gatewayPaymentId),
+    );
+  }
+
+  if (existing) {
+    if (
+      TERMINAL_CAPTURED_STATUSES.has(existing.status) &&
+      PRE_CAPTURE_OR_FAILED_STATUSES.has(input.status)
+    ) {
+      return {
+        ok: true,
+        paymentId: existing.id,
+        status: existing.status,
+        attemptNumber: existing.attemptNumber,
+      };
+    }
+
+    const nextAmount = amountSubunits > 0 ? amountSubunits : existing.amountSubunits;
+    const nextRefunded = Math.min(
+      nextAmount,
+      Math.max(0, input.refundedAmountSubunits ?? existing.refundedAmountSubunits),
+    );
+    const nextRefundStatus: PaymentRefundStatus =
+      input.refundStatus ||
+      (nextRefunded >= nextAmount && nextAmount > 0
+        ? 'fully_refunded'
+        : nextRefunded > 0
+          ? 'partially_refunded'
+          : existing.refundStatus);
+
+    existing.gatewayOrderId = input.gatewayOrderId || existing.gatewayOrderId;
+    existing.gatewayPaymentId = input.gatewayPaymentId || existing.gatewayPaymentId;
+    existing.webhookEventId = input.webhookEventId || existing.webhookEventId;
+    existing.amountSubunits = nextAmount;
+    existing.currency = currency || existing.currency;
+    existing.status = input.status;
+    existing.failureCode = input.failureCode || existing.failureCode;
+    existing.failureReason = input.failureReason || existing.failureReason;
+    existing.refundedAmountSubunits = nextRefunded;
+    existing.refundStatus = nextRefundStatus;
+    if (TERMINAL_CAPTURED_STATUSES.has(input.status)) {
+      existing.capturedAt = existing.capturedAt || nowIso;
+      existing.verifiedAt = existing.verifiedAt || nowIso;
+    }
+    if (input.status === 'failed' || input.status === 'cancelled') {
+      existing.failedAt = existing.failedAt || nowIso;
+    }
+    if (nextRefunded > 0 || input.status === 'partially_refunded' || input.status === 'fully_refunded' || input.status === 'refunded') {
+      existing.refundedAt = existing.refundedAt || nowIso;
+    }
+    existing.rawMeta = { ...existing.rawMeta, ...sanitizedMeta };
+    existing.updatedAt = nowIso;
+
+    return {
+      ok: true,
+      paymentId: existing.id,
+      status: existing.status,
+      attemptNumber: existing.attemptNumber,
+    };
+  }
+
+  const priorAttempts = runtimeState.paymentLedger.filter(
+    (p) => p.orderNumber === input.orderNumber,
+  );
+  const nextAttempt =
+    input.attemptNumber ??
+    (priorAttempts.reduce((max, p) => Math.max(max, p.attemptNumber), 0) + 1);
+  const refunded = Math.min(amountSubunits, Math.max(0, input.refundedAmountSubunits ?? 0));
+  const refundStatus: PaymentRefundStatus =
+    input.refundStatus ||
+    (refunded >= amountSubunits && amountSubunits > 0
+      ? 'fully_refunded'
+      : refunded > 0
+        ? 'partially_refunded'
+        : 'none');
+
+  const record: PaymentLedgerRecord = {
+    id: `pay_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    orderId: input.orderId || null,
+    orderNumber: input.orderNumber,
+    provider,
+    gatewayOrderId: input.gatewayOrderId || null,
+    gatewayPaymentId: input.gatewayPaymentId || null,
+    webhookEventId: input.webhookEventId || null,
+    amountSubunits,
+    currency,
+    status: input.status,
+    attemptNumber: nextAttempt,
+    failureCode: input.failureCode || null,
+    failureReason: input.failureReason || null,
+    refundedAmountSubunits: refunded,
+    refundStatus,
+    verifiedAt: TERMINAL_CAPTURED_STATUSES.has(input.status) ? nowIso : null,
+    capturedAt: TERMINAL_CAPTURED_STATUSES.has(input.status) ? nowIso : null,
+    failedAt: input.status === 'failed' || input.status === 'cancelled' ? nowIso : null,
+    refundedAt: refunded > 0 ? nowIso : null,
+    rawMeta: sanitizedMeta,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  runtimeState.paymentLedger.unshift(record);
+
+  return {
+    ok: true,
+    paymentId: record.id,
+    status: record.status,
+    attemptNumber: record.attemptNumber,
+  };
 }
+
+export async function listPaymentsForOrder(
+  env: Env,
+  orderNumber: string,
+  orderId?: string | null,
+): Promise<PaymentLedgerRecord[]> {
+  if (isSupabaseConfigured(env)) {
+    const isUuid =
+      typeof orderId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
+    const filter = isUuid
+      ? `or=(order_id.eq.${encodeURIComponent(orderId!)},order_number.eq.${encodeURIComponent(orderNumber)})`
+      : `order_number=eq.${encodeURIComponent(orderNumber)}`;
+
+    const res = await supabaseAdminFetch(
+      env,
+      `payments?${filter}&select=*&order=attempt_number.desc,created_at.desc&limit=50`,
+      { method: 'GET' },
+    );
+    if (res && res.ok) {
+      const rows = (await res.json()) as Record<string, unknown>[];
+      return rows.map((r) => ({
+        id: String(r.id),
+        orderId: r.order_id ? String(r.order_id) : null,
+        orderNumber: String(r.order_number || orderNumber),
+        provider: String(r.provider || ''),
+        gatewayOrderId: r.gateway_order_id ? String(r.gateway_order_id) : null,
+        gatewayPaymentId: r.gateway_payment_id ? String(r.gateway_payment_id) : null,
+        webhookEventId: r.webhook_event_id ? String(r.webhook_event_id) : null,
+        amountSubunits: Number(r.amount_subunits) || 0,
+        currency: String(r.currency || 'INR'),
+        status: (r.status as PaymentLedgerStatus) || 'pending',
+        attemptNumber: Number(r.attempt_number) || 1,
+        failureCode: r.failure_code ? String(r.failure_code) : null,
+        failureReason: r.failure_reason ? String(r.failure_reason) : null,
+        refundedAmountSubunits: Number(r.refunded_amount_subunits) || 0,
+        refundStatus: (r.refund_status as PaymentRefundStatus) || 'none',
+        verifiedAt: r.verified_at ? String(r.verified_at) : null,
+        capturedAt: r.captured_at ? String(r.captured_at) : null,
+        failedAt: r.failed_at ? String(r.failed_at) : null,
+        refundedAt: r.refunded_at ? String(r.refunded_at) : null,
+        rawMeta: (r.raw_meta || {}) as Record<string, unknown>,
+        createdAt: String(r.created_at || ''),
+        updatedAt: String(r.updated_at || ''),
+      }));
+    }
+  }
+
+  return runtimeState.paymentLedger.filter(
+    (p) => p.orderNumber === orderNumber || (orderId && p.orderId === orderId),
+  );
+}
+
+// =============================================================================
+// PENDING PAYMENT SESSIONS & IDEMPOTENCY
+// =============================================================================
 
 export async function savePendingPaymentSession(
   env: Env,
   session: PendingPaymentSession,
 ): Promise<boolean> {
   if (isSupabaseConfigured(env)) {
-    const expiresAt = new Date(session.createdAt + 1000 * 60 * 60 * 2).toISOString(); // 2h TTL
+    const expiresAt = new Date(session.createdAt + 1000 * 60 * 60 * 2).toISOString();
     const res = await supabaseAdminFetch(
       env,
       'pending_payment_sessions?on_conflict=gateway_order_id',
@@ -370,14 +865,13 @@ export async function savePendingPaymentSession(
       },
     );
     if (res && res.ok) {
-      // Keep short-lived token in isolate cache if same isolate handles verify immediately
       runtimeState.pendingPayments.set(session.gatewayOrderId, session);
       return true;
     }
-    if (isProductionEnv(env)) {
-      return false;
-    }
-  } else if (isProductionEnv(env)) {
+    return false;
+  }
+
+  if (isProductionEnv(env)) {
     return false;
   }
 
@@ -416,7 +910,7 @@ export async function getPendingPaymentSession(
         draftOrder: (row.draft_order || {}) as Record<string, unknown>,
       };
     }
-    if (isProductionEnv(env)) return null;
+    return null;
   }
 
   return mem;
@@ -439,31 +933,35 @@ export async function deletePendingPaymentSession(
 export async function findIdempotentOrder(
   env: Env,
   idempotencyKey: string,
-): Promise<{ orderNumber: string; guestAccessToken?: string } | null> {
+): Promise<{ orderNumber: string; requestHash?: string | null; guestAccessToken?: string } | null> {
   if (!idempotencyKey) return null;
 
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(
       env,
-      `idempotent_orders?idempotency_key=eq.${encodeURIComponent(idempotencyKey)}&select=order_number&limit=1`,
+      `idempotent_orders?idempotency_key=eq.${encodeURIComponent(idempotencyKey)}&select=order_number,request_hash&limit=1`,
       { method: 'GET' },
     );
     if (res && res.ok) {
-      const rows = (await res.json()) as { order_number?: string }[];
+      const rows = (await res.json()) as { order_number?: string; request_hash?: string | null }[];
       if (rows[0]?.order_number) {
         const mem = runtimeState.idempotentOrders.get(idempotencyKey);
         return {
           orderNumber: rows[0].order_number,
+          requestHash: rows[0].request_hash ?? mem?.requestHash ?? null,
           guestAccessToken: mem?.guestAccessToken,
         };
       }
+      return null;
     }
+    return null;
   }
 
   const cached = runtimeState.idempotentOrders.get(idempotencyKey);
   if (cached) {
     return {
       orderNumber: cached.orderNumber,
+      requestHash: cached.requestHash ?? null,
       guestAccessToken: cached.guestAccessToken,
     };
   }
@@ -476,12 +974,14 @@ export async function saveIdempotentOrder(
   orderNumber: string,
   orderId?: string | null,
   guestAccessToken?: string,
+  requestHash?: string | null,
 ): Promise<boolean> {
   if (!idempotencyKey || !orderNumber) return true;
 
   runtimeState.idempotentOrders.set(idempotencyKey, {
     orderNumber,
     orderId: orderId || null,
+    requestHash: requestHash || null,
     guestAccessToken,
     createdAt: Date.now(),
   });
@@ -496,12 +996,12 @@ export async function saveIdempotentOrder(
       body: JSON.stringify({
         idempotency_key: idempotencyKey,
         order_number: orderNumber,
+        request_hash: requestHash || null,
         ...(isUuid ? { order_id: orderId } : {}),
         created_at: new Date().toISOString(),
       }),
     });
-    if (res && res.ok) return true;
-    if (isProductionEnv(env)) return false;
+    return Boolean(res && res.ok);
   }
 
   return !isProductionEnv(env);
@@ -655,6 +1155,7 @@ export async function recordStockMovement(
 ): Promise<StockMovementEntry> {
   const full: StockMovementEntry = {
     ...entry,
+    movementType: entry.movementType || 'manual_adjustment',
     id: `mov_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     createdAt: new Date().toISOString(),
   };
@@ -678,6 +1179,7 @@ export async function recordStockMovement(
       delta: full.delta,
       previous_qty: full.previousQty,
       new_qty: full.newQty,
+      movement_type: full.movementType,
       reason: full.reason,
       reference_id: full.referenceId || null,
       ...(isUuid ? { actor_user_id: full.actorUserId } : {}),
@@ -688,4 +1190,3 @@ export async function recordStockMovement(
 
   return full;
 }
-
