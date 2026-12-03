@@ -5,13 +5,19 @@
   "type": "module",
   "scripts": {
     "dev": "next dev -p 3000 -H 0.0.0.0",
-    "build": "next build",
+    "build": "NODE_ENV=production next build",
     "start": "next start -p 3000 -H 0.0.0.0",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
     "clean": "rm -rf .next .open-next .wrangler",
     "lint": "eslint .",
-    "test": "vitest run",
-    "test:integration": "vitest run tests/integration"
+    "test": "vitest run tests/unit",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:e2e": "playwright test",
+    "cf:build": "NODE_ENV=production opennextjs-cloudflare build",
+    "cf:preview": "bun run cf:build && wrangler dev",
+    "cf:deploy": "bun run cf:build && wrangler deploy",
+    "cf:deploy:prod": "bun run cf:build && wrangler deploy --env production"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.119.2",
