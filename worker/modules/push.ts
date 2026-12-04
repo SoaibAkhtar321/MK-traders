@@ -252,7 +252,8 @@ async function upsertSubscriptionForUser(
     );
     if (!res || !res.ok) {
       const errMsg = res
-        ? await inspectSupabaseError(res, 'Failed to save push subscription.')
+        ? (await inspectSupabaseError('push_subscribe', res, 'Failed to save push subscription.'))
+            .safeMessage
         : 'Database unavailable.';
       return { ok: false, error: errMsg };
     }
@@ -328,7 +329,8 @@ async function deleteSubscriptionForUser(
     });
     if (!res || !res.ok) {
       const errMsg = res
-        ? await inspectSupabaseError(res, 'Failed to remove push subscription.')
+        ? (await inspectSupabaseError('push_unsubscribe', res, 'Failed to remove push subscription.'))
+            .safeMessage
         : 'Database unavailable.';
       return { ok: false, deletedCount: 0, error: errMsg };
     }
@@ -525,8 +527,12 @@ async function enqueuePushNotification(
       return { ok: true, duplicate: true, sentCount: 0 };
     }
     if (insertRes && !insertRes.ok) {
-      const errMsg = await inspectSupabaseError(insertRes, '');
-      if (/duplicate key|23505|unique/i.test(errMsg)) {
+      const inspected = await inspectSupabaseError(
+        'push_outbox_insert',
+        insertRes,
+        'Failed to enqueue push notification.',
+      );
+      if (inspected.sentinel === 'DUPLICATE_KEY') {
         return { ok: true, duplicate: true, sentCount: 0 };
       }
       return { ok: false, sentCount: 0 };
