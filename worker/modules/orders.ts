@@ -53,6 +53,7 @@ import type {
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
 import { sendLowStockAdminNotification, sendOrderNotification } from './notifications';
 import { buildPublicTrackingUrl, detectGatewayConfig, isCodEnabled } from './payments';
+import { dispatchAdminAlertPush, dispatchCustomerOrderPush } from './push';
 
 export const VALID_FULFILLMENT_STATUSES = new Set<FulfillmentStatusValue>([
   'pending',
@@ -2121,6 +2122,19 @@ export async function handleOrderRoutes(
       });
     }
 
+    const createdOrderNum = persisted.orderNumber || orderNumber;
+    await dispatchCustomerOrderPush(env, {
+      event: 'order_placed',
+      userId: verifiedUserId,
+      orderNumber: createdOrderNum,
+    });
+    await dispatchAdminAlertPush(env, {
+      event: 'admin_new_order',
+      orderNumber: createdOrderNum,
+      paymentMethod: requestedMethod,
+      provider: paymentProvider,
+    });
+
     return jsonResponse(
       {
         ok: true,
@@ -3136,6 +3150,13 @@ export async function handleOrderRoutes(
       });
     }
 
+    await dispatchCustomerOrderPush(env, {
+      event: 'refund_update',
+      userId: typeof existing.userId === 'string' ? existing.userId : null,
+      orderNumber,
+      eventKeySuffix: gatewayRefundId || String(cumulativeRefundedSubunits),
+    });
+
     return jsonResponse({
       ok: true,
       refund: refundRecord,
@@ -3509,6 +3530,46 @@ export async function handleOrderRoutes(
       }
     }
 
+    const orderOwnerId = typeof updated.userId === 'string' ? updated.userId : null;
+    if (
+      (updated.fulfillmentStatus === 'confirmed' || updated.fulfillmentStatus === 'packed') &&
+      prevFulfillment !== updated.fulfillmentStatus
+    ) {
+      await dispatchCustomerOrderPush(env, {
+        event: 'order_processing',
+        userId: orderOwnerId,
+        orderNumber,
+        eventKeySuffix: String(updated.fulfillmentStatus),
+      });
+    } else if (updated.fulfillmentStatus === 'shipped' && prevFulfillment !== 'shipped') {
+      await dispatchCustomerOrderPush(env, {
+        event: 'order_shipped',
+        userId: orderOwnerId,
+        orderNumber,
+        courierName: String(updated.courierName || ''),
+        eventKeySuffix: String(updated.trackingNumber || 'shipped'),
+      });
+    } else if (updated.fulfillmentStatus === 'delivered' && prevFulfillment !== 'delivered') {
+      await dispatchCustomerOrderPush(env, {
+        event: 'order_delivered',
+        userId: orderOwnerId,
+        orderNumber,
+      });
+    } else if (becameCancelled) {
+      await dispatchCustomerOrderPush(env, {
+        event: 'order_cancelled',
+        userId: orderOwnerId,
+        orderNumber,
+      });
+    } else if (becameRefunded) {
+      await dispatchCustomerOrderPush(env, {
+        event: 'refund_update',
+        userId: orderOwnerId,
+        orderNumber,
+        eventKeySuffix: String(updated.refundedSubunits ?? updated.refundedINR ?? 'refund'),
+      });
+    }
+
     return jsonResponse({
       ok: true,
       notificationSent,
@@ -3772,6 +3833,12 @@ export async function handleOrderRoutes(
       actorRole: 'customer',
     });
 
+    await dispatchAdminAlertPush(env, {
+      event: 'admin_bank_transfer_proof',
+      orderNumber,
+      eventKeySuffix: proofKey,
+    });
+
     return jsonResponse({
       ok: true,
       orderNumber,
@@ -3961,6 +4028,13 @@ export async function handleOrderRoutes(
       entityType: 'payment',
       entityId: orderNumber,
       changes: { wireReference: wireRef, receivedSubunits, receivedCurrency, notes },
+    });
+
+    await dispatchCustomerOrderPush(env, {
+      event: 'payment_confirmed',
+      userId: typeof existing.userId === 'string' ? existing.userId : null,
+      orderNumber,
+      eventKeySuffix: wireRef,
     });
 
     return jsonResponse({

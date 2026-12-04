@@ -7,6 +7,7 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Bell,
   Check,
   Copy,
   CreditCard,
@@ -39,6 +40,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { PushNotificationsCard } from '../components/PushNotificationsCard';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
 import { AdminAnalyticsTab } from '../components/admin/AdminAnalyticsTab';
@@ -1768,6 +1770,14 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                 <Plus className="w-4 h-4" />
                 <span>Upload New Product</span>
               </button>
+
+              <Link
+                href="/admin/settings#admin-push-notifications"
+                className="h-9 px-3.5 rounded-lg border border-[#C4A46A]/55 text-white hover:bg-[#173F32] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+              >
+                <Bell className="w-3.5 h-3.5 text-[#F0D89B]" />
+                <span>Push Alerts</span>
+              </Link>
 
               <Link
                 href="/shop"
@@ -4013,6 +4023,16 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
               </aside>
             </div>
           </form>
+        )}
+
+        {activeTab === 'settings' && (
+          <div className="mt-6 bg-white rounded-2xl border border-[#DFD7C8] p-5 sm:p-6">
+            <PushNotificationsCard
+              id="admin-push-notifications"
+              roleScope="admin"
+              accessToken={adminToken}
+            />
+          </div>
         )}
       </div>
 

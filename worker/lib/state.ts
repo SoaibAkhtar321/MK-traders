@@ -45,7 +45,8 @@ export type AuditEntityType =
   | 'role'
   | 'auth'
   | 'media'
-  | 'product_review';
+  | 'product_review'
+  | 'push';
 
 export interface AuditLogEntry {
   id: string;
@@ -166,6 +167,45 @@ export interface LocalEmailOutboxRecord {
   updatedAt: string;
 }
 
+export interface LocalPushSubscriptionRecord {
+  id: string;
+  userId: string;
+  roleScope: 'customer' | 'admin';
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  userAgent: string | null;
+  deviceLabel: string | null;
+  isActive: boolean;
+  lastSuccessAt: string | null;
+  lastError: string | null;
+  failureCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LocalPushOutboxRecord {
+  id: string;
+  eventKey: string;
+  audience: 'customer' | 'admin';
+  targetUserId: string | null;
+  orderNumber: string | null;
+  eventType: string;
+  title: string;
+  body: string;
+  targetUrl: string;
+  tag: string | null;
+  status: 'pending' | 'processing' | 'sent' | 'partial' | 'failed' | 'skipped';
+  attemptCount: number;
+  maxAttempts: number;
+  nextRetryAt: string;
+  deliveredCount: number;
+  lastError: string | null;
+  sentAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface WorkerRuntimeState {
   revokedAdminJtis: Map<string, number>;
   gatewayPrefs: GatewayPrefs;
@@ -187,6 +227,8 @@ export interface WorkerRuntimeState {
   paymentDisputes: PaymentDisputeRecord[];
   paymentProofs: Map<string, { data: Uint8Array; contentType: string; filename: string; uploadedAt: string }>;
   emailOutbox: Map<string, LocalEmailOutboxRecord>;
+  pushSubscriptions: LocalPushSubscriptionRecord[];
+  pushOutbox: Map<string, LocalPushOutboxRecord>;
   mediaMetadata: Record<string, unknown>[];
   roleAssignments: ManagedRoleAssignment[];
   auditLogs: AuditLogEntry[];
@@ -224,6 +266,8 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     paymentDisputes: [],
     paymentProofs: new Map<string, { data: Uint8Array; contentType: string; filename: string; uploadedAt: string }>(),
     emailOutbox: new Map<string, LocalEmailOutboxRecord>(),
+    pushSubscriptions: [],
+    pushOutbox: new Map<string, LocalPushOutboxRecord>(),
     mediaMetadata: [],
     roleAssignments: [],
     auditLogs: [],

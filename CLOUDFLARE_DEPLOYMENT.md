@@ -74,6 +74,11 @@ bunx wrangler secret put RAZORPAY_WEBHOOK_SECRET --env production
 # Transactional Emails (Resend + email_outbox)
 bunx wrangler secret put EMAIL_API_KEY --env production
 bunx wrangler secret put EMAIL_FROM --env production
+
+# Web Push Notifications (RFC 8291 + RFC 8292 VAPID)
+bunx wrangler secret put VAPID_PUBLIC_KEY --env production
+bunx wrangler secret put VAPID_PRIVATE_KEY --env production
+bunx wrangler secret put VAPID_SUBJECT --env production
 ```
 
 ## 5. Local Development, Build & Dry-Run Verification

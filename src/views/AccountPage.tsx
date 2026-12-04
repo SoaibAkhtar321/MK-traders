@@ -25,6 +25,7 @@ import {
   User,
 } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
+import { PushNotificationsCard } from '../components/PushNotificationsCard';
 import { SeoHead } from '../components/SeoHead';
 import { INDIAN_STATES } from '../config/business';
 import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
@@ -113,6 +114,10 @@ export function AccountPage() {
     const tabParam = searchParams?.get('tab') as AccountTab | null;
     if (tabParam && ['profile', 'orders', 'addresses', 'wishlist'].includes(tabParam)) {
       setActiveTab(tabParam);
+    }
+    const orderParam = searchParams?.get('order')?.trim();
+    if (orderParam) {
+      setExpandedOrderNumber(orderParam);
     }
   }, [searchParams]);
 
@@ -656,6 +661,12 @@ export function AccountPage() {
                         </div>
                       </div>
                     )}
+
+                    <PushNotificationsCard
+                      id="customer-push-notifications"
+                      roleScope="customer"
+                      accessToken={accessToken}
+                    />
 
                     <div className="flex flex-wrap gap-3 pt-1">
                       <button

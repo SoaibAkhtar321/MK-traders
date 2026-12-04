@@ -172,6 +172,8 @@ export interface Env {
   STRIPE_PUBLISHABLE_KEY?: string;
   EMAIL_FROM?: string;
   REQUIRE_ADMIN_MFA?: string;
+  VAPID_PUBLIC_KEY?: string;
+  VAPID_SUBJECT?: string;
 
   // Server-only Secrets (Cloudflare Secrets / local .dev.vars — NEVER NEXT_PUBLIC_*)
   SESSION_SECRET?: string;
@@ -190,6 +192,7 @@ export interface Env {
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
   EMAIL_API_KEY?: string;
+  VAPID_PRIVATE_KEY?: string;
   SHIPROCKET_EMAIL?: string;
   SHIPROCKET_PASSWORD?: string;
   CRON_SECRET?: string;

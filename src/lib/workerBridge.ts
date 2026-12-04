@@ -97,5 +97,8 @@ export function buildWorkerEnv(
     SHIPROCKET_EMAIL: readStringBinding(cfEnv, fromProcess, 'SHIPROCKET_EMAIL'),
     SHIPROCKET_PASSWORD: readStringBinding(cfEnv, fromProcess, 'SHIPROCKET_PASSWORD'),
     CRON_SECRET: readStringBinding(cfEnv, fromProcess, 'CRON_SECRET'),
+    VAPID_PUBLIC_KEY: readStringBinding(cfEnv, fromProcess, 'VAPID_PUBLIC_KEY'),
+    VAPID_PRIVATE_KEY: readStringBinding(cfEnv, fromProcess, 'VAPID_PRIVATE_KEY'),
+    VAPID_SUBJECT: readStringBinding(cfEnv, fromProcess, 'VAPID_SUBJECT'),
   };
 }

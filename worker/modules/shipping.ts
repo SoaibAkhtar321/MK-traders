@@ -5,6 +5,7 @@ import type { Env, FulfillmentStatusValue } from '../types';
 import { requireAdmin } from './auth';
 import { sendOrderNotification } from './notifications';
 import { findOrderByNumber, stripSensitiveOrderFields, updateAuthoritativeOrder } from './orders';
+import { dispatchCustomerOrderPush } from './push';
 
 /**
  * Shipping Provider Abstraction (Manual Admin Fulfillment active by default;
@@ -190,6 +191,30 @@ export async function handleShippingRoutes(
           totalINR: Number(updated.totalINR) || 0,
         });
       }
+    }
+
+    const orderOwnerId = typeof updated.userId === 'string' ? updated.userId : null;
+    if (requestedStatus === 'packed' && prevStatus !== 'packed') {
+      await dispatchCustomerOrderPush(env, {
+        event: 'order_processing',
+        userId: orderOwnerId,
+        orderNumber,
+        eventKeySuffix: 'packed',
+      });
+    } else if (requestedStatus === 'shipped' && prevStatus !== 'shipped') {
+      await dispatchCustomerOrderPush(env, {
+        event: 'order_shipped',
+        userId: orderOwnerId,
+        orderNumber,
+        courierName: String(updated.courierName || ''),
+        eventKeySuffix: String(updated.trackingNumber || 'shipped'),
+      });
+    } else if (requestedStatus === 'delivered' && prevStatus !== 'delivered') {
+      await dispatchCustomerOrderPush(env, {
+        event: 'order_delivered',
+        userId: orderOwnerId,
+        orderNumber,
+      });
     }
 
     return jsonResponse({

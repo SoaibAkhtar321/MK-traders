@@ -17,23 +17,24 @@ All relational schema definitions, atomic RPCs, and security policies live in fo
 13. `0013_analytics_ist_boundaries.sql` — Replaces `public.get_admin_analytics(p_from, p_to, p_granularity)` with strict `Asia/Kolkata` (IST) day/week/month bucketing, accurate partial/full refund net revenue accounting, and exact alignment with the Worker/UI analytics contract.
 14. `0014_international_multicurrency_payments.sql` — Forward-only international multi-currency extension: adds `base_amount_inr`, `base_amount_subunits`, `presentment_currency`, `presentment_amount_subunits`, `fx_rate_used`, `fx_rate_source`, `fx_rate_timestamp`, `settlement_currency`, `payment_provider`, `billing_address`, `bank_transfer_proof_key`, `bank_transfer_reference`, `dispute_status` on `public.orders`; multi-currency columns on `public.payments` and `public.order_refunds` (`idempotency_key` unique index scoped per `(order_number, idempotency_key)`); creates `public.payment_disputes` with strict `service_role`-only RLS; updates `get_admin_analytics` with mixed-currency-safe `byCurrency` breakdown.
 15. `0015_remediate_schema_and_analytics.sql` — Forward-only convergence migration: ensures `orders.request_hash`, `orders.refunded_inr`, `orders.gateway_order_id`, `orders.gateway_payment_id`, `orders.transaction_ref` and their partial indexes exist; updates `payments_provider_check` to include `'paypal'`; enforces unique partial indexes on `order_refunds(order_number, idempotency_key)` and `order_refunds(provider, gateway_refund_id)`; adds `business_settings.gateway_prefs jsonb` for persisted gateway toggles; replaces 29-argument `create_order_atomic` matching exact `orders`/`order_items` columns; and replaces `get_admin_analytics` with exact `order_items` snapshot joins and refund-netted multi-currency `byCurrency` accounting (`net_subunits`, `gross_subunits`, `refunded_subunits`, `revenue_inr`).
+16. `0016_web_push_notifications.sql` — Forward-only Web Push schema: creates `public.push_subscriptions` (multi-device per `user_id` + `role_scope` `'customer' | 'admin'`, strict owner + `is_admin()` RLS) and `public.push_notification_outbox` (`service_role`-only, `event_key` deduplication, retry tracking) with atomic `public.claim_due_push_outbox(p_limit)` (`FOR UPDATE SKIP LOCKED`).
 
 ## Monetary & Security Conventions
 
 - Monetary columns use `numeric(12, 2)` or exact integer minor-unit subunits (`amount_subunits`, `presentment_amount_subunits`) respecting ISO 4217 decimal exponents (`0`, `2`, `3`) to prevent floating-point drift on INR and foreign-currency totals, GST, volume discounts, and refunds.
 - Guest order access tokens are never stored in plaintext: `orders.guest_access_token_hash` stores a SHA-256 hex digest.
-- All privileged RPCs (`check_rate_limit`, `create_order_atomic`, `adjust_inventory_atomic`, `reserve_stock_atomic`, `commit_stock_reservation`, `release_stock_reservation`, `approve_return_restock_atomic`, `begin_webhook_processing`, `complete_webhook_processing`, `fail_webhook_processing`, `upsert_payment_ledger`, `sync_product_images_atomic`, `claim_due_email_outbox`, `get_admin_analytics`) revoke execution from `PUBLIC`, `anon`, and `authenticated` and grant `EXECUTE` strictly to `service_role`.
+- All privileged RPCs (`check_rate_limit`, `create_order_atomic`, `adjust_inventory_atomic`, `reserve_stock_atomic`, `commit_stock_reservation`, `release_stock_reservation`, `approve_return_restock_atomic`, `begin_webhook_processing`, `complete_webhook_processing`, `fail_webhook_processing`, `upsert_payment_ledger`, `sync_product_images_atomic`, `claim_due_email_outbox`, `claim_due_push_outbox`, `get_admin_analytics`) revoke execution from `PUBLIC`, `anon`, and `authenticated` and grant `EXECUTE` strictly to `service_role`.
 
 ## Row Level Security (RLS) Highlights
 
 - **Public Storefront Reads**: Anonymous and authenticated shoppers can read only `published` products, active categories, approved reviews, active banners, and public business settings.
-- **Customer Isolation**: `profiles`, `addresses`, `customer_wishlists`, `customer_carts`, and customer `orders` enforce `user_id = auth.uid()`.
+- **Customer Isolation**: `profiles`, `addresses`, `customer_wishlists`, `customer_carts`, `push_subscriptions`, and customer `orders` enforce `user_id = auth.uid()` (with `'admin'`-scoped push subscriptions additionally gated by `public.is_admin()`).
 - **Guest Order Privacy**: Guest orders are never directly readable by `anon`; lookups go through Worker `/api/orders/:orderNumber` or `POST /api/orders/lookup` with constant-time SHA-256 token verification.
-- **Internal Operational Tables**: `rate_limits`, `revoked_admin_sessions`, `processed_webhooks`, `pending_payment_sessions`, `idempotent_orders`, `email_outbox`, `payment_disputes`, and `audit_logs` have RLS enabled with zero `anon`/`authenticated` access (accessible only via `service_role`).
+- **Internal Operational Tables**: `rate_limits`, `revoked_admin_sessions`, `processed_webhooks`, `pending_payment_sessions`, `idempotent_orders`, `email_outbox`, `push_notification_outbox`, `payment_disputes`, and `audit_logs` have RLS enabled with zero `anon`/`authenticated` access (accessible only via `service_role`).
 
 ## Applying Migrations
 
-Apply migrations `0001` through `0015` in exact numerical order against your Supabase PostgreSQL instance (`supabase db push` or SQL Editor), then promote your first Super Admin account:
+Apply migrations `0001` through `0016` in exact numerical order against your Supabase PostgreSQL instance (`supabase db push` or SQL Editor), then promote your first Super Admin account:
 
 ```sql
 SELECT public.bootstrap_first_super_admin('<YOUR_AUTH_EMAIL>');

@@ -19,6 +19,7 @@ import {
   reconcilePendingPayments,
 } from './modules/payments';
 import { handleProductRoutes } from './modules/products';
+import { handlePushRoutes, processPushOutbox } from './modules/push';
 import { handleR2Routes } from './modules/r2';
 import { getShippingProviderStatus, handleShippingRoutes } from './modules/shipping';
 import { handleStorefrontRoutes } from './modules/storefront';
@@ -91,6 +92,7 @@ const workerHandler = {
               turnstileConfigured: envReport.configured.turnstile,
               adminMfaEnforced: envReport.configured.adminMfaEnforced,
               emailConfigured: isEmailConfigured(env),
+              webPushConfigured: envReport.configured.webPush,
               shippingProvider: shipping.activeProvider,
               paymentMode: gateway.mode,
               activePaymentProvider: gateway.activeProvider,
@@ -105,6 +107,7 @@ const workerHandler = {
           handleAnalyticsRoutes,
           handleAdminRoutes,
           handleCustomerRoutes,
+          handlePushRoutes,
           handleStorefrontRoutes,
           handleR2Routes,
           handleProductRoutes,
@@ -162,7 +165,11 @@ const workerHandler = {
     ctx: { waitUntil(promise: Promise<unknown>): void },
   ): Promise<void> {
     ctx.waitUntil(
-      Promise.allSettled([reconcilePendingPayments(env), processEmailOutbox(env)]),
+      Promise.allSettled([
+        reconcilePendingPayments(env),
+        processEmailOutbox(env),
+        processPushOutbox(env),
+      ]),
     );
   },
 };

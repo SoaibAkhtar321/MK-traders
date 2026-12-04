@@ -47,6 +47,8 @@
 | `PAYPAL_CLIENT_ID` | — | Public/server PayPal REST App Client ID |
 | `STRIPE_PUBLISHABLE_KEY` | — | Optional public Stripe publishable key |
 | `EMAIL_FROM` | — | Verified Resend sender address (e.g., `orders@mktraders.in`) |
+| `VAPID_PUBLIC_KEY` | — | Public ECDSA P-256 base64url VAPID application server key (also served safely via `/api/push/config`) |
+| `VAPID_SUBJECT` | — | VAPID contact URI (`mailto:orders@mktraders.in` or `https://mktraders.in`) required for push delivery |
 
 ---
 
@@ -68,6 +70,7 @@
 | `CASHFREE_CLIENT_SECRET` | Optional Cashfree Backend | Cashfree API secret |
 | `CASHFREE_WEBHOOK_SECRET` | Optional Cashfree Webhooks | Cashfree webhook signature verification |
 | `EMAIL_API_KEY` | Transactional Emails (Resend) | Resend API key for order, payment, shipping, refund, and low-stock notifications |
+| `VAPID_PRIVATE_KEY` | Web Push Notifications | Server-only ECDSA P-256 base64url VAPID private key for signing Web Push JWTs (never expose in client or `NEXT_PUBLIC_*`) |
 | `SHIPROCKET_EMAIL` | Optional Shiprocket Shipping | Shiprocket API account email (defaults to Manual Dispatch when unset) |
 | `SHIPROCKET_PASSWORD` | Optional Shiprocket Shipping | Shiprocket API password |
 | `CRON_SECRET` | Optional Manual Cron Trigger | Protects manual reconciliation endpoints if invoked outside Cloudflare Cron |

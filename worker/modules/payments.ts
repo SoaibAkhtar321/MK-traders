@@ -56,6 +56,7 @@ import { verifyTurnstileToken } from '../lib/turnstile';
 import type { DisputeStatusValue, Env, PaymentMethodKey, PaymentStatusValue } from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
 import { isEmailConfigured, sendOrderNotification } from './notifications';
+import { dispatchAdminAlertPush, dispatchCustomerOrderPush } from './push';
 import {
   createAuthoritativeOrder,
   findOrderByNumber,
@@ -828,6 +829,16 @@ export async function reconcilePendingPayments(env: Env): Promise<{
           trackingUrl: buildPublicTrackingUrl(env, orderNumber),
         });
       }
+      await dispatchCustomerOrderPush(env, {
+        event: 'payment_confirmed',
+        userId: typeof order.userId === 'string' ? order.userId : null,
+        orderNumber,
+      });
+      await dispatchAdminAlertPush(env, {
+        event: 'admin_new_order',
+        orderNumber,
+        provider,
+      });
       confirmedPaidCount += 1;
     } else if (
       gatewayOutcome === 'failed' ||
@@ -2113,6 +2124,17 @@ export async function handlePaymentRoutes(
             })
           : { sent: false };
 
+        await dispatchCustomerOrderPush(env, {
+          event: 'payment_confirmed',
+          userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+          orderNumber: session.orderNumber,
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: session.orderNumber,
+          provider: 'razorpay',
+        });
+
         return jsonResponse({
           verified: true,
           transactionRef: paymentId,
@@ -2259,6 +2281,17 @@ export async function handlePaymentRoutes(
             })
           : { sent: false };
 
+        await dispatchCustomerOrderPush(env, {
+          event: 'payment_confirmed',
+          userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+          orderNumber: session.orderNumber,
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: session.orderNumber,
+          provider: 'paypal',
+        });
+
         return jsonResponse({
           verified: true,
           transactionRef: capture.captureId,
@@ -2360,6 +2393,17 @@ export async function handlePaymentRoutes(
             })
           : { sent: false };
 
+        await dispatchCustomerOrderPush(env, {
+          event: 'payment_confirmed',
+          userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+          orderNumber: session.orderNumber,
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: session.orderNumber,
+          provider: 'stripe',
+        });
+
         return jsonResponse({
           verified: true,
           transactionRef: intent.id,
@@ -2453,6 +2497,17 @@ export async function handlePaymentRoutes(
             })
           : { sent: false };
 
+        await dispatchCustomerOrderPush(env, {
+          event: 'payment_confirmed',
+          userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+          orderNumber: session.orderNumber,
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: session.orderNumber,
+          provider: 'cashfree',
+        });
+
         return jsonResponse({
           verified: true,
           transactionRef: txRef,
@@ -2517,6 +2572,17 @@ export async function handlePaymentRoutes(
               trackingUrl,
             })
           : { sent: false };
+
+        await dispatchCustomerOrderPush(env, {
+          event: 'order_placed',
+          userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+          orderNumber: session.orderNumber,
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: session.orderNumber,
+          provider: 'bank_transfer',
+        });
 
         return jsonResponse({
           verified: true,
@@ -2751,6 +2817,16 @@ export async function handlePaymentRoutes(
             entityId: String(match.orderNumber),
             changes: { provider: 'razorpay', eventId, paymentId: gatewayPaymentId },
           });
+          await dispatchCustomerOrderPush(env, {
+            event: 'payment_confirmed',
+            userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+            orderNumber: String(match.orderNumber),
+          });
+          await dispatchAdminAlertPush(env, {
+            event: 'admin_new_order',
+            orderNumber: String(match.orderNumber),
+            provider: 'razorpay',
+          });
         } else if (eventType === 'payment.authorized' && gatewayOrderId) {
           const found = await findOrderForWebhook(env, gatewayOrderId, orderNumberHint, gatewayPaymentId);
           if (found) {
@@ -2814,6 +2890,12 @@ export async function handlePaymentRoutes(
                 actorRole: 'system',
               });
             }
+            await dispatchAdminAlertPush(env, {
+              event: 'admin_payment_failure',
+              orderNumber: String(match.orderNumber),
+              provider: 'razorpay',
+              eventKeySuffix: eventId,
+            });
           }
         } else if (
           eventType === 'refund.created' ||
@@ -2980,6 +3062,12 @@ export async function handlePaymentRoutes(
                   actorRole: 'system',
                 });
               }
+              await dispatchCustomerOrderPush(env, {
+                event: 'refund_update',
+                userId: typeof match.userId === 'string' ? match.userId : null,
+                orderNumber: String(match.orderNumber),
+                eventKeySuffix: refundId,
+              });
             }
           }
         } else if (
@@ -3047,6 +3135,12 @@ export async function handlePaymentRoutes(
               entityType: 'payment',
               entityId: String(match.orderNumber),
               changes: { provider: 'razorpay', disputeId, disputeAmount, disputeCurrency },
+            });
+            await dispatchAdminAlertPush(env, {
+              event: 'admin_payment_dispute',
+              orderNumber: String(match.orderNumber),
+              provider: 'razorpay',
+              eventKeySuffix: `${disputeId}:${mappedDisputeStatus}`,
             });
           }
         }
@@ -3178,6 +3272,16 @@ export async function handlePaymentRoutes(
               entityId: String(match.orderNumber),
               changes: { provider: 'stripe', eventId, paymentId: piId },
             });
+            await dispatchCustomerOrderPush(env, {
+              event: 'payment_confirmed',
+              userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+              orderNumber: String(match.orderNumber),
+            });
+            await dispatchAdminAlertPush(env, {
+              event: 'admin_new_order',
+              orderNumber: String(match.orderNumber),
+              provider: 'stripe',
+            });
           }
         } else if (eventType === 'payment_intent.payment_failed' && piId) {
           const found = await findOrderForWebhook(env, piId, orderNumberHint, piId);
@@ -3206,6 +3310,12 @@ export async function handlePaymentRoutes(
               );
               await releaseStockReservationForPayment(env, piId, 'Stripe payment failed');
             }
+            await dispatchAdminAlertPush(env, {
+              event: 'admin_payment_failure',
+              orderNumber: String(match.orderNumber),
+              provider: 'stripe',
+              eventKeySuffix: eventId,
+            });
           }
         }
 
@@ -3309,6 +3419,16 @@ export async function handlePaymentRoutes(
               entityId: String(match.orderNumber),
               changes: { provider: 'cashfree', eventId },
             });
+            await dispatchCustomerOrderPush(env, {
+              event: 'payment_confirmed',
+              userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+              orderNumber: String(match.orderNumber),
+            });
+            await dispatchAdminAlertPush(env, {
+              event: 'admin_new_order',
+              orderNumber: String(match.orderNumber),
+              provider: 'cashfree',
+            });
           }
         } else if (eventType === 'PAYMENT_FAILED_WEBHOOK' && orderIdStr) {
           const found = await findOrderForWebhook(env, orderIdStr, orderIdStr, cfPaymentId);
@@ -3336,6 +3456,12 @@ export async function handlePaymentRoutes(
               );
               await releaseStockReservationForPayment(env, orderIdStr, 'Cashfree payment failed');
             }
+            await dispatchAdminAlertPush(env, {
+              event: 'admin_payment_failure',
+              orderNumber: String(match.orderNumber),
+              provider: 'cashfree',
+              eventKeySuffix: eventId,
+            });
           }
         }
 
@@ -3488,6 +3614,16 @@ export async function handlePaymentRoutes(
             entityId: String(match.orderNumber),
             changes: { provider: 'paypal', eventId, captureId },
           });
+          await dispatchCustomerOrderPush(env, {
+            event: 'payment_confirmed',
+            userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
+            orderNumber: String(match.orderNumber),
+          });
+          await dispatchAdminAlertPush(env, {
+            event: 'admin_new_order',
+            orderNumber: String(match.orderNumber),
+            provider: 'paypal',
+          });
         } else if (
           eventType === 'PAYMENT.CAPTURE.DENIED' ||
           eventType === 'PAYMENT.CAPTURE.DECLINED'
@@ -3523,6 +3659,12 @@ export async function handlePaymentRoutes(
                 await releaseStockReservationForPayment(env, paypalOrderId, 'PayPal capture denied');
               }
             }
+            await dispatchAdminAlertPush(env, {
+              event: 'admin_payment_failure',
+              orderNumber: String(match.orderNumber),
+              provider: 'paypal',
+              eventKeySuffix: eventId,
+            });
           }
         } else if (eventType === 'PAYMENT.CAPTURE.REFUNDED') {
           const found = await findOrderForWebhook(env, paypalOrderId, orderNumberHint, captureId);
@@ -3646,6 +3788,12 @@ export async function handlePaymentRoutes(
               details: { provider: 'paypal', eventId, refundId, refundSubunits, refundCurrency },
               actorRole: 'system',
             });
+            await dispatchCustomerOrderPush(env, {
+              event: 'refund_update',
+              userId: typeof match.userId === 'string' ? match.userId : null,
+              orderNumber: String(match.orderNumber),
+              eventKeySuffix: refundId,
+            });
           }
         } else if (
           eventType === 'CUSTOMER.DISPUTE.CREATED' ||
@@ -3697,6 +3845,12 @@ export async function handlePaymentRoutes(
               title: `PayPal dispute ${nextDisputeStatus} (${disputeId})`,
               details: { provider: 'paypal', disputeId, disputeSubunits, disputeCurrency, eventId },
               actorRole: 'system',
+            });
+            await dispatchAdminAlertPush(env, {
+              event: 'admin_payment_dispute',
+              orderNumber: String(match.orderNumber),
+              provider: 'paypal',
+              eventKeySuffix: `${disputeId}:${nextDisputeStatus}`,
             });
           }
         }

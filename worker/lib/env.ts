@@ -24,6 +24,7 @@ export interface EnvValidationReport {
     googlePay: boolean;
     shiprocket: boolean;
     adminMfaEnforced: boolean;
+    webPush: boolean;
   };
 }
 
@@ -110,6 +111,15 @@ export function validateWorkerEnv(env: Env): EnvValidationReport {
     warnings.push('Stripe keys present but STRIPE_INDIA_ELIGIBLE is not enabled — Stripe remains gated.');
   }
 
+  if (
+    (env.VAPID_PUBLIC_KEY?.trim() || env.VAPID_PRIVATE_KEY?.trim()) &&
+    !(env.VAPID_PUBLIC_KEY?.trim() && env.VAPID_PRIVATE_KEY?.trim() && env.VAPID_SUBJECT?.trim())
+  ) {
+    warnings.push(
+      'Partial VAPID Web Push configuration detected — set VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, and VAPID_SUBJECT together.',
+    );
+  }
+
   return {
     environment,
     isProduction: isProd,
@@ -133,6 +143,11 @@ export function validateWorkerEnv(env: Env): EnvValidationReport {
       googlePay: isFlagEnabled(env.GOOGLE_PAY_ENABLED) && (hasRazorpayInternational || hasStripeEligible),
       shiprocket: Boolean(env.SHIPROCKET_EMAIL?.trim() && env.SHIPROCKET_PASSWORD?.trim()),
       adminMfaEnforced: isAdminMfaEnforced(env),
+      webPush: Boolean(
+        env.VAPID_PUBLIC_KEY?.trim() &&
+          env.VAPID_PRIVATE_KEY?.trim() &&
+          env.VAPID_SUBJECT?.trim(),
+      ),
     },
   };
 }
