@@ -11,7 +11,7 @@ import { handleAnalyticsRoutes } from './modules/analytics';
 import { handleAuthRoutes } from './modules/auth';
 import { handleCustomerRoutes } from './modules/customer';
 import { handleEnquiryRoutes } from './modules/enquiries';
-import { isEmailConfigured } from './modules/notifications';
+import { isEmailConfigured, processEmailOutbox } from './modules/notifications';
 import { handleOrderRoutes } from './modules/orders';
 import {
   detectGatewayConfig,
@@ -161,7 +161,9 @@ const workerHandler = {
     env: Env,
     ctx: { waitUntil(promise: Promise<unknown>): void },
   ): Promise<void> {
-    ctx.waitUntil(reconcilePendingPayments(env));
+    ctx.waitUntil(
+      Promise.allSettled([reconcilePendingPayments(env), processEmailOutbox(env)]),
+    );
   },
 };
 

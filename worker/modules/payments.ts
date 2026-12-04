@@ -3,8 +3,8 @@ import {
   areBankTransferDetailsConfigured,
   isDemoPromosEnabled,
 } from '../../src/config/business';
-import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
-import type { Product, ProductVariant } from '../../src/types/store';
+import { PRODUCTS } from '../../src/data/products';
+import type { Product } from '../../src/types/store';
 import {
   hmacSha256Base64,
   hmacSha256Hex,
@@ -22,8 +22,8 @@ import {
   deletePendingPaymentSession,
   failWebhookProcessing,
   getPendingPaymentSession,
+  inspectSupabaseError,
   isSupabaseConfigured,
-  readSupabaseErrorMessage,
   recordAuditLog,
   recordOrderEvent,
   recordStockMovement,
@@ -42,6 +42,7 @@ import {
   findOrderByNumber,
   stripSensitiveOrderFields,
   updateAuthoritativeOrder,
+  validateAndPriceOrderItems,
 } from './orders';
 
 const ALLOWED_METHODS: PaymentMethodKey[] = [
@@ -85,7 +86,7 @@ function generateOrderNumber(): string {
   return `MKT-${year}-${randomHex(3).toUpperCase()}`;
 }
 
-function findAuthoritativeProduct(productId: string): Product | null {
+function findDevLocalProductStock(productId: string): Product | null {
   const runtimeMatch = runtimeState.products.find(
     (p) => String(p.id) === productId,
   ) as unknown as Product | undefined;
@@ -93,11 +94,6 @@ function findAuthoritativeProduct(productId: string): Product | null {
     return runtimeMatch;
   }
   return PRODUCTS.find((p) => p.id === productId) || null;
-}
-
-function findAuthoritativeVariant(product: Product, variantId: string): ProductVariant | null {
-  const baseId = variantId.split('__')[0];
-  return product.variants.find((v) => v.id === variantId || v.id === baseId) || null;
 }
 
 function getStockKey(productId: string, variantId?: string | null): string {
@@ -212,8 +208,12 @@ export async function reserveStockForPendingPayment(
     });
 
     if (!rpcRes || !rpcRes.ok) {
-      const errMsg = await readSupabaseErrorMessage(rpcRes, 'Could not reserve inventory');
-      if (errMsg.includes('INSUFFICIENT_STOCK')) {
+      const inspected = await inspectSupabaseError(
+        'reserve_stock_atomic',
+        rpcRes,
+        'Could not reserve inventory at this time. Please retry shortly.',
+      );
+      if (inspected.sentinel === 'INSUFFICIENT_STOCK') {
         return {
           ok: false,
           status: 409,
@@ -221,7 +221,7 @@ export async function reserveStockForPendingPayment(
           message: 'One or more items do not have enough available stock to reserve.',
         };
       }
-      if (errMsg.includes('PRODUCT_NOT_FOUND')) {
+      if (inspected.sentinel === 'PRODUCT_NOT_FOUND') {
         return {
           ok: false,
           status: 400,
@@ -233,7 +233,7 @@ export async function reserveStockForPendingPayment(
         ok: false,
         status: 503,
         code: 'STOCK_RESERVATION_FAILED',
-        message: errMsg,
+        message: inspected.safeMessage,
       };
     }
 
@@ -285,7 +285,7 @@ export async function reserveStockForPendingPayment(
       const varBucket = runtimeState.stockLedger.get(varKey);
       const prodBucket = runtimeState.stockLedger.get(it.productId);
       const override = runtimeState.inventoryOverrides.get(it.productId);
-      const prod = findAuthoritativeProduct(it.productId);
+      const prod = findDevLocalProductStock(it.productId);
 
       let avail: number | null = null;
       let reserved = 0;
@@ -365,9 +365,14 @@ export async function commitStockReservationForPayment(
       body: JSON.stringify({ p_gateway_order_id: gatewayOrderId }),
     });
     if (!res || !res.ok) {
+      const inspected = await inspectSupabaseError(
+        'commit_stock_reservation',
+        res,
+        'Failed to commit stock reservation.',
+      );
       return {
         ok: false,
-        error: await readSupabaseErrorMessage(res, 'Failed to commit stock reservation'),
+        error: inspected.safeMessage,
       };
     }
     return { ok: true };
@@ -1092,149 +1097,28 @@ export async function handlePaymentRoutes(
       );
     }
 
-    // Authoritative server-side price, MOQ, and stock validation
-    let computedSubtotalINR = 0;
-    const verifiedItems: Record<string, unknown>[] = [];
-
-    for (const rawItem of rawItems) {
-      const item = rawItem as Record<string, unknown>;
-      const productId = typeof item?.productId === 'string' ? item.productId.trim() : '';
-      const variantId = typeof item?.variantId === 'string' ? item.variantId.trim() : '';
-      const qty = Number(item?.quantity);
-
-      if (!productId || !variantId || !Number.isInteger(qty) || qty < 1 || qty > 500) {
-        return jsonError(
-          'Each cart item must specify a valid product, variant, and quantity (1–500).',
-          400,
-          'INVALID_LINE_ITEM',
-        );
-      }
-
-      const catalogProduct = findAuthoritativeProduct(productId);
-      if (!catalogProduct) {
-        return jsonError(
-          `Product "${productId}" is no longer available in the catalog.`,
-          400,
-          'PRODUCT_NOT_FOUND',
-        );
-      }
-
-      if (
-        catalogProduct.status === 'draft' ||
-        catalogProduct.status === 'archived' ||
-        catalogProduct.availability === 'out_of_stock'
-      ) {
-        return jsonError(
-          `"${catalogProduct.name}" is currently unavailable for purchase.`,
-          400,
-          'PRODUCT_UNAVAILABLE',
-        );
-      }
-
-      const catalogVariant = findAuthoritativeVariant(catalogProduct, variantId);
-      if (!catalogVariant) {
-        return jsonError(
-          `Selected pack/variant "${variantId}" for "${catalogProduct.name}" was not found.`,
-          400,
-          'VARIANT_NOT_FOUND',
-        );
-      }
-
-      if (catalogVariant.inStock === false) {
-        return jsonError(
-          `"${catalogProduct.name} (${catalogVariant.label})" is currently out of stock.`,
-          400,
-          'OUT_OF_STOCK',
-        );
-      }
-
-      const moq =
-        catalogVariant.minOrderQty && catalogVariant.minOrderQty > 1
-          ? catalogVariant.minOrderQty
-          : 1;
-      if (qty < moq) {
-        return jsonError(
-          `"${catalogProduct.name}" requires a minimum order quantity of ${moq}.`,
-          400,
-          'BELOW_MOQ',
-        );
-      }
-
-      const volDiscount = getApplicableVolumeDiscount(catalogVariant.volumeDiscounts, qty);
-      const authoritativeUnitPriceINR = Math.round(
-        catalogVariant.priceINR * (1 - volDiscount / 100),
-      );
-      const lineTotalINR = authoritativeUnitPriceINR * qty;
-
-      computedSubtotalINR += lineTotalINR;
-
-      verifiedItems.push({
-        productId: catalogProduct.id,
-        productSlug: catalogProduct.slug,
-        productName: catalogProduct.name,
-        categoryName: catalogProduct.categoryName,
-        imageSrc: catalogProduct.images[0]?.src || '',
-        imageAlt: catalogProduct.images[0]?.alt || catalogProduct.name,
-        variantId,
-        variantLabel: catalogVariant.label,
-        sellingUnit: catalogVariant.sellingUnit,
-        sku: catalogVariant.sku,
-        selectedSize:
-          typeof item.selectedSize === 'string' ? item.selectedSize.slice(0, 40) : undefined,
-        selectedColor:
-          typeof item.selectedColor === 'string' ? item.selectedColor.slice(0, 40) : undefined,
-        attributesSnapshot:
-          item.attributesSnapshot && typeof item.attributesSnapshot === 'object'
-            ? item.attributesSnapshot
-            : {
-                categorySlug: catalogProduct.category,
-                weightOrSize: catalogVariant.weightOrSize || undefined,
-                sellingUnit: catalogVariant.sellingUnit,
-              },
-        baseUnitPriceINR: catalogVariant.priceINR,
-        unitPriceINR: authoritativeUnitPriceINR,
-        volumeDiscountPercent: volDiscount,
-        minOrderQty: moq,
-        quantity: qty,
-        lineTotalINR,
-      });
-    }
-
-    const rawPromo = typeof body.promoCode === 'string' ? body.promoCode.trim().toUpperCase() : '';
-    const promosAllowed = isDemoPromosEnabled(env.ENABLE_DEMO_PROMOS, isProductionEnv(env));
-    const promoRule =
-      rawPromo && promosAllowed ? BUSINESS_CONFIG.demoPromoCodes[rawPromo] : undefined;
-    const discountINR = promoRule
-      ? Math.round((computedSubtotalINR * promoRule.percentOff) / 100)
-      : 0;
-    const appliedPromoCode = promoRule ? rawPromo : null;
-
+    // Authoritative server-side price, MOQ, stock, promo, shipping, and tax calculation (Supabase-backed in prod)
+    const countryCode =
+      typeof customer.countryCode === 'string' && customer.countryCode.trim()
+        ? customer.countryCode.trim().toUpperCase().slice(0, 6)
+        : 'IN';
     const shippingMethod = String(body.shippingMethod || 'domestic_standard');
-    const isDomestic = shippingMethod.startsWith('domestic_');
-    let shippingINR: number | null = 0;
-
-    if (shippingMethod === 'domestic_express') {
-      shippingINR = BUSINESS_CONFIG.domesticShipping.expressRateINR;
-    } else if (shippingMethod === 'domestic_standard') {
-      shippingINR =
-        computedSubtotalINR >= BUSINESS_CONFIG.domesticShipping.freeThresholdINR
-          ? 0
-          : BUSINESS_CONFIG.domesticShipping.standardRateINR;
-    } else if (shippingMethod === 'international_quote' || shippingMethod === 'export_freight_quote') {
-      shippingINR = null;
-    } else {
-      shippingINR =
-        computedSubtotalINR >= BUSINESS_CONFIG.domesticShipping.freeThresholdINR
-          ? 0
-          : BUSINESS_CONFIG.domesticShipping.standardRateINR;
+    const priced = await validateAndPriceOrderItems(env, rawItems, {
+      shippingMethod,
+      countryCode,
+      promoCode: typeof body.promoCode === 'string' ? body.promoCode : undefined,
+    });
+    if (!priced.ok) {
+      return jsonError(priced.message, priced.status, priced.code);
     }
 
-    const taxableAmount = Math.max(0, computedSubtotalINR - discountINR);
-    const taxINR = isDomestic
-      ? Math.round((taxableAmount * BUSINESS_CONFIG.domesticShipping.estimatedGstPercent) / 100)
-      : 0;
-
-    const totalINR = Math.max(1, taxableAmount + (shippingINR ?? 0) + taxINR);
+    const verifiedItems: Record<string, unknown>[] = priced.items.map((it) => ({ ...it }));
+    const computedSubtotalINR = priced.subtotalINR;
+    const discountINR = priced.discountINR;
+    const appliedPromoCode = priced.promoCode;
+    const shippingINR = priced.shippingINR;
+    const taxINR = priced.taxINR;
+    const totalINR = Math.max(1, priced.totalINR);
     const amountSubunits = totalINR * 100;
     const orderNumber = generateOrderNumber();
 
@@ -2409,10 +2293,15 @@ export async function handlePaymentRoutes(
         await completeWebhookProcessing(env, 'razorpay', eventId);
         return jsonResponse({ received: true, eventId, eventType });
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Razorpay webhook processing failed';
+        const diagMessage = err instanceof Error ? err.message : 'Razorpay webhook processing failed';
+        console.error('[webhook:razorpay] processing failed:', diagMessage.slice(0, 200));
         // Phase 2b: Mark failed so gateway retries WILL re-run cleanly!
-        await failWebhookProcessing(env, 'razorpay', eventId, message);
-        return jsonError(message, 500, 'WEBHOOK_PROCESSING_FAILED');
+        await failWebhookProcessing(env, 'razorpay', eventId, diagMessage.slice(0, 300));
+        return jsonError(
+          'Webhook processing failed; event marked for safe retry.',
+          500,
+          'WEBHOOK_PROCESSING_FAILED',
+        );
       }
     }
 
@@ -2554,9 +2443,14 @@ export async function handlePaymentRoutes(
         await completeWebhookProcessing(env, 'stripe', eventId);
         return jsonResponse({ received: true, eventId, eventType });
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Stripe webhook processing failed';
-        await failWebhookProcessing(env, 'stripe', eventId, message);
-        return jsonError(message, 500, 'WEBHOOK_PROCESSING_FAILED');
+        const diagMessage = err instanceof Error ? err.message : 'Stripe webhook processing failed';
+        console.error('[webhook:stripe] processing failed:', diagMessage.slice(0, 200));
+        await failWebhookProcessing(env, 'stripe', eventId, diagMessage.slice(0, 300));
+        return jsonError(
+          'Webhook processing failed; event marked for safe retry.',
+          500,
+          'WEBHOOK_PROCESSING_FAILED',
+        );
       }
     }
 
@@ -2676,9 +2570,14 @@ export async function handlePaymentRoutes(
         await completeWebhookProcessing(env, 'cashfree', eventId);
         return jsonResponse({ received: true, eventId, eventType });
       } catch (err) {
-        const message = err instanceof Error ? err.message : 'Cashfree webhook processing failed';
-        await failWebhookProcessing(env, 'cashfree', eventId, message);
-        return jsonError(message, 500, 'WEBHOOK_PROCESSING_FAILED');
+        const diagMessage = err instanceof Error ? err.message : 'Cashfree webhook processing failed';
+        console.error('[webhook:cashfree] processing failed:', diagMessage.slice(0, 200));
+        await failWebhookProcessing(env, 'cashfree', eventId, diagMessage.slice(0, 300));
+        return jsonError(
+          'Webhook processing failed; event marked for safe retry.',
+          500,
+          'WEBHOOK_PROCESSING_FAILED',
+        );
       }
     }
 

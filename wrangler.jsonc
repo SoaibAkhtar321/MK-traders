@@ -1,12 +1,16 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "mk-traders",
-  "main": ".open-next/worker.js",
+  "main": "worker/open-next-entry.ts",
   "compatibility_date": "2026-11-29",
   // Required by @opennextjs/cloudflare for Next.js App Router runtime APIs
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "observability": {
     "enabled": true
+  },
+  // Unified single-worker cron trigger: reconciles stale pending payments and flushes email outbox retries
+  "triggers": {
+    "crons": ["*/15 * * * *"]
   },
   "assets": {
     "directory": ".open-next/assets",
@@ -18,10 +22,8 @@
       "binding": "WORKER_SELF_REFERENCE",
       "service": "mk-traders"
     }
-    // Optional: Bind the dedicated API Worker (`wrangler.api.jsonc`) once deployed:
-    // { "binding": "API_WORKER", "service": "mk-traders-api" }
   ],
-  // R2 bucket binding preserved so `/api/media/*` works both in single-worker and split-worker topologies
+  // R2 bucket binding for `/api/media/*` product and hero asset storage
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",
@@ -39,6 +41,9 @@
       "name": "mk-traders",
       "observability": {
         "enabled": true
+      },
+      "triggers": {
+        "crons": ["*/15 * * * *"]
       },
       "services": [
         {

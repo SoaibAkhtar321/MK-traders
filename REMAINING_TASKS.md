@@ -16,53 +16,59 @@ This document records **verified codebase implementation**, **test suites**, and
 7. `0007_admin_analytics_inventory_orders_seo.sql` — Admin analytics, inventory movements, SEO fields.
 8. `0008_storefront_wishlist_restock_reviews.sql` — Wishlists, restock alerts, verified product reviews.
 9. `0009_official_business_settings.sql` — Verified M.K. Traders GSTIN, IEC, Udyam MSME, address, phone `+91 80573 84418`, email `mktrader8057@gmail.com`.
-10. `0010_p0_p1_orders_payments_inventory_images_analytics.sql` — Atomic order creation with advisory-lock idempotency, unified `adjust_inventory_atomic` RPC, payment-based `get_admin_analytics`, payment ledger (`upsert_payment_ledger`), webhook lifecycle (`claim/complete/fail`), and `sync_product_images_atomic`. Explicit `DROP FUNCTION IF EXISTS` statements precede replaced signatures.
+10. `0010_p0_p1_orders_payments_inventory_images_analytics.sql` — Atomic order creation with advisory-lock idempotency, unified `adjust_inventory_atomic`, `reserve_stock_atomic` / `commit_stock_reservation` / `release_stock_reservation`, `approve_return_restock_atomic`, `upsert_payment_ledger`, two-phase webhook RPCs (`begin_webhook_processing` / `complete_webhook_processing` / `fail_webhook_processing`), and `sync_product_images_atomic`.
 11. `0011_showroom_location_settings.sql` — Adds `showroom_label`, `showroom_latitude` (`28.9055750`), and `showroom_longitude` (`79.0057781`) columns to `public.business_settings`.
+12. `0012_email_outbox.sql` — Adds persistent `public.email_outbox` (`service_role`-only RLS) and atomic `claim_due_email_outbox` RPC for transactional email retry & deduplication.
+13. `0013_analytics_ist_boundaries.sql` — Replaces `public.get_admin_analytics` with strict `Asia/Kolkata` (IST) day/week/month bucketing, accurate partial/full refund net revenue accounting, and exact alignment with the Worker/UI payload contract.
 
 > Note: There is no standalone `supabase/seed.sql` file; initial catalog definitions live in `src/data/products.ts` and `src/data/categories.ts`.
 
-### Storefront, Admin & Worker Features
-- **Security & Auth**: Persisted rate limiting (`worker/lib/rateLimit.ts`), Turnstile verification on signup/enquiries/guest checkout, Supabase Auth JWT + `public.user_roles` (`admin`/`super_admin`) + AAL2 MFA enforcement (`REQUIRE_ADMIN_MFA`), guest order privacy via SHA-256 hashed access tokens (`POST /api/orders/lookup` and `X-Order-Token` header).
-- **Inventory & Media**: Unified `adjust_inventory_atomic` RPC with `manual_adjustment` / order stock tracking; multi-image persistence via `sync_product_images_atomic`, primary image toggle, last-image guard, and R2 orphaned object deletion (`worker/modules/r2.ts`).
-- **Category Attributes & Units**: `src/config/categoryAttributes.ts` wired across Admin product editor, `ProductDetailPage`, `CartDrawer`/`CartPage`, `CheckoutPage`, `TrackOrderPage`, order confirmation/invoices, and validated server-side in `worker/modules/products.ts`.
-- **Contact & Showroom Consistency**: Single source of truth in `BusinessSettings` defaulting to `+91 80573 84418` (`tel:+918057384418` and `https://wa.me/918057384418` "Chat on WhatsApp" buttons across Contact, Product/Bulk Enquiries, Footer, Policies, Order Emails, `llms.txt`, `llms-full.txt`, and `Organization`/`LocalBusiness` JSON-LD). Showroom map section (`#visit-showroom`) with lazy Google Maps embed (`28.9055750, 79.0057781`), directions link, and `GeoCoordinates` + `hasMap` schema.
-- **Launch Hygiene**:
-  - Demo promo codes (`DEMO10`, `WELCOME5`) are disabled in production unless `ENABLE_DEMO_PROMOS=true` (Worker) and `NEXT_PUBLIC_ENABLE_DEMO_PROMOS=true` (client) are explicitly set.
-  - Direct Bank Transfer option & placeholder bank credentials remain hidden and rejected (`503 BANK_TRANSFER_UNAVAILABLE`) while `BUSINESS_CONFIG.bankTransferPlaceholders` contains `[Insert ...]` strings.
-  - Bracketed `[Insert ...]` strings are filtered from `ProductDetailPage` specification tables and removed from public policy copy.
-  - Manual dispatch tracking in `worker/modules/shipping.ts` persists courier name & tracking numbers without fabricating events.
+### Storefront, Admin & Worker Architecture
+- **Unified Single Cloudflare Worker**: `wrangler.jsonc` deploys via `"main": "worker/open-next-entry.ts"` with `@opennextjs/cloudflare`, `MEDIA_BUCKET`, `ASSETS`, `WORKER_SELF_REFERENCE`, and `triggers.crons: ["*/15 * * * *"]`. `src/app/api/[...path]/route.ts` bridges `/api/*` directly into `worker/index.ts` with Cloudflare runtime bindings via `getCloudflareContext({ async: true })`.
+- **Server-Authoritative Checkout Pricing**: Both `POST /api/orders` and `POST /api/payments/create-order` price items exclusively via `validateAndPriceOrderItems` -> `loadAuthoritativeProducts`, failing closed (`503 CATALOG_UNAVAILABLE`) in production when Supabase is unavailable and never backfilling missing products from static catalogs.
+- **Security & Error Hygiene**:
+  - Persisted rate limiting (`worker/lib/rateLimit.ts`) trusts only validated `cf-connecting-ip` headers (ignoring spoofable `x-forwarded-for` / `x-real-ip`).
+  - All Supabase database failures are inspected server-side (`inspectSupabaseError`) and return safe generic client messages with stable error codes — never raw PostgreSQL/PostgREST SQL errors.
+  - Supabase Auth JWT + `public.user_roles` (`admin`/`super_admin`) + AAL2 MFA enforcement (`REQUIRE_ADMIN_MFA`), guest order privacy via SHA-256 hashed access tokens (`POST /api/orders/lookup` and `X-Order-Token` header).
+- **Email Outbox & Cron**: Transactional order/payment/shipping/refund notifications persist to `email_outbox` (`event_key` deduplicated, exponential backoff retries, test-domain guard) and are flushed by `processEmailOutbox` alongside `reconcilePendingPayments` in `worker/index.ts` `scheduled()`.
+- **SEO & Analytics**:
+  - `get_admin_analytics` and `worker/modules/analytics.ts` bucket strictly in `Asia/Kolkata` (IST) and fail closed with 503 in production on DB error.
+  - `src/app/sitemap.ts` uses real `updatedAt` timestamps (omitting fabricated `new Date()`), excludes `/llms.txt`, and `src/app/admin/layout.tsx` enforces `noindex, nofollow, nocache`.
 
 ---
 
-## 2. Payment Provider Code-Trace Status
+## 2. Payment Provider Status
 
-| Provider | Server Order Creation (`POST /api/payments/create-order`) | Server Verification (`POST /api/payments/verify`) | Webhook Handler (`POST /api/payments/webhook/:provider`) | Client Checkout UI (`src/views/PaymentPage.tsx`) | Live API Test Status |
+| Provider | Server Order Creation (`POST /api/payments/create-order`) | Server Verification (`POST /api/payments/verify`) | Webhook Handler (`POST /api/payments/webhook/:provider`) | Client Checkout UI (`src/views/PaymentPage.tsx`) | Production Default |
 |---|---|---|---|---|---|
-| **Razorpay** | Implemented (`https://api.razorpay.com/v1/orders`, Basic Auth, subunit `INR * 100`, `reserveStockForPendingPayment`, `upsertPaymentLedger`) | Implemented (HMAC-SHA256 `orderId\|paymentId` with `RAZORPAY_KEY_SECRET`, commits reservation, updates order & ledger) | Implemented (`x-razorpay-signature` HMAC-SHA256 check with `RAZORPAY_WEBHOOK_SECRET`, amount/currency validation, two-phase webhook claim/complete/fail) | **Implemented** (loads `checkout.razorpay.com/v1/checkout.js`, opens Razorpay Checkout modal, calls `/api/payments/verify`) | **Not run locally** (no live/test Razorpay credentials in sandbox) |
-| **Stripe** | Implemented (`https://api.stripe.com/v1/payment_intents`, INR subunits, `reserveStockForPendingPayment`, `upsertPaymentLedger`) | Implemented (queries Stripe PaymentIntent API, verifies `status === 'succeeded'`, amount, currency) | Implemented (`stripe-signature` timestamp + HMAC-SHA256 verification with `STRIPE_WEBHOOK_SECRET`, two-phase webhook lifecycle) | Partial (`PaymentPage.tsx` does not embed Stripe Elements Card UI; relies on redirect/external completion or verify call) | **Not run locally** (no Stripe keys in sandbox) |
-| **Cashfree** | Implemented (`api.cashfree.com` / `sandbox.cashfree.com`, creates `payment_session_id`) | Implemented (queries Cashfree Orders API, verifies `order_status === 'PAID'`) | Implemented (`x-webhook-signature` + timestamp HMAC-SHA256 verification with `CASHFREE_WEBHOOK_SECRET`) | Partial (`PaymentPage.tsx` does not embed Cashfree JS SDK drop-in modal; relies on verify call) | **Not run locally** (no Cashfree keys in sandbox) |
+| **Razorpay** | Implemented (authoritative Supabase pricing, subunit `INR * 100`, `reserveStockForPendingPayment`, `upsertPaymentLedger`) | Implemented (HMAC-SHA256 `orderId\|paymentId`, commits reservation, updates order & ledger) | Implemented (`x-razorpay-signature` HMAC-SHA256, amount/currency validation, two-phase claim/complete/fail, partial/full refunds) | **Complete** (Razorpay Checkout JS modal + `/api/payments/verify`) | **Primary (`PAYMENT_PROVIDER=razorpay`)** |
+| **Stripe** | Implemented (optional backend provider via env secrets) | Implemented (queries Stripe PaymentIntent API) | Implemented (`stripe-signature` verification, two-phase lifecycle) | Backend-only (no Stripe Elements UI in `PaymentPage.tsx`) | Optional |
+| **Cashfree** | Implemented (optional backend provider via env secrets) | Implemented (queries Cashfree Orders API) | Implemented (`x-webhook-signature` + timestamp HMAC-SHA256) | Backend-only (no Cashfree drop-in SDK UI in `PaymentPage.tsx`) | Optional |
 
 ---
 
-## 3. Automated Checks
+## 3. Automated Checks (Bun)
 
-- `npm run typecheck` — TypeScript check across Next.js app & Worker.
-- `npm run lint` — ESLint flat config (`eslint-config-next` + `typescript-eslint`).
-- `npm test` — Vitest unit tests (`tests/unit/*.test.{ts,tsx}`).
-- `npm run test:integration` — Postgres/Supabase RPC integration tests (`tests/integration/supabase.test.ts`), gated on `SUPABASE_TEST_URL` and `SUPABASE_TEST_SERVICE_KEY`.
-- `npx playwright test` — Playwright smoke & `@axe-core/playwright` accessibility checks (`tests/e2e/smoke.spec.ts`).
+- `bun run typecheck` — TypeScript check across Next.js app & Worker.
+- `bun run lint` — ESLint flat config (`eslint-config-next` + `typescript-eslint`).
+- `bun run test:unit` — Vitest unit & local-worker tests (`tests/unit/*.test.{ts,tsx}`).
+- `bun run test:integration` — Live staging Postgres/Supabase RPC integration tests (`tests/integration/supabase.test.ts`), gated on `SUPABASE_TEST_URL` and `SUPABASE_TEST_SERVICE_KEY`.
+- `bun run build` — Production Next.js build.
+- `bun run cf:build` — OpenNext Cloudflare Worker build.
+- `bunx wrangler deploy --dry-run` — Cloudflare Worker bundle & binding verification.
+- `bun run test:e2e` — Playwright smoke & `@axe-core/playwright` accessibility checks (`tests/e2e/smoke.spec.ts`).
 
 ---
 
 ## 4. External Setup & Manual Steps Before Live Launch
 
-1. **Apply Migrations 0001–0011** in exact numerical order against the production Supabase Postgres database (verify with `SELECT count(*) FROM pg_proc WHERE proname = 'adjust_inventory_atomic'` returning `1`).
+1. **Apply Migrations 0001–0013** in exact numerical order against staging, then production Supabase Postgres (verify with `SELECT count(*) FROM pg_proc WHERE proname = 'adjust_inventory_atomic'` returning `1`, and confirm `email_outbox` and IST `get_admin_analytics` exist).
 2. **Bootstrap Super Admin**: Create owner account in Supabase Auth, enable TOTP MFA (AAL2), and run `SELECT public.bootstrap_first_super_admin('mktrader8057@gmail.com');`.
-3. **Configure Production Secrets & Vars** (`wrangler secret put` / Cloudflare dashboard):
+3. **Configure Production Secrets & Vars** (`bunx wrangler secret put <NAME> --env production`):
    - `SESSION_SECRET` (min 32 chars), `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
    - `TURNSTILE_SECRET_KEY`, `NEXT_PUBLIC_TURNSTILE_SITE_KEY`
-   - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` (and/or Stripe/Cashfree keys)
+   - `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`
    - `EMAIL_API_KEY`, `EMAIL_FROM`, `CRON_SECRET`
-4. **Provision Cloudflare R2 Bucket** (`mk-traders-media`), custom media domain (`R2_PUBLIC_BASE_URL` / `NEXT_PUBLIC_R2_PUBLIC_BASE_URL`), and register gateway webhook URLs (`https://<domain>/api/payments/webhook/razorpay`).
+4. **Provision Cloudflare R2 Bucket** (`mk-traders-media`), custom media domain (`R2_PUBLIC_BASE_URL` / `NEXT_PUBLIC_R2_PUBLIC_BASE_URL`), register Razorpay webhook (`https://<domain>/api/payments/webhook/razorpay`), and verify Cron Trigger (`*/15 * * * *`) is enabled.
 5. **Business Credentials When Available**: Populate confirmed FSSAI license number (`credentialsPlaceholders.fssai`) and bank beneficiary details (`bankTransferPlaceholders`) in `src/config/business.ts` if direct bank transfer is desired.
-6. **Live E2E Sanity Check**: Verify `/api/health` returns `200`, run `SUPABASE_TEST_URL` integration suite, and execute a ₹1 Razorpay test transaction + refund.
+6. **Staging Verification**: Run `bun run test:integration` against staging Supabase, verify `/api/health` returns `200`, and run a ₹1 Razorpay test transaction + partial/full refund + webhook replay check.

@@ -31,19 +31,43 @@ interface LocalBucket {
 // Production always uses persisted Supabase `public.rate_limits` via atomic RPC.
 const devBuckets = new Map<string, LocalBucket>();
 
+const IPV4_SEGMENT = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const IPV4_REGEX = new RegExp(`^${IPV4_SEGMENT}(?:\\.${IPV4_SEGMENT}){3}$`);
+const IPV6_REGEX = /^[0-9a-fA-F:]{2,39}$/;
+
+/**
+ * Validates that a candidate IP header value is a syntactically well-formed IPv4 or IPv6 address
+ * with no embedded commas, ports, whitespace, or control characters.
+ */
+export function isValidIpAddress(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.length > 45) return false;
+  if (IPV4_REGEX.test(trimmed)) return true;
+  if (trimmed.includes(':') && IPV6_REGEX.test(trimmed)) {
+    const parts = trimmed.split('::');
+    if (parts.length > 2) return false;
+    const groups = trimmed.split(':').filter((g) => g.length > 0);
+    if (groups.length === 0 || groups.length > 8) return false;
+    if (parts.length === 1 && groups.length !== 8) return false;
+    return groups.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g));
+  }
+  return false;
+}
+
+/**
+ * Extracts the trusted client IP for rate limiting.
+ *
+ * Security policy:
+ * - Only trusts `cf-connecting-ip`, which Cloudflare edge overwrites on every inbound request.
+ * - Ignores client-spoofable `x-forwarded-for` and `x-real-ip` headers so attackers cannot rotate
+ *   arbitrary header values to bypass per-IP rate limits.
+ * - Falls back to `'unknown'` when `cf-connecting-ip` is absent or malformed.
+ */
 export function getClientIp(request: Request): string {
   const cfIp = request.headers.get('cf-connecting-ip')?.trim();
-  if (cfIp) return cfIp.slice(0, 64);
-
-  const forwarded = request.headers.get('x-forwarded-for')?.trim();
-  if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first.slice(0, 64);
+  if (cfIp && isValidIpAddress(cfIp)) {
+    return cfIp.toLowerCase();
   }
-
-  const realIp = request.headers.get('x-real-ip')?.trim();
-  if (realIp) return realIp.slice(0, 64);
-
   return 'unknown';
 }
 

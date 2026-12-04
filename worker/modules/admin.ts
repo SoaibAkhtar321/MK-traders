@@ -13,6 +13,7 @@ import {
   sanitizeSlug,
 } from '../lib/http';
 import {
+  inspectSupabaseError,
   isSupabaseConfigured,
   recordAuditLog,
   recordStockMovement,
@@ -1049,36 +1050,54 @@ export async function handleAdminRoutes(
       };
     }
 
-    if (typeof parsed.data.variantId === 'string' && parsed.data.variantId.trim()) {
-      await supabaseAdminFetch(env, 'inventory', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify({
-          variant_id: parsed.data.variantId.trim().slice(0, 100),
-          ...(typeof changes.stockQuantity === 'number'
-            ? { quantity_available: changes.stockQuantity }
-            : {}),
-          ...(typeof changes.lowStockThreshold === 'number'
-            ? { low_stock_threshold: changes.lowStockThreshold }
-            : {}),
-          updated_at: now,
-        }),
+    if (isSupabaseConfigured(env)) {
+      if (typeof parsed.data.variantId === 'string' && parsed.data.variantId.trim()) {
+        const invRes = await supabaseAdminFetch(env, 'inventory', {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+          body: JSON.stringify({
+            variant_id: parsed.data.variantId.trim().slice(0, 100),
+            ...(typeof changes.stockQuantity === 'number'
+              ? { quantity_available: changes.stockQuantity }
+              : {}),
+            ...(typeof changes.lowStockThreshold === 'number'
+              ? { low_stock_threshold: changes.lowStockThreshold }
+              : {}),
+            updated_at: now,
+          }),
+        });
+        if (!invRes || !invRes.ok) {
+          const inspected = await inspectSupabaseError(
+            'admin_inventory_variant_patch',
+            invRes,
+            'Failed to update variant inventory record.',
+          );
+          return jsonError(inspected.safeMessage, 502, 'INVENTORY_PERSIST_FAILED');
+        }
+      }
+
+      const productPatch: Record<string, unknown> = { updated_at: now };
+      if (changes.availability) productPatch.availability = changes.availability;
+      if (changes.status) productPatch.status = changes.status;
+      if (typeof changes.stockQuantity === 'number') productPatch.stock_quantity = changes.stockQuantity;
+      if (typeof changes.lowStockThreshold === 'number') {
+        productPatch.low_stock_threshold = changes.lowStockThreshold;
+      }
+
+      const prodRes = await supabaseAdminFetch(env, `products?id=eq.${encodeURIComponent(productId)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify(productPatch),
       });
+      if (!prodRes || !prodRes.ok) {
+        const inspected = await inspectSupabaseError(
+          'admin_inventory_product_patch',
+          prodRes,
+          'Failed to update product inventory record.',
+        );
+        return jsonError(inspected.safeMessage, 502, 'INVENTORY_PERSIST_FAILED');
+      }
     }
-
-    const productPatch: Record<string, unknown> = { updated_at: now };
-    if (changes.availability) productPatch.availability = changes.availability;
-    if (changes.status) productPatch.status = changes.status;
-    if (typeof changes.stockQuantity === 'number') productPatch.stock_quantity = changes.stockQuantity;
-    if (typeof changes.lowStockThreshold === 'number') {
-      productPatch.low_stock_threshold = changes.lowStockThreshold;
-    }
-
-    await supabaseAdminFetch(env, `products?id=eq.${encodeURIComponent(productId)}`, {
-      method: 'PATCH',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify(productPatch),
-    });
 
     if (typeof changes.stockQuantity === 'number') {
       const prevQty =
@@ -1228,11 +1247,19 @@ export async function handleAdminRoutes(
 
     const now = new Date().toISOString();
     if (isSupabaseConfigured(env)) {
-      await supabaseAdminFetch(env, `profiles?id=eq.${encodeURIComponent(customerId)}`, {
+      const patchRes = await supabaseAdminFetch(env, `profiles?id=eq.${encodeURIComponent(customerId)}`, {
         method: 'PATCH',
         headers: { Prefer: 'return=minimal' },
         body: JSON.stringify({ ...patch, updated_at: now }),
       });
+      if (!patchRes || !patchRes.ok) {
+        const inspected = await inspectSupabaseError(
+          'admin_customer_patch',
+          patchRes,
+          'Failed to update customer profile.',
+        );
+        return jsonError(inspected.safeMessage, 502, 'CUSTOMER_PERSIST_FAILED');
+      }
     }
 
     const existing = runtimeState.customerProfiles.get(customerId);
@@ -1449,38 +1476,48 @@ export async function handleAdminRoutes(
 
     runtimeState.businessSettings = updated;
 
-    await supabaseAdminFetch(env, 'business_settings', {
-      method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify({
-        id: 'default',
-        brand_name: String(updated.brandName || BUSINESS_CONFIG.brandName),
-        phone_number: String(updated.phoneNumber || BUSINESS_CONFIG.phonePlaceholder),
-        whatsapp_number: String(updated.whatsappNumber || BUSINESS_CONFIG.whatsappPlaceholder),
-        sales_email: String(updated.salesEmail || BUSINESS_CONFIG.emailPlaceholder),
-        export_email: String(updated.exportEmail || BUSINESS_CONFIG.exportEmailPlaceholder),
-        address: String(updated.address || ''),
-        business_hours: String(updated.businessHours || ''),
-        showroom_label: String(updated.showroomLabel || BUSINESS_CONFIG.showroom.label),
-        showroom_latitude:
-          typeof updated.showroomLatitude === 'number'
-            ? updated.showroomLatitude
-            : BUSINESS_CONFIG.showroom.latitude,
-        showroom_longitude:
-          typeof updated.showroomLongitude === 'number'
-            ? updated.showroomLongitude
-            : BUSINESS_CONFIG.showroom.longitude,
-        shipping_config: {
-          freeThresholdINR: updated.freeShippingThresholdINR,
-          standardRateINR: updated.standardShippingINR,
-          expressRateINR: updated.expressShippingINR,
-        },
-        tax_config: {
-          gstPercent: updated.gstPercent,
-        },
-        updated_at: now,
-      }),
-    });
+    if (isSupabaseConfigured(env)) {
+      const settingsRes = await supabaseAdminFetch(env, 'business_settings', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          id: 'default',
+          brand_name: String(updated.brandName || BUSINESS_CONFIG.brandName),
+          phone_number: String(updated.phoneNumber || BUSINESS_CONFIG.phonePlaceholder),
+          whatsapp_number: String(updated.whatsappNumber || BUSINESS_CONFIG.whatsappPlaceholder),
+          sales_email: String(updated.salesEmail || BUSINESS_CONFIG.emailPlaceholder),
+          export_email: String(updated.exportEmail || BUSINESS_CONFIG.exportEmailPlaceholder),
+          address: String(updated.address || ''),
+          business_hours: String(updated.businessHours || ''),
+          showroom_label: String(updated.showroomLabel || BUSINESS_CONFIG.showroom.label),
+          showroom_latitude:
+            typeof updated.showroomLatitude === 'number'
+              ? updated.showroomLatitude
+              : BUSINESS_CONFIG.showroom.latitude,
+          showroom_longitude:
+            typeof updated.showroomLongitude === 'number'
+              ? updated.showroomLongitude
+              : BUSINESS_CONFIG.showroom.longitude,
+          shipping_config: {
+            freeThresholdINR: updated.freeShippingThresholdINR,
+            standardRateINR: updated.standardShippingINR,
+            expressRateINR: updated.expressShippingINR,
+          },
+          tax_config: {
+            gstPercent: updated.gstPercent,
+          },
+          updated_at: now,
+        }),
+      });
+      if (!settingsRes || !settingsRes.ok) {
+        const inspected = await inspectSupabaseError(
+          'admin_business_settings_patch',
+          settingsRes,
+          'Failed to save business settings.',
+        );
+        return jsonError(inspected.safeMessage, 502, 'SETTINGS_PERSIST_FAILED');
+      }
+    }
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,

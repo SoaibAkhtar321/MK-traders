@@ -3,7 +3,14 @@ import {
   buildTelHref,
   buildWhatsAppChatUrl,
 } from '../../src/config/business';
-import { isSupabaseConfigured, runtimeState, supabaseAdminFetch } from '../lib/state';
+import { randomHex } from '../lib/crypto';
+import {
+  inspectSupabaseError,
+  isSupabaseConfigured,
+  runtimeState,
+  supabaseAdminFetch,
+  type LocalEmailOutboxRecord,
+} from '../lib/state';
 import type { Env } from '../types';
 
 export type OrderEmailEvent =
@@ -16,9 +23,20 @@ export type OrderEmailEvent =
 
 export interface NotificationResult {
   sent: boolean;
+  queued?: boolean;
+  duplicate?: boolean;
+  eventKey?: string;
   provider: 'resend' | 'none';
   messageId?: string;
   reason?: string;
+}
+
+export interface EmailOutboxFlushSummary {
+  processed: number;
+  sent: number;
+  retried: number;
+  failed: number;
+  skipped: number;
 }
 
 interface StoreSupportContact {
@@ -28,8 +46,44 @@ interface StoreSupportContact {
   salesEmail: string;
 }
 
+const DEFAULT_MAX_ATTEMPTS = 5;
+const RETRY_BACKOFF_MINUTES = [2, 10, 30, 120, 360];
+const BLOCKED_TEST_DOMAINS = ['@example.com', '@example.org', '@example.net', '@test.local', '.invalid'];
+
 export function isEmailConfigured(env: Env): boolean {
   return Boolean(env.EMAIL_API_KEY?.trim() && env.EMAIL_FROM?.trim());
+}
+
+export function isBlockedTestRecipient(email: string): boolean {
+  const normalized = email.trim().toLowerCase();
+  return BLOCKED_TEST_DOMAINS.some((suffix) => normalized.endsWith(suffix));
+}
+
+export function computeNextRetryIso(attemptCount: number, nowMs = Date.now()): string {
+  const idx = Math.max(0, Math.min(attemptCount - 1, RETRY_BACKOFF_MINUTES.length - 1));
+  const delayMs = RETRY_BACKOFF_MINUTES[idx] * 60_000;
+  return new Date(nowMs + delayMs).toISOString();
+}
+
+export function buildOrderEmailEventKey(
+  event: OrderEmailEvent,
+  data: {
+    orderNumber: string;
+    trackingNumber?: string;
+    totalINR?: number;
+    eventKeySuffix?: string;
+  },
+): string {
+  if (data.eventKeySuffix) {
+    return `${event}:${data.orderNumber}:${data.eventKeySuffix}`.slice(0, 180);
+  }
+  if (event === 'order_shipped' && data.trackingNumber) {
+    return `${event}:${data.orderNumber}:${data.trackingNumber.trim()}`.slice(0, 180);
+  }
+  if (event === 'refund_update' && typeof data.totalINR === 'number') {
+    return `${event}:${data.orderNumber}:${Math.round(data.totalINR)}`.slice(0, 180);
+  }
+  return `${event}:${data.orderNumber}`.slice(0, 180);
 }
 
 async function resolveStoreSupportContact(env: Env): Promise<StoreSupportContact> {
@@ -117,7 +171,8 @@ export function buildOrderEmailTemplate(
   const amount = `₹${Math.round(data.totalINR).toLocaleString('en-IN')}`;
   const brand = escapeHtml(data.supportContact?.brandName || BUSINESS_CONFIG.brandName);
   const supportPhone = data.supportContact?.phoneNumber || BUSINESS_CONFIG.phonePlaceholder;
-  const supportWa = data.supportContact?.whatsappNumber || supportPhone || BUSINESS_CONFIG.whatsappPlaceholder;
+  const supportWa =
+    data.supportContact?.whatsappNumber || supportPhone || BUSINESS_CONFIG.whatsappPlaceholder;
   const supportEmail = data.supportContact?.salesEmail || BUSINESS_CONFIG.emailPlaceholder;
   const telHref = buildTelHref(supportPhone);
   const waHref = buildWhatsAppChatUrl(
@@ -170,9 +225,242 @@ export function buildOrderEmailTemplate(
   return { subject: titles[event], html, text };
 }
 
+async function deliverViaResend(
+  env: Env,
+  payload: { to: string; subject: string; html: string; text: string },
+): Promise<{ ok: true; messageId?: string } | { ok: false; reason: string }> {
+  if (!isEmailConfigured(env)) {
+    return { ok: false, reason: 'EMAIL_NOT_CONFIGURED' };
+  }
+  if (isBlockedTestRecipient(payload.to)) {
+    return { ok: false, reason: 'TEST_RECIPIENT_BLOCKED' };
+  }
+
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.EMAIL_API_KEY!.trim()}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: env.EMAIL_FROM!.trim(),
+        to: [payload.to],
+        subject: payload.subject,
+        html: payload.html,
+        text: payload.text,
+      }),
+    });
+
+    if (!res.ok) {
+      return { ok: false, reason: `RESEND_HTTP_${res.status}` };
+    }
+
+    const body = (await res.json().catch(() => ({}))) as { id?: string };
+    return { ok: true, messageId: body.id };
+  } catch {
+    return { ok: false, reason: 'NETWORK_ERROR' };
+  }
+}
+
+interface OutboxEnqueueInput {
+  eventKey: string;
+  eventType: string;
+  orderNumber?: string | null;
+  recipientEmail: string;
+  subject: string;
+  htmlBody: string;
+  textBody: string;
+  maxAttempts?: number;
+}
+
+async function upsertOutboxEntry(
+  env: Env,
+  input: OutboxEnqueueInput,
+): Promise<{ status: 'created' | 'duplicate'; id: string; attemptCount: number; maxAttempts: number }> {
+  const nowIso = new Date().toISOString();
+  const maxAttempts = input.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
+
+  if (isSupabaseConfigured(env)) {
+    const existingRes = await supabaseAdminFetch(
+      env,
+      `email_outbox?event_key=eq.${encodeURIComponent(input.eventKey)}&select=id,status,attempt_count,max_attempts&limit=1`,
+      { method: 'GET' },
+    );
+    if (existingRes && existingRes.ok) {
+      const rows = (await existingRes.json().catch(() => [])) as Array<{
+        id: string;
+        status: string;
+        attempt_count: number;
+        max_attempts: number;
+      }>;
+      if (rows[0]) {
+        return {
+          status: 'duplicate',
+          id: rows[0].id,
+          attemptCount: Number(rows[0].attempt_count) || 0,
+          maxAttempts: Number(rows[0].max_attempts) || maxAttempts,
+        };
+      }
+    }
+
+    const insertRes = await supabaseAdminFetch(env, 'email_outbox', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
+      body: JSON.stringify({
+        event_key: input.eventKey,
+        event_type: input.eventType,
+        order_number: input.orderNumber || null,
+        recipient_email: input.recipientEmail,
+        subject: input.subject,
+        html_body: input.htmlBody,
+        text_body: input.textBody,
+        status: 'processing',
+        attempt_count: 1,
+        max_attempts: maxAttempts,
+        next_retry_at: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+      }),
+    });
+
+    if (insertRes && insertRes.ok) {
+      const inserted = (await insertRes.json().catch(() => [])) as Array<{ id?: string }>;
+      if (inserted[0]?.id) {
+        return { status: 'created', id: inserted[0].id, attemptCount: 1, maxAttempts };
+      }
+      // Empty representation with ignore-duplicates means another worker won the unique event_key
+      return { status: 'duplicate', id: '', attemptCount: 1, maxAttempts };
+    }
+
+    await inspectSupabaseError('email_outbox_insert', insertRes, 'Failed to enqueue email outbox row');
+    return { status: 'created', id: '', attemptCount: 1, maxAttempts };
+  }
+
+  // Local dev / unit test outbox
+  const existing = runtimeState.emailOutbox.get(input.eventKey);
+  if (existing) {
+    return {
+      status: 'duplicate',
+      id: existing.id,
+      attemptCount: existing.attemptCount,
+      maxAttempts: existing.maxAttempts,
+    };
+  }
+
+  const record: LocalEmailOutboxRecord = {
+    id: `eml_${randomHex(6)}`,
+    eventKey: input.eventKey,
+    eventType: input.eventType,
+    orderNumber: input.orderNumber || null,
+    recipientEmail: input.recipientEmail,
+    subject: input.subject,
+    htmlBody: input.htmlBody,
+    textBody: input.textBody,
+    status: 'processing',
+    attemptCount: 1,
+    maxAttempts,
+    nextRetryAt: nowIso,
+    lastError: null,
+    providerMessageId: null,
+    sentAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  runtimeState.emailOutbox.set(input.eventKey, record);
+  return { status: 'created', id: record.id, attemptCount: 1, maxAttempts };
+}
+
+async function markOutboxSent(
+  env: Env,
+  id: string,
+  eventKey: string,
+  messageId?: string,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  if (isSupabaseConfigured(env) && id) {
+    const res = await supabaseAdminFetch(
+      env,
+      `email_outbox?id=eq.${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          status: 'sent',
+          provider_message_id: messageId || null,
+          last_error: null,
+          sent_at: nowIso,
+          updated_at: nowIso,
+        }),
+      },
+    );
+    if (!res || !res.ok) {
+      await inspectSupabaseError('email_outbox_mark_sent', res, 'Failed to mark email sent');
+    }
+    return;
+  }
+
+  const local = runtimeState.emailOutbox.get(eventKey);
+  if (local) {
+    local.status = 'sent';
+    local.providerMessageId = messageId || null;
+    local.lastError = null;
+    local.sentAt = nowIso;
+    local.updatedAt = nowIso;
+  }
+}
+
+async function markOutboxRetryOrFailed(
+  env: Env,
+  id: string,
+  eventKey: string,
+  attemptCount: number,
+  maxAttempts: number,
+  reason: string,
+  terminal = false,
+): Promise<'pending' | 'failed'> {
+  const nowIso = new Date().toISOString();
+  const finalStatus: 'pending' | 'failed' =
+    terminal || attemptCount >= maxAttempts ? 'failed' : 'pending';
+  const nextRetryAt =
+    finalStatus === 'pending' ? computeNextRetryIso(attemptCount) : nowIso;
+
+  if (isSupabaseConfigured(env) && id) {
+    const res = await supabaseAdminFetch(
+      env,
+      `email_outbox?id=eq.${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          status: finalStatus,
+          last_error: reason.slice(0, 300),
+          next_retry_at: nextRetryAt,
+          updated_at: nowIso,
+        }),
+      },
+    );
+    if (!res || !res.ok) {
+      await inspectSupabaseError('email_outbox_mark_retry', res, 'Failed to update email outbox retry state');
+    }
+    return finalStatus;
+  }
+
+  const local = runtimeState.emailOutbox.get(eventKey);
+  if (local) {
+    local.status = finalStatus;
+    local.lastError = reason.slice(0, 300);
+    local.nextRetryAt = nextRetryAt;
+    local.updatedAt = nowIso;
+  }
+  return finalStatus;
+}
+
 /**
- * Sends a real transactional email via Resend when EMAIL_API_KEY + EMAIL_FROM are set.
- * Never fabricates email delivery when credentials are absent.
+ * Persistently enqueues and attempts immediate delivery of a transactional order email via Resend.
+ * - Deduplicates by `eventKey` so webhook retries or duplicate clicks never double-send.
+ * - Transient failures stay in `email_outbox` with bounded exponential backoff for Cron retry.
+ * - Never sends live Resend requests to placeholder/test domains (`@example.com`, `.invalid`, etc.).
  */
 export async function sendOrderNotification(
   env: Env,
@@ -185,16 +473,9 @@ export async function sendOrderNotification(
     trackingUrl?: string;
     courierName?: string;
     trackingNumber?: string;
+    eventKeySuffix?: string;
   },
 ): Promise<NotificationResult> {
-  if (!isEmailConfigured(env)) {
-    return {
-      sent: false,
-      provider: 'none',
-      reason: 'EMAIL_NOT_CONFIGURED',
-    };
-  }
-
   const to = recipientEmail.trim();
   if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
     return {
@@ -204,45 +485,236 @@ export async function sendOrderNotification(
     };
   }
 
-  const supportContact = await resolveStoreSupportContact(env);
-  const template = buildOrderEmailTemplate(event, { ...data, supportContact });
-  try {
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.EMAIL_API_KEY!.trim()}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: env.EMAIL_FROM!.trim(),
-        to: [to],
-        subject: template.subject,
-        html: template.html,
-        text: template.text,
-      }),
-    });
-
-    if (!res.ok) {
-      return {
-        sent: false,
-        provider: 'resend',
-        reason: `RESEND_HTTP_${res.status}`,
-      };
-    }
-
-    const body = (await res.json()) as { id?: string };
-    return {
-      sent: true,
-      provider: 'resend',
-      messageId: body.id,
-    };
-  } catch {
+  if (isBlockedTestRecipient(to)) {
     return {
       sent: false,
-      provider: 'resend',
-      reason: 'NETWORK_ERROR',
+      provider: 'none',
+      reason: 'TEST_RECIPIENT_BLOCKED',
     };
   }
+
+  const eventKey = buildOrderEmailEventKey(event, data);
+  const supportContact = await resolveStoreSupportContact(env);
+  const template = buildOrderEmailTemplate(event, { ...data, supportContact });
+
+  const enqueued = await upsertOutboxEntry(env, {
+    eventKey,
+    eventType: event,
+    orderNumber: data.orderNumber,
+    recipientEmail: to,
+    subject: template.subject,
+    htmlBody: template.html,
+    textBody: template.text,
+  });
+
+  if (enqueued.status === 'duplicate') {
+    return {
+      sent: false,
+      queued: false,
+      duplicate: true,
+      eventKey,
+      provider: isEmailConfigured(env) ? 'resend' : 'none',
+      reason: 'DUPLICATE_EVENT',
+    };
+  }
+
+  if (!isEmailConfigured(env)) {
+    await markOutboxRetryOrFailed(
+      env,
+      enqueued.id,
+      eventKey,
+      enqueued.attemptCount,
+      enqueued.maxAttempts,
+      'EMAIL_NOT_CONFIGURED',
+      false,
+    );
+    return {
+      sent: false,
+      queued: true,
+      eventKey,
+      provider: 'none',
+      reason: 'EMAIL_NOT_CONFIGURED',
+    };
+  }
+
+  const delivery = await deliverViaResend(env, {
+    to,
+    subject: template.subject,
+    html: template.html,
+    text: template.text,
+  });
+
+  if (delivery.ok) {
+    await markOutboxSent(env, enqueued.id, eventKey, delivery.messageId);
+    return {
+      sent: true,
+      queued: false,
+      eventKey,
+      provider: 'resend',
+      messageId: delivery.messageId,
+    };
+  }
+
+  await markOutboxRetryOrFailed(
+    env,
+    enqueued.id,
+    eventKey,
+    enqueued.attemptCount,
+    enqueued.maxAttempts,
+    delivery.reason,
+    delivery.reason === 'TEST_RECIPIENT_BLOCKED',
+  );
+
+  return {
+    sent: false,
+    queued: true,
+    eventKey,
+    provider: 'resend',
+    reason: delivery.reason,
+  };
+}
+
+/**
+ * Scheduled Cron worker processor: atomically claims due rows from `email_outbox`
+ * and retries delivery with bounded exponential backoff.
+ */
+export async function processEmailOutbox(
+  env: Env,
+  limit = 20,
+  nowMs = Date.now(),
+): Promise<EmailOutboxFlushSummary> {
+  const summary: EmailOutboxFlushSummary = {
+    processed: 0,
+    sent: 0,
+    retried: 0,
+    failed: 0,
+    skipped: 0,
+  };
+
+  if (!isEmailConfigured(env)) {
+    return summary;
+  }
+
+  if (isSupabaseConfigured(env)) {
+    const claimRes = await supabaseAdminFetch(env, 'rpc/claim_due_email_outbox', {
+      method: 'POST',
+      body: JSON.stringify({ p_limit: Math.max(1, Math.min(limit, 100)) }),
+    });
+    if (!claimRes || !claimRes.ok) {
+      await inspectSupabaseError('claim_due_email_outbox', claimRes, 'Failed to claim due email outbox rows');
+      return summary;
+    }
+
+    const claimed = (await claimRes.json().catch(() => [])) as Array<{
+      id: string;
+      event_key: string;
+      recipient_email: string;
+      subject: string;
+      html_body: string;
+      text_body: string;
+      attempt_count: number;
+      max_attempts: number;
+    }>;
+
+    for (const row of claimed) {
+      summary.processed += 1;
+      if (isBlockedTestRecipient(row.recipient_email)) {
+        await markOutboxRetryOrFailed(
+          env,
+          row.id,
+          row.event_key,
+          row.attempt_count,
+          row.max_attempts,
+          'TEST_RECIPIENT_BLOCKED',
+          true,
+        );
+        summary.skipped += 1;
+        continue;
+      }
+
+      const delivery = await deliverViaResend(env, {
+        to: row.recipient_email,
+        subject: row.subject,
+        html: row.html_body,
+        text: row.text_body,
+      });
+
+      if (delivery.ok) {
+        await markOutboxSent(env, row.id, row.event_key, delivery.messageId);
+        summary.sent += 1;
+      } else {
+        const nextStatus = await markOutboxRetryOrFailed(
+          env,
+          row.id,
+          row.event_key,
+          row.attempt_count,
+          row.max_attempts,
+          delivery.reason,
+        );
+        if (nextStatus === 'failed') summary.failed += 1;
+        else summary.retried += 1;
+      }
+    }
+
+    return summary;
+  }
+
+  // Local dev / unit test outbox processor
+  const dueRows = Array.from(runtimeState.emailOutbox.values())
+    .filter(
+      (row) =>
+        row.status === 'pending' &&
+        row.attemptCount < row.maxAttempts &&
+        Date.parse(row.nextRetryAt) <= nowMs,
+    )
+    .sort((a, b) => Date.parse(a.nextRetryAt) - Date.parse(b.nextRetryAt))
+    .slice(0, Math.max(1, Math.min(limit, 100)));
+
+  for (const row of dueRows) {
+    row.status = 'processing';
+    row.attemptCount += 1;
+    row.updatedAt = new Date(nowMs).toISOString();
+    summary.processed += 1;
+
+    if (isBlockedTestRecipient(row.recipientEmail)) {
+      await markOutboxRetryOrFailed(
+        env,
+        row.id,
+        row.eventKey,
+        row.attemptCount,
+        row.maxAttempts,
+        'TEST_RECIPIENT_BLOCKED',
+        true,
+      );
+      summary.skipped += 1;
+      continue;
+    }
+
+    const delivery = await deliverViaResend(env, {
+      to: row.recipientEmail,
+      subject: row.subject,
+      html: row.htmlBody,
+      text: row.textBody,
+    });
+
+    if (delivery.ok) {
+      await markOutboxSent(env, row.id, row.eventKey, delivery.messageId);
+      summary.sent += 1;
+    } else {
+      const nextStatus = await markOutboxRetryOrFailed(
+        env,
+        row.id,
+        row.eventKey,
+        row.attemptCount,
+        row.maxAttempts,
+        delivery.reason,
+      );
+      if (nextStatus === 'failed') summary.failed += 1;
+      else summary.retried += 1;
+    }
+  }
+
+  return summary;
 }
 
 /**
@@ -264,7 +736,7 @@ export async function sendLowStockAdminNotification(
     return { sent: false, provider: 'none', reason: 'EMAIL_NOT_CONFIGURED' };
   }
   const to = recipientEmail.trim();
-  if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to) || to.includes('example.com')) {
+  if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to) || isBlockedTestRecipient(to)) {
     return { sent: false, provider: 'none', reason: 'INVALID_RECIPIENT' };
   }
 
@@ -284,26 +756,15 @@ export async function sendLowStockAdminNotification(
     </div>
   `.trim();
 
-  try {
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.EMAIL_API_KEY!.trim()}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        from: env.EMAIL_FROM!.trim(),
-        to: [to],
-        subject,
-        html,
-        text: `${subject}\n${data.productName}${data.sku ? ` (${data.sku})` : ''} now has ${data.newQuantity} unit(s) remaining (threshold ${data.threshold}).`,
-      }),
-    });
-    if (!res.ok) return { sent: false, provider: 'resend', reason: `RESEND_HTTP_${res.status}` };
-    const body = (await res.json()) as { id?: string };
-    return { sent: true, provider: 'resend', messageId: body.id };
-  } catch {
-    return { sent: false, provider: 'resend', reason: 'NETWORK_ERROR' };
-  }
-}
+  const delivery = await deliverViaResend(env, {
+    to,
+    subject,
+    html,
+    text: `${subject}\n${data.productName}${data.sku ? ` (${data.sku})` : ''} now has ${data.newQuantity} unit(s) remaining (threshold ${data.threshold}).`,
+  });
 
+  if (delivery.ok) {
+    return { sent: true, provider: 'resend', messageId: delivery.messageId };
+  }
+  return { sent: false, provider: 'resend', reason: delivery.reason };
+}

@@ -1,6 +1,13 @@
 import { buildCsvDocument, csvDownloadResponse } from '../lib/csv';
+import { isProductionEnv } from '../lib/env';
 import { jsonError, jsonResponse } from '../lib/http';
-import { isSupabaseConfigured, recordAuditLog, runtimeState, supabaseAdminFetch } from '../lib/state';
+import {
+  inspectSupabaseError,
+  isSupabaseConfigured,
+  recordAuditLog,
+  runtimeState,
+  supabaseAdminFetch,
+} from '../lib/state';
 import type { Env } from '../types';
 import { requireAdmin, type AdminPermission } from './auth';
 
@@ -83,15 +90,25 @@ function parseDateRange(url: URL): { from: Date; to: Date; granularity: Granular
   return { from, to, granularity };
 }
 
-function isQualifiedRevenueOrder(order: Record<string, unknown>): boolean {
+export function isQualifiedRevenueOrder(order: Record<string, unknown>): boolean {
   const fulfillment = String(order.fulfillmentStatus || 'pending');
   const payment = String(order.paymentStatus || 'pending');
   const provider = String(order.paymentProvider || order.paymentMethod || 'cod');
   if (fulfillment === 'cancelled' || payment === 'refunded') return false;
-  return payment === 'paid' || (provider === 'cod' && fulfillment === 'delivered');
+  return (
+    payment === 'paid' ||
+    payment === 'partially_refunded' ||
+    (provider === 'cod' && fulfillment === 'delivered')
+  );
 }
 
-function toIstBucketKey(isoDate: string, granularity: Granularity): string {
+export function getOrderNetRevenueINR(order: Record<string, unknown>): number {
+  const total = Math.max(0, Number(order.totalINR) || 0);
+  const refunded = Math.max(0, Number(order.refundedINR) || 0);
+  return Math.max(0, total - refunded);
+}
+
+export function toIstBucketKey(isoDate: string, granularity: Granularity): string {
   const d = new Date(isoDate);
   if (Number.isNaN(d.getTime())) return '1970-01-01';
   // Shift UTC timestamp by +05:30 for Asia/Kolkata bucketing
@@ -112,7 +129,7 @@ function toIstBucketKey(isoDate: string, granularity: Granularity): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-function computeLocalAnalytics(
+export function computeLocalAnalytics(
   from: Date,
   to: Date,
   granularity: Granularity,
@@ -149,6 +166,8 @@ function computeLocalAnalytics(
 
   for (const order of inRange) {
     const total = Number(order.totalINR) || 0;
+    const refunded = Math.max(0, Number(order.refundedINR) || 0);
+    const netTotal = getOrderNetRevenueINR(order);
     const fulfillment = String(order.fulfillmentStatus || 'pending');
     const payment = String(order.paymentStatus || 'pending');
     const provider = String(order.paymentProvider || order.paymentMethod || 'cod');
@@ -160,30 +179,33 @@ function computeLocalAnalytics(
 
     if (payment === 'refunded') {
       refundsCount += 1;
-      refundsINR += total;
+      refundsINR += Math.max(refunded, total);
+    } else if (payment === 'partially_refunded' || refunded > 0) {
+      refundsCount += 1;
+      refundsINR += refunded;
     }
 
     if (!isQualifiedRevenueOrder(order)) continue;
 
-    revenueINR += total;
+    revenueINR += netTotal;
     ordersCount += 1;
     if (provider === 'cod') {
       codOrders += 1;
-      codRevenueINR += total;
+      codRevenueINR += netTotal;
     } else {
       prepaidOrders += 1;
-      prepaidRevenueINR += total;
+      prepaidRevenueINR += netTotal;
     }
 
     const bucket = toIstBucketKey(String(order.createdAt || ''), granularity);
     const ser = seriesMap.get(bucket) || { revenue_inr: 0, orders_count: 0 };
-    ser.revenue_inr += total;
+    ser.revenue_inr += netTotal;
     ser.orders_count += 1;
     seriesMap.set(bucket, ser);
 
     const pm = payMap.get(provider) || { orders_count: 0, revenue_inr: 0 };
     pm.orders_count += 1;
-    pm.revenue_inr += total;
+    pm.revenue_inr += netTotal;
     payMap.set(provider, pm);
 
     const items = Array.isArray(order.items) ? (order.items as Record<string, unknown>[]) : [];
@@ -212,9 +234,12 @@ function computeLocalAnalytics(
   let prevRefundsINR = 0;
   for (const order of inPrev) {
     const total = Number(order.totalINR) || 0;
-    if (String(order.paymentStatus || '') === 'refunded') prevRefundsINR += total;
+    const refunded = Math.max(0, Number(order.refundedINR) || 0);
+    const payment = String(order.paymentStatus || '');
+    if (payment === 'refunded') prevRefundsINR += Math.max(refunded, total);
+    else if (payment === 'partially_refunded' || refunded > 0) prevRefundsINR += refunded;
     if (!isQualifiedRevenueOrder(order)) continue;
-    prevRevenueINR += total;
+    prevRevenueINR += getOrderNetRevenueINR(order);
     prevOrdersCount += 1;
   }
 
@@ -282,12 +307,16 @@ function computeLocalAnalytics(
   };
 }
 
+type ComputeAnalyticsResult =
+  | { ok: true; payload: AdminAnalyticsPayload }
+  | { ok: false; status: number; code: string; message: string };
+
 async function computeAnalytics(
   env: Env,
   from: Date,
   to: Date,
   granularity: Granularity,
-): Promise<AdminAnalyticsPayload> {
+): Promise<ComputeAnalyticsResult> {
   if (isSupabaseConfigured(env)) {
     const rpcRes = await supabaseAdminFetch(env, 'rpc/get_admin_analytics', {
       method: 'POST',
@@ -299,14 +328,46 @@ async function computeAnalytics(
     });
 
     if (rpcRes && rpcRes.ok) {
-      const data = (await rpcRes.json()) as Omit<AdminAnalyticsPayload, 'source'>;
+      const data = (await rpcRes.json().catch(() => null)) as
+        | (Omit<AdminAnalyticsPayload, 'source'> & { kpis?: AnalyticsKpis })
+        | null;
       if (data && data.kpis) {
-        return { ...data, source: 'supabase' };
+        return {
+          ok: true,
+          payload: {
+            ...data,
+            timezone: 'Asia/Kolkata',
+            source: 'supabase',
+          },
+        };
       }
+      console.error('[supabase:get_admin_analytics] unexpected RPC payload shape');
+    } else {
+      await inspectSupabaseError(
+        'get_admin_analytics',
+        rpcRes,
+        'Analytics service is temporarily unavailable.',
+      );
     }
+
+    if (isProductionEnv(env)) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'ANALYTICS_UNAVAILABLE',
+        message: 'Live analytics database is temporarily unavailable. Please retry shortly.',
+      };
+    }
+  } else if (isProductionEnv(env)) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'ANALYTICS_UNAVAILABLE',
+      message: 'Live analytics database is required in production.',
+    };
   }
 
-  return computeLocalAnalytics(from, to, granularity);
+  return { ok: true, payload: computeLocalAnalytics(from, to, granularity) };
 }
 
 export async function handleAnalyticsRoutes(
@@ -321,8 +382,11 @@ export async function handleAnalyticsRoutes(
 
     const url = new URL(request.url);
     const { from, to, granularity } = parseDateRange(url);
-    const payload = await computeAnalytics(env, from, to, granularity);
-    return jsonResponse({ ok: true, analytics: payload });
+    const result = await computeAnalytics(env, from, to, granularity);
+    if (!result.ok) {
+      return jsonError(result.message, result.status, result.code);
+    }
+    return jsonResponse({ ok: true, analytics: result.payload });
   }
 
   // 2. Permission-Gated, Audit-Logged Server CSV Exports
@@ -353,7 +417,11 @@ export async function handleAnalyticsRoutes(
 
     if (resource === 'revenue') {
       const { from, to, granularity } = parseDateRange(url);
-      const data = await computeAnalytics(env, from, to, granularity);
+      const result = await computeAnalytics(env, from, to, granularity);
+      if (!result.ok) {
+        return jsonError(result.message, result.status, result.code);
+      }
+      const data = result.payload;
       const csv = buildCsvDocument(
         ['Date (IST)', 'Granularity', 'Qualified Orders', 'Revenue (INR)'],
         data.series.map((row) => [row.bucket_date, granularity, row.orders_count, row.revenue_inr]),

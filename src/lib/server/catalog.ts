@@ -263,6 +263,11 @@ function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
     ogImage:
       typeof row.og_image === 'string' && row.og_image ? row.og_image : payload.ogImage,
     faqEntries,
+    ...(typeof row.updated_at === 'string' && row.updated_at
+      ? { updatedAt: row.updated_at }
+      : typeof payload.updatedAt === 'string' && payload.updatedAt
+      ? { updatedAt: payload.updatedAt }
+      : {}),
   };
 }
 
@@ -367,6 +372,9 @@ export async function getServerCategories(): Promise<CategoryInfo[]> {
         faqEntries: Array.isArray(row.faq_entries)
           ? (row.faq_entries as { question: string; answer: string }[])
           : base.faqEntries,
+        ...(typeof row.updated_at === 'string' && row.updated_at
+          ? { updatedAt: row.updated_at }
+          : {}),
       });
     }
 

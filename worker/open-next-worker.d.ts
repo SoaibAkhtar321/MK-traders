@@ -1,6 +1,4 @@
-import type { Env } from './types';
-
-declare module '../.open-next/worker.js' {
+declare module '*/.open-next/worker.js' {
   export const DOQueueHandler: unknown;
   export const DOShardedTagCache: unknown;
   export const BucketCachePurge: unknown;
@@ -8,7 +6,7 @@ declare module '../.open-next/worker.js' {
   const openNextWorker: {
     fetch(
       request: Request,
-      env: Env,
+      env: import('./types').Env,
       ctx: { waitUntil(promise: Promise<unknown>): void },
     ): Promise<Response>;
   };

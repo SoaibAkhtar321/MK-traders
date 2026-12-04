@@ -16,19 +16,20 @@ async function restCall(path: string, init?: RequestInit) {
   });
 }
 
-describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests', () => {
-  it('enforces single adjust_inventory_atomic signature and stable return contract', async () => {
+describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (staging DB)', () => {
+  it('enforces adjust_inventory_atomic signature (p_actor_user_id) and stable return contract', async () => {
     const missingRes = await restCall('rpc/adjust_inventory_atomic', {
       method: 'POST',
       body: JSON.stringify({
-        p_product_id: 'nonexistent-test-prod',
-        p_delta: -1,
-        p_reason: 'vitest integration check',
-        p_actor_id: null,
-        p_actor_role: 'admin',
-        p_reference_id: `vitest-${Date.now()}`,
+        p_product_id: `nonexistent-test-prod-${Date.now()}`,
         p_variant_id: null,
         p_sku: null,
+        p_delta: -1,
+        p_reason: 'vitest integration check',
+        p_reference_id: `vitest-${Date.now()}`,
+        p_actor_user_id: null,
+        p_actor_role: 'admin',
+        p_movement_type: 'manual_adjustment',
       }),
     });
     expect(missingRes.ok).toBe(true);
@@ -39,50 +40,248 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests', () =
     });
   });
 
-  it('prevents duplicate webhook processing using claim_webhook_event / complete_webhook_event', async () => {
-    const eventId = `evt_int_${Date.now()}`;
-    const claim1 = await restCall('rpc/claim_webhook_event', {
+  it('supports two-phase webhook lifecycle: begin -> fail -> retry -> complete -> duplicate', async () => {
+    const eventId = `evt_int_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    // 1. First claim succeeds
+    const begin1 = await restCall('rpc/begin_webhook_processing', {
       method: 'POST',
       body: JSON.stringify({
         p_provider: 'razorpay',
         p_event_id: eventId,
         p_event_type: 'payment.captured',
-        p_payload: { test: true },
+        p_payload: { test: true, step: 1 },
       }),
     });
-    expect(claim1.ok).toBe(true);
+    expect(begin1.ok).toBe(true);
+    const begin1Rows = (await begin1.json()) as Array<{ outcome?: string }>;
+    expect(begin1Rows[0]?.outcome).toBe('claimed');
 
-    const complete = await restCall('rpc/complete_webhook_event', {
+    // 2. Simulated downstream failure marks event failed so retry is allowed
+    const failRes = await restCall('rpc/fail_webhook_processing', {
       method: 'POST',
       body: JSON.stringify({
         p_provider: 'razorpay',
         p_event_id: eventId,
+        p_error: 'simulated transient error',
       }),
     });
-    expect(complete.ok).toBe(true);
+    expect(failRes.ok).toBe(true);
 
-    const claim2 = await restCall('rpc/claim_webhook_event', {
+    // 3. Gateway retry re-claims cleanly
+    const begin2 = await restCall('rpc/begin_webhook_processing', {
       method: 'POST',
       body: JSON.stringify({
         p_provider: 'razorpay',
         p_event_id: eventId,
         p_event_type: 'payment.captured',
-        p_payload: { test: true },
+        p_payload: { test: true, step: 2 },
       }),
     });
-    expect(claim2.ok).toBe(true);
-    const body = (await claim2.json()) as Array<{ status?: string; outcome?: string }>;
-    const statusOrOutcome = body[0]?.outcome || body[0]?.status;
-    expect(['duplicate', 'completed', 'processed']).toContain(statusOrOutcome);
+    expect(begin2.ok).toBe(true);
+    const begin2Rows = (await begin2.json()) as Array<{ outcome?: string }>;
+    expect(begin2Rows[0]?.outcome).toBe('claimed');
+
+    // 4. Completion marks event processed
+    const completeRes = await restCall('rpc/complete_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: 'razorpay',
+        p_event_id: eventId,
+      }),
+    });
+    expect(completeRes.ok).toBe(true);
+
+    // 5. Subsequent delivery is rejected as duplicate
+    const begin3 = await restCall('rpc/begin_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: 'razorpay',
+        p_event_id: eventId,
+        p_event_type: 'payment.captured',
+        p_payload: { test: true, step: 3 },
+      }),
+    });
+    expect(begin3.ok).toBe(true);
+    const begin3Rows = (await begin3.json()) as Array<{ outcome?: string }>;
+    expect(begin3Rows[0]?.outcome).toBe('duplicate');
   });
 
-  it('returns payment-based admin analytics from get_admin_analytics RPC', async () => {
+  it('returns IST-bucketed admin analytics matching the Worker/UI contract', async () => {
+    const now = new Date();
+    const from = new Date(now.getTime() - 30 * 86400_000);
     const res = await restCall('rpc/get_admin_analytics', {
       method: 'POST',
-      body: JSON.stringify({ p_days: 30 }),
+      body: JSON.stringify({
+        p_from: from.toISOString(),
+        p_to: now.toISOString(),
+        p_granularity: 'day',
+      }),
     });
     expect(res.ok).toBe(true);
     const data = (await res.json()) as Record<string, unknown>;
     expect(data).toBeTruthy();
+    expect(data.timezone).toBe('Asia/Kolkata');
+    expect(data.kpis).toBeTruthy();
+    expect(data.previousKpis).toBeTruthy();
+    expect(Array.isArray(data.series)).toBe(true);
+    expect(Array.isArray(data.byCategory)).toBe(true);
+    expect(Array.isArray(data.topProducts)).toBe(true);
+    expect(Array.isArray(data.byStatus)).toBe(true);
+    expect(Array.isArray(data.byPaymentMethod)).toBe(true);
+    expect(Array.isArray(data.lowStock)).toBe(true);
+  });
+
+  it('enforces atomic concurrent stock deduction and order idempotency in Postgres', async () => {
+    const stamp = Date.now();
+    const prodId = `int-stock-prod-${stamp}`;
+    const orderNum1 = `MKT-INT-A-${stamp}`;
+    const orderNum2 = `MKT-INT-B-${stamp}`;
+    const idemKey = `idem-int-${stamp}`;
+
+    try {
+      // Seed temporary test product with stock_quantity = 1
+      const seedRes = await restCall('products', {
+        method: 'POST',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          id: prodId,
+          slug: prodId,
+          name: 'Integration Test Product',
+          category_slug: 'rice',
+          status: 'published',
+          availability: 'in_stock',
+          in_stock: true,
+          stock_quantity: 1,
+          low_stock_threshold: 1,
+          payload: { id: prodId, slug: prodId, name: 'Integration Test Product', variants: [] },
+        }),
+      });
+      expect(seedRes.ok).toBe(true);
+
+      const baseBody = {
+        p_idempotency_key: idemKey,
+        p_request_hash: 'hash-consistent',
+        p_order_number: orderNum1,
+        p_user_id: null,
+        p_is_guest: true,
+        p_customer_name: 'Staging Test Buyer',
+        p_customer_email: 'staging@example.com',
+        p_customer_phone: '+91 90000 00001',
+        p_shipping_address: { city: 'Rampur', state: 'UP', postalCode: '244927' },
+        p_payment_method: 'cod',
+        p_payment_provider: 'cod',
+        p_payment_status: 'pending',
+        p_fulfillment_status: 'pending',
+        p_currency: 'INR',
+        p_subtotal_inr: 1000,
+        p_discount_inr: 0,
+        p_tax_inr: 50,
+        p_shipping_inr: 0,
+        p_total_inr: 1050,
+        p_gateway_order_id: null,
+        p_gateway_payment_id: null,
+        p_transaction_ref: null,
+        p_guest_access_token_hash: 'a'.repeat(64),
+        p_payload: { orderNumber: orderNum1 },
+        p_items: [
+          {
+            productId: prodId,
+            variantId: 'v-int-1',
+            sku: 'SKU-INT-1',
+            productName: 'Integration Test Product',
+            variantLabel: '1 kg',
+            categoryName: 'Rice',
+            quantity: 1,
+            unitPriceINR: 1000,
+            lineTotalINR: 1000,
+          },
+        ],
+        p_inventory_mode: 'deduct_now',
+      };
+
+      // Race 2 different orders for the single unit in stock
+      const [r1, r2] = await Promise.all([
+        restCall('rpc/create_order_atomic', {
+          method: 'POST',
+          body: JSON.stringify(baseBody),
+        }),
+        restCall('rpc/create_order_atomic', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...baseBody,
+            p_idempotency_key: `${idemKey}-race`,
+            p_order_number: orderNum2,
+            p_payload: { orderNumber: orderNum2 },
+          }),
+        }),
+      ]);
+
+      const successes = [r1, r2].filter((r) => r.ok);
+      const failures = [r1, r2].filter((r) => !r.ok);
+      expect(successes.length).toBe(1);
+      expect(failures.length).toBe(1);
+
+      // Replay with same idempotency key & same hash returns was_duplicate=true
+      const replay = await restCall('rpc/create_order_atomic', {
+        method: 'POST',
+        body: JSON.stringify(baseBody),
+      });
+      expect(replay.ok).toBe(true);
+      const replayRows = (await replay.json()) as Array<{ was_duplicate?: boolean; conflict?: boolean }>;
+      expect(replayRows[0]?.was_duplicate).toBe(true);
+      expect(replayRows[0]?.conflict).toBe(false);
+
+      // Replay with same idempotency key & DIFFERENT hash returns conflict=true
+      const conflict = await restCall('rpc/create_order_atomic', {
+        method: 'POST',
+        body: JSON.stringify({ ...baseBody, p_request_hash: 'hash-different' }),
+      });
+      expect(conflict.ok).toBe(true);
+      const conflictRows = (await conflict.json()) as Array<{ conflict?: boolean }>;
+      expect(conflictRows[0]?.conflict).toBe(true);
+    } finally {
+      // Clean up temporary staging test records
+      await restCall(`orders?order_number=in.(${orderNum1},${orderNum2})`, { method: 'DELETE' });
+      await restCall(`products?id=eq.${encodeURIComponent(prodId)}`, { method: 'DELETE' });
+    }
+  });
+
+  it('claims due email_outbox rows atomically via claim_due_email_outbox', async () => {
+    const eventKey = `int_test_email:${Date.now()}`;
+    try {
+      const ins = await restCall('email_outbox', {
+        method: 'POST',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          event_key: eventKey,
+          event_type: 'order_received',
+          order_number: 'MKT-INT-OUTBOX',
+          recipient_email: 'staging-outbox@example.com',
+          subject: 'Integration Test Outbox',
+          html_body: '<p>Test</p>',
+          text_body: 'Test',
+          status: 'pending',
+          attempt_count: 0,
+          max_attempts: 5,
+          next_retry_at: new Date(Date.now() - 60_000).toISOString(),
+        }),
+      });
+      expect(ins.ok).toBe(true);
+
+      const claimRes = await restCall('rpc/claim_due_email_outbox', {
+        method: 'POST',
+        body: JSON.stringify({ p_limit: 5 }),
+      });
+      expect(claimRes.ok).toBe(true);
+      const claimed = (await claimRes.json()) as Array<{ event_key?: string; attempt_count?: number }>;
+      const match = claimed.find((row) => row.event_key === eventKey);
+      expect(match).toBeTruthy();
+      expect(match?.attempt_count).toBe(1);
+    } finally {
+      await restCall(`email_outbox?event_key=eq.${encodeURIComponent(eventKey)}`, {
+        method: 'DELETE',
+      });
+    }
   });
 });

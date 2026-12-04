@@ -31,9 +31,12 @@ function computePresetRange(preset: Exclude<DatePreset, 'custom'>): { from: stri
   const now = new Date();
   const to = now.toISOString();
   if (preset === 'today') {
-    const start = new Date(now);
-    start.setHours(0, 0, 0, 0);
-    return { from: start.toISOString(), to };
+    const istNow = new Date(now.getTime() + 330 * 60 * 1000);
+    const yyyy = istNow.getUTCFullYear();
+    const mm = String(istNow.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(istNow.getUTCDate()).padStart(2, '0');
+    const istMidnight = new Date(`${yyyy}-${mm}-${dd}T00:00:00+05:30`);
+    return { from: istMidnight.toISOString(), to };
   }
   const days = preset === '7d' ? 7 : preset === '30d' ? 30 : 90;
   const from = new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();

@@ -1,51 +1,40 @@
 # MK Traders — Database Schema & Row Level Security (Supabase PostgreSQL)
 
-All relational schema definitions and security policies live in versioned SQL migrations under `/supabase/migrations/`:
+All relational schema definitions, atomic RPCs, and security policies live in forward-only versioned SQL migrations under `/supabase/migrations/`:
 
-1. `/supabase/migrations/0001_initial_marketplace_schema.sql` — 18 normalized PostgreSQL tables, indexes, constraints, and `updated_at` triggers.
-2. `/supabase/migrations/0002_row_level_security.sql` — Strict Row Level Security (RLS) policies and RBAC helper functions (`has_role()`, `is_admin()`, `is_super_admin()`).
+1. `0001_initial_marketplace_schema.sql` — Core tables, indexes, constraints, and `updated_at` triggers.
+2. `0002_row_level_security.sql` — Strict Row Level Security (RLS) policies and RBAC helper functions (`has_role()`, `is_admin()`, `is_super_admin()`).
+3. `0003_phase_c_order_idempotency_and_cod.sql` — Order idempotency keys and COD tracking columns.
+4. `0004_phase_d_customer_account_and_bulk_enquiries.sql` — Customer accounts, saved addresses, and wholesale/export enquiries.
+5. `0005_phase_e_rbac_rls_hardening.sql` — RBAC and RLS hardening, last-`super_admin` protection.
+6. `0006_security_persistence_and_rate_limits.sql` — Persisted `rate_limits` + `check_rate_limit` RPC, `revoked_admin_sessions`, `processed_webhooks`, `pending_payment_sessions`, `idempotent_orders`, and `customer_carts`.
+7. `0007_admin_analytics_inventory_orders_seo.sql` — Admin analytics foundations, inventory movements, order events/notes/refunds, SEO fields.
+8. `0008_storefront_wishlist_restock_reviews.sql` — `customer_wishlists`, `back_in_stock_subscriptions`, and `product_reviews` with RLS.
+9. `0009_official_business_settings.sql` — Official M.K. Traders business identity, GSTIN, IEC, Udyam MSME, contact phone, and email defaults.
+10. `0010_p0_p1_orders_payments_inventory_images_analytics.sql` — Atomic `create_order_atomic` (advisory-lock idempotency + row-locked stock deduction), unified `adjust_inventory_atomic`, `reserve_stock_atomic` / `commit_stock_reservation` / `release_stock_reservation`, `approve_return_restock_atomic`, `upsert_payment_ledger`, two-phase webhook RPCs (`begin_webhook_processing` / `complete_webhook_processing` / `fail_webhook_processing`), and `sync_product_images_atomic`.
+11. `0011_showroom_location_settings.sql` — Adds `showroom_label`, `showroom_latitude`, and `showroom_longitude` to `public.business_settings`.
+12. `0012_email_outbox.sql` — Adds `public.email_outbox` (strict `service_role`-only RLS) and atomic `public.claim_due_email_outbox(p_limit)` (`FOR UPDATE SKIP LOCKED`) for reliable transactional email delivery with retries and `event_key` deduplication.
+13. `0013_analytics_ist_boundaries.sql` — Replaces `public.get_admin_analytics(p_from, p_to, p_granularity)` with strict `Asia/Kolkata` (IST) day/week/month bucketing, accurate partial/full refund net revenue accounting, and exact alignment with the Worker/UI analytics contract.
 
-## Monetary & Precision Conventions
+## Monetary & Security Conventions
 
-- All monetary values use `numeric(12, 2)` (never floating-point `real` or `double precision`) to eliminate rounding drift on Indian Rupee (`INR`) amounts, GST calculations, volume discounts, and payment totals.
-- Guest order tracking tokens are **never** stored in plaintext: `orders.guest_access_token_hash` stores a SHA-256 hex digest.
+- Monetary columns use `numeric(12, 2)` or integer paise subunits (`amount_subunits`) to prevent floating-point drift on INR totals, GST, volume discounts, and refunds.
+- Guest order access tokens are never stored in plaintext: `orders.guest_access_token_hash` stores a SHA-256 hex digest.
+- All privileged RPCs (`check_rate_limit`, `create_order_atomic`, `adjust_inventory_atomic`, `reserve_stock_atomic`, `commit_stock_reservation`, `release_stock_reservation`, `approve_return_restock_atomic`, `begin_webhook_processing`, `complete_webhook_processing`, `fail_webhook_processing`, `upsert_payment_ledger`, `sync_product_images_atomic`, `claim_due_email_outbox`, `get_admin_analytics`) revoke execution from `PUBLIC`, `anon`, and `authenticated` and grant `EXECUTE` strictly to `service_role`.
 
-## Table Summary (18 Tables)
+## Row Level Security (RLS) Highlights
 
-| # | Table | Purpose |
-|---|-------|---------|
-| 1 | `profiles` | Extended customer/admin profile linked 1:1 with `auth.users(id)` |
-| 2 | `user_roles` | Explicit RBAC mapping (`customer`, `admin`, `super_admin`) |
-| 3 | `addresses` | Saved customer shipping/billing addresses with landmark & delivery notes |
-| 4 | `categories` | Six marketplace categories with display order, active toggle, hero image, and SEO metadata |
-| 5 | `products` | Product catalog with `status` (`draft`, `published`, `archived`), availability, specs, and SEO |
-| 6 | `product_variants` | Pack sizes / SKUs with `price_inr`, `compare_at_price_inr`, `min_order_qty`, and stock count |
-| 7 | `product_images` | Ordered multi-image product gallery storing R2 object keys and public URLs |
-| 8 | `carts` | Persistent carts supporting both authenticated `user_id` and anonymous `guest_session_id` |
-| 9 | `cart_items` | Line items tied to `carts` and `product_variants` with size/color options |
-| 10 | `wishlists` | Authenticated user saved products |
-| 11 | `orders` | Retail, wholesale, and guest orders (`is_guest_order`, `guest_access_token_hash`, totals, fulfillment & payment status) |
-| 12 | `order_items` | Immutable snapshot of purchased SKUs, pack labels, unit prices, and quantities |
-| 13 | `payments` | Payment gateway transactions, provider IDs, verified status, and idempotent webhook references |
-| 14 | `shipments` | Courier partner, tracking/AWB number, shipping provider (`manual` / `shiprocket`), and dispatch timeline |
-| 15 | `bulk_enquiries` | Wholesale & international export quote requests with workflow status and admin notes |
-| 16 | `banners` | Homepage promotional banners with active toggle, sort order, CTA text, and R2 media URL |
-| 17 | `store_settings` | Singleton store contact, shipping thresholds, GST rate, announcements, and social links |
-| 18 | `audit_logs` | Immutable admin and security mutation trail (`actor_id`, `actor_role`, `action`, `entity_type`, `changes`) |
-
-## Row Level Security (RLS) Highlights (`0002_row_level_security.sql`)
-
-- **Public Storefront Reads**: Anonymous and authenticated shoppers can read only `published` products, active categories, active banners, and public store settings. Draft/archived products are hidden from non-admins at the database layer.
-- **Customer Isolation**: `profiles`, `addresses`, `wishlists`, `carts`, and `orders` enforce `user_id = auth.uid()` for customer access.
-- **Guest Order Privacy**: Guest orders (`is_guest_order = true`) are NOT readable directly via anonymous Supabase client queries; lookups go through the Cloudflare Worker `/api/orders/:orderNumber` endpoint which verifies the SHA-256 hash of the guest access token using the server-only `SUPABASE_SERVICE_ROLE_KEY`.
-- **Admin & Super Admin Enforcement**: All write operations to `products`, `categories`, `banners`, `store_settings`, `orders`, `shipments`, and `bulk_enquiries` require `public.is_admin()`. Role elevation on `user_roles` requires `public.is_super_admin()`.
+- **Public Storefront Reads**: Anonymous and authenticated shoppers can read only `published` products, active categories, approved reviews, active banners, and public business settings.
+- **Customer Isolation**: `profiles`, `addresses`, `customer_wishlists`, `customer_carts`, and customer `orders` enforce `user_id = auth.uid()`.
+- **Guest Order Privacy**: Guest orders are never directly readable by `anon`; lookups go through Worker `/api/orders/:orderNumber` or `POST /api/orders/lookup` with constant-time SHA-256 token verification.
+- **Internal Operational Tables**: `rate_limits`, `revoked_admin_sessions`, `processed_webhooks`, `pending_payment_sessions`, `idempotent_orders`, `email_outbox`, and `audit_logs` have RLS enabled with zero `anon`/`authenticated` access (accessible only via `service_role`).
 
 ## Applying Migrations
 
-Using the Supabase CLI or Supabase Dashboard SQL Editor, apply migrations `0001` through `0011` in exact numerical order (`supabase db push`), then promote your first Super Admin user:
+Apply migrations `0001` through `0013` in exact numerical order against your Supabase PostgreSQL instance (`supabase db push` or SQL Editor), then promote your first Super Admin account:
 
 ```sql
 SELECT public.bootstrap_first_super_admin('<YOUR_AUTH_EMAIL>');
 ```
 
-There is no separate `supabase/seed.sql` file; default storefront catalog definitions live in `src/data/products.ts` and `src/data/categories.ts`.
+There is no standalone `supabase/seed.sql` file; default storefront catalog seed definitions live in `src/data/products.ts` and `src/data/categories.ts`.

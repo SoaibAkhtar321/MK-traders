@@ -116,6 +116,7 @@ export interface Product {
   canonicalUrl?: string;
   ogImage?: string;
   faqEntries?: { question: string; answer: string }[];
+  updatedAt?: string;
 }
 
 export interface CategoryInfo {
@@ -137,6 +138,7 @@ export interface CategoryInfo {
   faqEntries?: { question: string; answer: string }[];
   seoContentHeading: string;
   seoContentBody: string[];
+  updatedAt?: string;
 }
 
 export interface ManagedCategory extends CategoryInfo {

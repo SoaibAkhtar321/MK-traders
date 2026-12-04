@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PRODUCTS } from '../../src/data/products';
 import { hmacSha256Hex } from '../../worker/lib/crypto';
-import { runtimeState } from '../../worker/lib/state';
+import { resetRuntimeState, runtimeState } from '../../worker/lib/state';
 import {
   computeOrderRequestHash,
+  handleOrderRoutes,
   validateAndPriceOrderItems,
 } from '../../worker/modules/orders';
 import {
@@ -17,6 +19,23 @@ function makeEnv(overrides: Partial<Env> = {}): Env {
     ...overrides,
   } as Env;
 }
+
+const VALID_CUSTOMER = {
+  fullName: 'Test Buyer',
+  phone: '9876543210',
+  email: 'buyer@mktraders.in',
+  houseBuilding: 'House 12',
+  streetArea: 'Market Road',
+  city: 'Rampur',
+  state: 'Uttar Pradesh',
+  postalCode: '244927',
+  countryCode: 'IN',
+};
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetRuntimeState();
+});
 
 describe('authoritative order pricing and request hashing', () => {
   it('rejects empty carts, missing products, and below-MOQ quantities', async () => {
@@ -67,6 +86,228 @@ describe('authoritative order pricing and request hashing', () => {
     }
   });
 
+  it('fails closed (503 CATALOG_UNAVAILABLE) in production when Supabase is unconfigured or unreachable', async () => {
+    // 1. Production without Supabase configured => 503 (never falls back to static PRODUCTS)
+    const prodNoDb = makeEnv({ APP_ENV: 'production' });
+    const resNoDb = await validateAndPriceOrderItems(
+      prodNoDb,
+      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      { shippingMethod: 'domestic_standard', countryCode: 'IN' },
+    );
+    expect(resNoDb.ok).toBe(false);
+    if (!resNoDb.ok) {
+      expect(resNoDb.status).toBe(503);
+      expect(resNoDb.code).toBe('CATALOG_UNAVAILABLE');
+    }
+
+    // 2. Production with Supabase configured, but Supabase returns HTTP 500 => 503 (no static fallback)
+    const prodWithDb = makeEnv({
+      APP_ENV: 'production',
+      SUPABASE_URL: 'https://test.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ message: 'connection refused to pg_catalog' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    const resDbDown = await validateAndPriceOrderItems(
+      prodWithDb,
+      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      { shippingMethod: 'domestic_standard', countryCode: 'IN' },
+    );
+    expect(resDbDown.ok).toBe(false);
+    if (!resDbDown.ok) {
+      expect(resDbDown.status).toBe(503);
+      expect(resDbDown.code).toBe('CATALOG_UNAVAILABLE');
+      expect(resDbDown.message).not.toContain('pg_catalog');
+    }
+  });
+
+  it('uses authoritative Supabase prices (overriding client/static prices) and never backfills missing DB products', async () => {
+    const prodWithDb = makeEnv({
+      APP_ENV: 'production',
+      SESSION_SECRET: 'prod-session-secret-0123456789abcdef',
+      TURNSTILE_SECRET_KEY: 'turnstile-test-secret',
+      SUPABASE_URL: 'https://test.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
+      RAZORPAY_KEY_ID: 'rzp_test_key',
+      RAZORPAY_KEY_SECRET: 'rzp_test_secret',
+    });
+    const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121')!;
+    const dbOverriddenProduct = {
+      ...baseProduct,
+      variants: baseProduct.variants.map((v) =>
+        v.id === 'v-rice-1121-25kg' ? { ...v, priceINR: 3500 } : v,
+      ),
+    };
+
+    // 1. Missing product in Supabase returns 400 PRODUCT_NOT_FOUND even though it exists in static PRODUCTS
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const missingInDb = await validateAndPriceOrderItems(
+      prodWithDb,
+      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      { shippingMethod: 'domestic_standard', countryCode: 'IN' },
+    );
+    expect(missingInDb.ok).toBe(false);
+    if (!missingInDb.ok) {
+      expect(missingInDb.status).toBe(400);
+      expect(missingInDb.code).toBe('PRODUCT_NOT_FOUND');
+    }
+
+    // 2. Changed Supabase price (₹3500 instead of static ₹2850, client tries ₹1) is authoritative on /api/payments/create-order
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('challenges.cloudflare.com/turnstile/v0/siteverify')) {
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/rpc/check_rate_limit')) {
+        return new Response(
+          JSON.stringify([{ allowed: true, current_count: 1, retry_after_seconds: 0, locked: false }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/v1/products?')) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'prod-rice-1121',
+              status: 'published',
+              availability: 'in_stock',
+              stock_quantity: 20,
+              payload: dbOverriddenProduct,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://api.razorpay.com/v1/orders') {
+        return new Response(JSON.stringify({ id: 'order_rzp_auth_price' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/rpc/reserve_stock_atomic')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.includes('/rest/v1/rpc/create_order_atomic')) {
+        return new Response(
+          JSON.stringify([{ order_id: '00000000-0000-0000-0000-000000000111', order_number: 'MKT-2026-AUTH', was_duplicate: false, conflict: false }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/v1/rpc/upsert_payment_ledger')) {
+        return new Response(
+          JSON.stringify([{ payment_id: 'pay-ledger-1', status: 'initiated', attempt_number: 1 }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/v1/pending_payment_sessions')) {
+        return new Response(null, { status: 201 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    const payReq = new Request('https://mktraders.in/api/payments/create-order', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'cf-connecting-ip': '203.0.113.88',
+      },
+      body: JSON.stringify({
+        paymentMethod: 'upi',
+        shippingMethod: 'domestic_standard',
+        turnstileToken: 'valid-turnstile-token',
+        customer: VALID_CUSTOMER,
+        items: [
+          {
+            productId: 'prod-rice-1121',
+            variantId: 'v-rice-1121-25kg',
+            quantity: 2,
+            // Malicious client-supplied price must be completely ignored
+            unitPriceINR: 1,
+            lineTotalINR: 2,
+          },
+        ],
+      }),
+    });
+
+    const payRes = await handlePaymentRoutes(payReq, prodWithDb, '/api/payments/create-order');
+    expect(payRes?.status).toBe(200);
+    const payBody = (await payRes?.json()) as {
+      amountSubunits: number;
+      verifiedPricing: { subtotalINR: number; taxINR: number; totalINR: number };
+    };
+    // 2 x ₹3500 = ₹7000 subtotal + 5% GST (₹350) = ₹7350 => 735000 paise
+    expect(payBody.verifiedPricing.subtotalINR).toBe(7000);
+    expect(payBody.verifiedPricing.taxINR).toBe(350);
+    expect(payBody.verifiedPricing.totalINR).toBe(7350);
+    expect(payBody.amountSubunits).toBe(735000);
+  });
+
+  it('rejects /api/orders checkout with 503 when Supabase catalog is down in production', async () => {
+    const prodWithDb = makeEnv({
+      APP_ENV: 'production',
+      SESSION_SECRET: 'prod-session-secret-0123456789abcdef',
+      TURNSTILE_SECRET_KEY: 'turnstile-test-secret',
+      SUPABASE_URL: 'https://test.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('challenges.cloudflare.com/turnstile/v0/siteverify')) {
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/rpc/check_rate_limit')) {
+        return new Response(
+          JSON.stringify([{ allowed: true, current_count: 1, retry_after_seconds: 0, locked: false }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/v1/products?')) {
+        return new Response(JSON.stringify({ code: '08006', message: 'database unavailable' }), {
+          status: 503,
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    });
+
+    const req = new Request('https://mktraders.in/api/orders', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'cf-connecting-ip': '203.0.113.89',
+      },
+      body: JSON.stringify({
+        paymentMethod: 'cod',
+        shippingMethod: 'domestic_standard',
+        turnstileToken: 'valid-turnstile-token',
+        customer: VALID_CUSTOMER,
+        items: [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      }),
+    });
+
+    const res = await handleOrderRoutes(req, prodWithDb, '/api/orders');
+    expect(res?.status).toBe(503);
+    const body = (await res?.json()) as { code?: string; error?: string };
+    expect(body.code).toBe('CATALOG_UNAVAILABLE');
+    expect(body.error).not.toContain('08006');
+  });
+
   it('applies international export quote shipping rules and gates demo promo codes in production', async () => {
     const devEnv = makeEnv({ APP_ENV: 'development' });
     const devPromo = await validateAndPriceOrderItems(
@@ -83,7 +324,29 @@ describe('authoritative order pricing and request hashing', () => {
       expect(devPromo.discountINR).toBeGreaterThan(0);
     }
 
-    const prodEnv = makeEnv({ APP_ENV: 'production' });
+    const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121')!;
+    const mockDbCatalog = () =>
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: 'prod-rice-1121',
+              status: 'published',
+              availability: 'in_stock',
+              stock_quantity: 50,
+              payload: baseProduct,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    mockDbCatalog();
+    const prodEnv = makeEnv({
+      APP_ENV: 'production',
+      SUPABASE_URL: 'https://test.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
+    });
     const prodPromo = await validateAndPriceOrderItems(
       prodEnv,
       [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
@@ -95,8 +358,14 @@ describe('authoritative order pricing and request hashing', () => {
       expect(prodPromo.discountINR).toBe(0);
     }
 
+    mockDbCatalog();
     const prodOptIn = await validateAndPriceOrderItems(
-      makeEnv({ APP_ENV: 'production', ENABLE_DEMO_PROMOS: 'true' }),
+      makeEnv({
+        APP_ENV: 'production',
+        ENABLE_DEMO_PROMOS: 'true',
+        SUPABASE_URL: 'https://test.supabase.co',
+        SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
+      }),
       [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN', promoCode: 'DEMO10' },
     );
@@ -166,26 +435,12 @@ describe('payment gateway config, bank transfer gating, and webhook security', (
       body: JSON.stringify({
         paymentMethod: 'bank_transfer',
         shippingMethod: 'domestic_standard',
-        customer: {
-          fullName: 'Test Buyer',
-          phone: '9876543210',
-          email: 'buyer@mktraders.in',
-          houseBuilding: 'House 12',
-          streetArea: 'Market Road',
-          city: 'Rampur',
-          state: 'Uttar Pradesh',
-          postalCode: '244927',
-          countryCode: 'IN',
-        },
+        customer: VALID_CUSTOMER,
         items: [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       }),
     });
 
-    const res = await handlePaymentRoutes(
-      req,
-      env,
-      '/api/payments/create-order',
-    );
+    const res = await handlePaymentRoutes(req, env, '/api/payments/create-order');
     expect(res?.status).toBe(503);
     const body = (await res?.json()) as { code?: string };
     expect(body.code).toBe('BANK_TRANSFER_UNAVAILABLE');
@@ -198,7 +453,6 @@ describe('payment gateway config, bank transfer gating, and webhook security', (
       RAZORPAY_WEBHOOK_SECRET: webhookSecret,
     });
 
-    // Seed a matching pending order in runtimeState so payment.captured succeeds cleanly
     const orderNumber = `MKT-TEST-${Date.now()}`;
     const gatewayOrderId = `order_test_${Date.now()}`;
     runtimeState.orders.push({
@@ -278,7 +532,6 @@ describe('payment gateway config, bank transfer gating, and webhook security', (
     expect(body1.received).toBe(true);
     expect(body1.duplicate).not.toBe(true);
 
-    // Replay the exact same event ID => idempotent duplicate response
     const validReq2 = new Request('https://mktraders.in/api/payments/webhook/razorpay', {
       method: 'POST',
       headers: {

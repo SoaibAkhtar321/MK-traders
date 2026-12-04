@@ -141,6 +141,26 @@ export interface OrderRefundRecord {
   createdAt: string;
 }
 
+export interface LocalEmailOutboxRecord {
+  id: string;
+  eventKey: string;
+  eventType: string;
+  orderNumber?: string | null;
+  recipientEmail: string;
+  subject: string;
+  htmlBody: string;
+  textBody: string;
+  status: 'pending' | 'processing' | 'sent' | 'failed';
+  attemptCount: number;
+  maxAttempts: number;
+  nextRetryAt: string;
+  lastError?: string | null;
+  providerMessageId?: string | null;
+  sentAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface WorkerRuntimeState {
   revokedAdminJtis: Map<string, number>;
   gatewayPrefs: GatewayPrefs;
@@ -159,6 +179,7 @@ export interface WorkerRuntimeState {
   orderEvents: OrderTimelineEvent[];
   orderNotes: OrderInternalNote[];
   orderRefunds: OrderRefundRecord[];
+  emailOutbox: Map<string, LocalEmailOutboxRecord>;
   mediaMetadata: Record<string, unknown>[];
   roleAssignments: ManagedRoleAssignment[];
   auditLogs: AuditLogEntry[];
@@ -193,6 +214,7 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     orderEvents: [],
     orderNotes: [],
     orderRefunds: [],
+    emailOutbox: new Map<string, LocalEmailOutboxRecord>(),
     mediaMetadata: [],
     roleAssignments: [],
     auditLogs: [],
@@ -300,16 +322,82 @@ export async function supabaseAdminFetch(
   }
 }
 
-export async function readSupabaseErrorMessage(res: Response | null, fallback: string): Promise<string> {
-  if (!res) return `${fallback}: database unreachable`;
-  const text = await res.text().catch(() => '');
-  if (!text) return `${fallback}: HTTP ${res.status}`;
-  try {
-    const parsed = JSON.parse(text) as { message?: string; details?: string; code?: string };
-    return parsed.message || parsed.details || `${fallback}: HTTP ${res.status}`;
-  } catch {
-    return `${fallback}: ${text.slice(0, 200)}`;
+export type KnownDbErrorSentinel =
+  | 'INSUFFICIENT_STOCK'
+  | 'PRODUCT_NOT_FOUND'
+  | 'ORDER_NOT_FOUND'
+  | 'ORDER_NOT_FOUND_FOR_PAYMENT'
+  | 'DUPLICATE_KEY';
+
+export interface SanitizedSupabaseError {
+  safeMessage: string;
+  sentinel: KnownDbErrorSentinel | null;
+  status: number;
+}
+
+/**
+ * Inspects a failed Supabase REST/RPC response strictly server-side:
+ * - Logs a sanitized diagnostic summary without secrets or full raw payloads.
+ * - Detects only allowlisted domain error sentinels for clean HTTP mapping.
+ * - Never exposes raw PostgreSQL/PostgREST error text, SQLSTATE, schema, or constraint names to clients.
+ */
+export async function inspectSupabaseError(
+  context: string,
+  res: Response | null,
+  safeFallback: string,
+): Promise<SanitizedSupabaseError> {
+  if (!res) {
+    console.error(`[supabase:${context}] unreachable`);
+    return { safeMessage: safeFallback, sentinel: null, status: 0 };
   }
+
+  const rawText = await res.text().catch(() => '');
+  let pgCode = '';
+  let rawMessage = '';
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText) as { code?: string; message?: string; details?: string };
+      pgCode = typeof parsed.code === 'string' ? parsed.code.slice(0, 32) : '';
+      rawMessage = [parsed.message, parsed.details]
+        .filter((part): part is string => typeof part === 'string' && part.length > 0)
+        .join(' | ');
+    } catch {
+      rawMessage = rawText;
+    }
+  }
+
+  const combined = `${pgCode} ${rawMessage}`.toUpperCase();
+  let sentinel: KnownDbErrorSentinel | null = null;
+  if (combined.includes('INSUFFICIENT_STOCK')) {
+    sentinel = 'INSUFFICIENT_STOCK';
+  } else if (combined.includes('PRODUCT_NOT_FOUND')) {
+    sentinel = 'PRODUCT_NOT_FOUND';
+  } else if (combined.includes('ORDER_NOT_FOUND_FOR_PAYMENT')) {
+    sentinel = 'ORDER_NOT_FOUND_FOR_PAYMENT';
+  } else if (combined.includes('ORDER_NOT_FOUND')) {
+    sentinel = 'ORDER_NOT_FOUND';
+  } else if (pgCode === '23505' || combined.includes('DUPLICATE KEY')) {
+    sentinel = 'DUPLICATE_KEY';
+  }
+
+  console.error(
+    `[supabase:${context}] status=${res.status}${pgCode ? ` code=${pgCode}` : ''}${sentinel ? ` sentinel=${sentinel}` : ''}`,
+  );
+
+  return {
+    safeMessage: safeFallback,
+    sentinel,
+    status: res.status,
+  };
+}
+
+export async function readSupabaseErrorMessage(
+  res: Response | null,
+  fallback: string,
+  context = 'query',
+): Promise<string> {
+  const inspected = await inspectSupabaseError(context, res, fallback);
+  return inspected.safeMessage;
 }
 
 // =============================================================================
@@ -636,8 +724,12 @@ export async function upsertPaymentLedger(
     });
 
     if (!res || !res.ok) {
-      const errMsg = await readSupabaseErrorMessage(res, 'Failed to persist payment ledger');
-      return { ok: false, error: errMsg };
+      const inspected = await inspectSupabaseError(
+        'upsert_payment_ledger',
+        res,
+        'Unable to record payment ledger entry.',
+      );
+      return { ok: false, error: inspected.safeMessage };
     }
 
     const rows = (await res.json().catch(() => [])) as {

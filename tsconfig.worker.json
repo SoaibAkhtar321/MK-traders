@@ -7,7 +7,7 @@
     "strict": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "moduleDetection": "force",
+    "moduleDetection": "auto",
     "noEmit": true
   },
   "include": ["worker/**/*.ts"]

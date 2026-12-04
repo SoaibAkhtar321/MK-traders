@@ -1,58 +1,108 @@
+import { getCloudflareContext } from '@opennextjs/cloudflare';
 import workerHandler from '../../../../worker/index';
-import type { Env } from '../../../../worker/types';
+import type { Env, WorkerAssetsFetcher, WorkerR2Bucket } from '../../../../worker/types';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-function buildWorkerEnv(): Env {
+type CloudflareEnvRecord = Record<string, unknown> & {
+  MEDIA_BUCKET?: WorkerR2Bucket;
+  ASSETS?: WorkerAssetsFetcher;
+  API_WORKER_URL?: string;
+};
+
+function readStringBinding(
+  cfEnv: CloudflareEnvRecord | undefined,
+  fromProcess: NodeJS.ProcessEnv,
+  ...keys: string[]
+): string | undefined {
+  for (const key of keys) {
+    const cfValue = cfEnv?.[key];
+    if (typeof cfValue === 'string' && cfValue.trim().length > 0) {
+      return cfValue;
+    }
+    const procValue = fromProcess[key];
+    if (typeof procValue === 'string' && procValue.trim().length > 0) {
+      return procValue;
+    }
+  }
+  return undefined;
+}
+
+async function resolveCloudflareEnv(): Promise<CloudflareEnvRecord | undefined> {
+  try {
+    const context = await getCloudflareContext({ async: true });
+    return (context?.env as CloudflareEnvRecord | undefined) ?? undefined;
+  } catch {
+    // Outside OpenNext Cloudflare Worker runtime (e.g. `next dev`, Node tests)
+    return undefined;
+  }
+}
+
+function buildWorkerEnv(cfEnv?: CloudflareEnvRecord): Env {
   const fromProcess = process.env;
   return {
-    APP_ENV: fromProcess.APP_ENV || 'development',
-    APP_URL: fromProcess.APP_URL || fromProcess.NEXT_PUBLIC_SITE_URL,
-    R2_PUBLIC_BASE_URL:
-      fromProcess.R2_PUBLIC_BASE_URL ||
-      fromProcess.NEXT_PUBLIC_R2_PUBLIC_BASE_URL,
-    PAYMENT_PROVIDER: fromProcess.PAYMENT_PROVIDER || 'auto',
-    ENABLE_COD: fromProcess.ENABLE_COD || 'true',
-    CASHFREE_ENV: fromProcess.CASHFREE_ENV || 'sandbox',
-    SUPABASE_URL:
-      fromProcess.SUPABASE_URL || fromProcess.NEXT_PUBLIC_SUPABASE_URL,
-    SUPABASE_ANON_KEY:
-      fromProcess.SUPABASE_ANON_KEY ||
-      fromProcess.NEXT_PUBLIC_SUPABASE_ANON_KEY,
-    RAZORPAY_KEY_ID: fromProcess.RAZORPAY_KEY_ID,
-    STRIPE_PUBLISHABLE_KEY: fromProcess.STRIPE_PUBLISHABLE_KEY,
-    EMAIL_FROM: fromProcess.EMAIL_FROM,
-    REQUIRE_ADMIN_MFA: fromProcess.REQUIRE_ADMIN_MFA,
-    SESSION_SECRET: fromProcess.SESSION_SECRET,
-    SUPABASE_SERVICE_ROLE_KEY: fromProcess.SUPABASE_SERVICE_ROLE_KEY,
-    TURNSTILE_SECRET_KEY: fromProcess.TURNSTILE_SECRET_KEY,
-    RAZORPAY_KEY_SECRET: fromProcess.RAZORPAY_KEY_SECRET,
-    RAZORPAY_WEBHOOK_SECRET: fromProcess.RAZORPAY_WEBHOOK_SECRET,
-    STRIPE_SECRET_KEY: fromProcess.STRIPE_SECRET_KEY,
-    STRIPE_WEBHOOK_SECRET: fromProcess.STRIPE_WEBHOOK_SECRET,
-    CASHFREE_CLIENT_ID: fromProcess.CASHFREE_CLIENT_ID,
-    CASHFREE_CLIENT_SECRET: fromProcess.CASHFREE_CLIENT_SECRET,
-    CASHFREE_WEBHOOK_SECRET: fromProcess.CASHFREE_WEBHOOK_SECRET,
-    R2_ACCOUNT_ID: fromProcess.R2_ACCOUNT_ID,
-    R2_ACCESS_KEY_ID: fromProcess.R2_ACCESS_KEY_ID,
-    R2_SECRET_ACCESS_KEY: fromProcess.R2_SECRET_ACCESS_KEY,
-    EMAIL_API_KEY: fromProcess.EMAIL_API_KEY,
-    SHIPROCKET_EMAIL: fromProcess.SHIPROCKET_EMAIL,
-    SHIPROCKET_PASSWORD: fromProcess.SHIPROCKET_PASSWORD,
-    CRON_SECRET: fromProcess.CRON_SECRET,
+    MEDIA_BUCKET: cfEnv?.MEDIA_BUCKET,
+    ASSETS: cfEnv?.ASSETS,
+    APP_ENV: readStringBinding(cfEnv, fromProcess, 'APP_ENV') || 'development',
+    APP_URL: readStringBinding(cfEnv, fromProcess, 'APP_URL', 'NEXT_PUBLIC_SITE_URL'),
+    R2_PUBLIC_BASE_URL: readStringBinding(
+      cfEnv,
+      fromProcess,
+      'R2_PUBLIC_BASE_URL',
+      'NEXT_PUBLIC_R2_PUBLIC_BASE_URL',
+    ),
+    PAYMENT_PROVIDER: readStringBinding(cfEnv, fromProcess, 'PAYMENT_PROVIDER') || 'auto',
+    ENABLE_COD: readStringBinding(cfEnv, fromProcess, 'ENABLE_COD') || 'true',
+    ENABLE_DEMO_PROMOS: readStringBinding(cfEnv, fromProcess, 'ENABLE_DEMO_PROMOS'),
+    CASHFREE_ENV: readStringBinding(cfEnv, fromProcess, 'CASHFREE_ENV') || 'sandbox',
+    SUPABASE_URL: readStringBinding(cfEnv, fromProcess, 'SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_URL'),
+    SUPABASE_ANON_KEY: readStringBinding(
+      cfEnv,
+      fromProcess,
+      'SUPABASE_ANON_KEY',
+      'NEXT_PUBLIC_SUPABASE_ANON_KEY',
+    ),
+    RAZORPAY_KEY_ID: readStringBinding(cfEnv, fromProcess, 'RAZORPAY_KEY_ID'),
+    STRIPE_PUBLISHABLE_KEY: readStringBinding(cfEnv, fromProcess, 'STRIPE_PUBLISHABLE_KEY'),
+    EMAIL_FROM: readStringBinding(cfEnv, fromProcess, 'EMAIL_FROM'),
+    REQUIRE_ADMIN_MFA: readStringBinding(cfEnv, fromProcess, 'REQUIRE_ADMIN_MFA'),
+    SESSION_SECRET: readStringBinding(cfEnv, fromProcess, 'SESSION_SECRET'),
+    SUPABASE_SERVICE_ROLE_KEY: readStringBinding(cfEnv, fromProcess, 'SUPABASE_SERVICE_ROLE_KEY'),
+    TURNSTILE_SECRET_KEY: readStringBinding(cfEnv, fromProcess, 'TURNSTILE_SECRET_KEY'),
+    RAZORPAY_KEY_SECRET: readStringBinding(cfEnv, fromProcess, 'RAZORPAY_KEY_SECRET'),
+    RAZORPAY_WEBHOOK_SECRET: readStringBinding(cfEnv, fromProcess, 'RAZORPAY_WEBHOOK_SECRET'),
+    STRIPE_SECRET_KEY: readStringBinding(cfEnv, fromProcess, 'STRIPE_SECRET_KEY'),
+    STRIPE_WEBHOOK_SECRET: readStringBinding(cfEnv, fromProcess, 'STRIPE_WEBHOOK_SECRET'),
+    CASHFREE_CLIENT_ID: readStringBinding(cfEnv, fromProcess, 'CASHFREE_CLIENT_ID'),
+    CASHFREE_CLIENT_SECRET: readStringBinding(cfEnv, fromProcess, 'CASHFREE_CLIENT_SECRET'),
+    CASHFREE_WEBHOOK_SECRET: readStringBinding(cfEnv, fromProcess, 'CASHFREE_WEBHOOK_SECRET'),
+    R2_ACCOUNT_ID: readStringBinding(cfEnv, fromProcess, 'R2_ACCOUNT_ID'),
+    R2_ACCESS_KEY_ID: readStringBinding(cfEnv, fromProcess, 'R2_ACCESS_KEY_ID'),
+    R2_SECRET_ACCESS_KEY: readStringBinding(cfEnv, fromProcess, 'R2_SECRET_ACCESS_KEY'),
+    EMAIL_API_KEY: readStringBinding(cfEnv, fromProcess, 'EMAIL_API_KEY'),
+    SHIPROCKET_EMAIL: readStringBinding(cfEnv, fromProcess, 'SHIPROCKET_EMAIL'),
+    SHIPROCKET_PASSWORD: readStringBinding(cfEnv, fromProcess, 'SHIPROCKET_PASSWORD'),
+    CRON_SECRET: readStringBinding(cfEnv, fromProcess, 'CRON_SECRET'),
   };
 }
 
 /**
  * Single-source-of-truth API Bridge for MK Traders.
  *
- * 1. If `API_WORKER_URL` is configured (HTTPS origin), proxies safely to the dedicated API service.
- * 2. Otherwise invokes `worker/index.ts` directly in-process in Node.js.
+ * 1. If `API_WORKER_URL` is configured (http/https origin), proxies safely to the dedicated API service.
+ * 2. Otherwise invokes `worker/index.ts` directly with Cloudflare bindings (`MEDIA_BUCKET`, `ASSETS`, secrets).
  */
 async function proxyToApiWorker(request: Request): Promise<Response> {
+  const cfEnv = await resolveCloudflareEnv();
+
   // Mode 1: Explicit external API Worker URL (strictly validated http/https origin)
-  const configuredApiUrl = (process.env.API_WORKER_URL || '').trim().replace(/\/+$/, '');
+  const configuredApiUrl = (
+    readStringBinding(cfEnv, process.env, 'API_WORKER_URL') || ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
   if (configuredApiUrl && /^https?:\/\//i.test(configuredApiUrl)) {
     const incomingUrl = new URL(request.url);
     const targetUrl = new URL(`${incomingUrl.pathname}${incomingUrl.search}`, configuredApiUrl);
@@ -68,8 +118,8 @@ async function proxyToApiWorker(request: Request): Promise<Response> {
     });
   }
 
-  // Mode 2: Direct in-process invocation of `worker/index.ts`
-  const workerEnv = buildWorkerEnv();
+  // Mode 2: Direct in-process invocation of `worker/index.ts` with Cloudflare R2 & env bindings
+  const workerEnv = buildWorkerEnv(cfEnv);
   return workerHandler.fetch(request, workerEnv);
 }
 

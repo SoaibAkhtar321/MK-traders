@@ -14,6 +14,7 @@ import {
   consumeRateLimitKey,
   enforceRateLimit,
   getClientIp,
+  isValidIpAddress,
 } from '../../worker/lib/rateLimit';
 import type { Env } from '../../worker/types';
 
@@ -63,24 +64,76 @@ describe('worker crypto utilities', () => {
   });
 });
 
-describe('worker rate limiting', () => {
-  it('extracts client IP from Cloudflare and proxy headers', () => {
-    const cfReq = new Request('https://example.com', {
+describe('worker rate limiting and trusted IP extraction', () => {
+  it('validates IPv4 and IPv6 syntax strictly', () => {
+    expect(isValidIpAddress('203.0.113.10')).toBe(true);
+    expect(isValidIpAddress('127.0.0.1')).toBe(true);
+    expect(isValidIpAddress('2001:db8::1')).toBe(true);
+    expect(isValidIpAddress('2001:0db8:85a3:0000:0000:8a2e:0370:7334')).toBe(true);
+
+    expect(isValidIpAddress('999.0.0.1')).toBe(false);
+    expect(isValidIpAddress('203.0.113.10:443')).toBe(false);
+    expect(isValidIpAddress('203.0.113.10, 10.0.0.1')).toBe(false);
+    expect(isValidIpAddress('spoofed-value')).toBe(false);
+    expect(isValidIpAddress('')).toBe(false);
+  });
+
+  it('trusts only validated cf-connecting-ip and ignores spoofable x-forwarded-for and x-real-ip headers', () => {
+    // Valid IPv4 cf-connecting-ip wins and ignores x-forwarded-for
+    const cfIpv4 = new Request('https://mktraders.in', {
       headers: { 'cf-connecting-ip': '203.0.113.10', 'x-forwarded-for': '198.51.100.1' },
     });
-    expect(getClientIp(cfReq)).toBe('203.0.113.10');
+    expect(getClientIp(cfIpv4)).toBe('203.0.113.10');
 
-    const fwdReq = new Request('https://example.com', {
+    // Valid IPv6 cf-connecting-ip is normalized to lowercase
+    const cfIpv6 = new Request('https://mktraders.in', {
+      headers: { 'cf-connecting-ip': '2001:DB8::1A' },
+    });
+    expect(getClientIp(cfIpv6)).toBe('2001:db8::1a');
+
+    // Spoofed x-forwarded-for without cf-connecting-ip MUST NOT be trusted
+    const spoofedXff = new Request('https://mktraders.in', {
       headers: { 'x-forwarded-for': '198.51.100.2, 10.0.0.1' },
     });
-    expect(getClientIp(fwdReq)).toBe('198.51.100.2');
+    expect(getClientIp(spoofedXff)).toBe('unknown');
 
-    const realReq = new Request('https://example.com', {
+    // Spoofed x-real-ip without cf-connecting-ip MUST NOT be trusted
+    const spoofedReal = new Request('https://mktraders.in', {
       headers: { 'x-real-ip': '192.0.2.5' },
     });
-    expect(getClientIp(realReq)).toBe('192.0.2.5');
+    expect(getClientIp(spoofedReal)).toBe('unknown');
 
-    expect(getClientIp(new Request('https://example.com'))).toBe('unknown');
+    // Malformed cf-connecting-ip falls back safely to unknown
+    const malformedCf = new Request('https://mktraders.in', {
+      headers: { 'cf-connecting-ip': '203.0.113.10, 10.0.0.1' },
+    });
+    expect(getClientIp(malformedCf)).toBe('unknown');
+
+    // Missing IP headers fall back to unknown
+    expect(getClientIp(new Request('https://mktraders.in'))).toBe('unknown');
+  });
+
+  it('prevents rate-limit bypass by rotating spoofed x-forwarded-for headers', async () => {
+    const env = makeEnv({ APP_ENV: 'development' });
+    const scope = `xff_spoof_test_${Date.now()}`;
+
+    const req1 = new Request('https://mktraders.in/api/enquiries', {
+      headers: { 'x-forwarded-for': '198.51.100.10' },
+    });
+    const req2 = new Request('https://mktraders.in/api/enquiries', {
+      headers: { 'x-forwarded-for': '198.51.100.11' },
+    });
+    const req3 = new Request('https://mktraders.in/api/enquiries', {
+      headers: { 'x-forwarded-for': '198.51.100.12' },
+    });
+
+    const opts = { scope, limit: 2, windowSeconds: 60 };
+    expect(await enforceRateLimit(req1, env, opts)).toBeNull();
+    expect(await enforceRateLimit(req2, env, opts)).toBeNull();
+
+    // Third attempt with a DIFFERENT spoofed X-Forwarded-For still hits the shared 'unknown' bucket
+    const blocked = await enforceRateLimit(req3, env, opts);
+    expect(blocked?.status).toBe(429);
   });
 
   it('enforces local rate limits and returns 429 with Retry-After header', async () => {

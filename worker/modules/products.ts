@@ -17,6 +17,7 @@ import {
   sanitizeSlug,
 } from '../lib/http';
 import {
+  inspectSupabaseError,
   isSupabaseConfigured,
   recordAuditLog,
   runtimeState,
@@ -197,10 +198,14 @@ async function syncProductImages(
   });
 
   if (!rpcRes || !rpcRes.ok) {
-    const details = rpcRes ? await rpcRes.text().catch(() => '') : '';
+    const inspected = await inspectSupabaseError(
+      'sync_product_images',
+      rpcRes,
+      'Failed to persist product gallery images.',
+    );
     return {
       ok: false,
-      error: details || 'Failed to persist product gallery images in Supabase.',
+      error: inspected.safeMessage,
     };
   }
 
@@ -986,11 +991,15 @@ export async function handleProductRoutes(
         body: JSON.stringify(buildSupabaseProductColumns(record)),
       });
       if (!upsertRes || !upsertRes.ok) {
-        const errText = upsertRes ? await upsertRes.text().catch(() => '') : '';
+        const inspected = await inspectSupabaseError(
+          'create_product',
+          upsertRes,
+          'Failed to save product record. Please check your input and retry.',
+        );
         return jsonError(
-          errText || 'Failed to persist product record in Supabase.',
-          502,
-          'PRODUCT_PERSIST_FAILED',
+          inspected.safeMessage,
+          inspected.sentinel === 'DUPLICATE_KEY' ? 409 : 502,
+          inspected.sentinel === 'DUPLICATE_KEY' ? 'PRODUCT_DUPLICATE' : 'PRODUCT_PERSIST_FAILED',
         );
       }
     }
@@ -1199,11 +1208,15 @@ export async function handleProductRoutes(
           body: JSON.stringify(buildSupabaseProductColumns(record)),
         });
         if (!upsertRes || !upsertRes.ok) {
-          const errText = upsertRes ? await upsertRes.text().catch(() => '') : '';
+          const inspected = await inspectSupabaseError(
+            'update_product',
+            upsertRes,
+            'Failed to update product record. Please check your input and retry.',
+          );
           return jsonError(
-            errText || 'Failed to update product record in Supabase.',
-            502,
-            'PRODUCT_PERSIST_FAILED',
+            inspected.safeMessage,
+            inspected.sentinel === 'DUPLICATE_KEY' ? 409 : 502,
+            inspected.sentinel === 'DUPLICATE_KEY' ? 'PRODUCT_DUPLICATE' : 'PRODUCT_PERSIST_FAILED',
           );
         }
       }

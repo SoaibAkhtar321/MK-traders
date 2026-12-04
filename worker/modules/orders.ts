@@ -18,9 +18,9 @@ import {
 } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
+  inspectSupabaseError,
   isSupabaseConfigured,
   listPaymentsForOrder,
-  readSupabaseErrorMessage,
   recordAuditLog,
   recordOrderEvent,
   recordStockMovement,
@@ -133,74 +133,127 @@ function findLocalCatalogProduct(productId: string): Product | null {
   return PRODUCTS.find((p) => p.id === productId) || null;
 }
 
-async function loadAuthoritativeProducts(
+export type AuthoritativeProductsResult =
+  | { ok: true; products: Map<string, Product> }
+  | { ok: false; status: number; code: string; message: string };
+
+/**
+ * Loads authoritative product pricing, variant definitions, and availability.
+ *
+ * Security & correctness guarantees:
+ * - Whenever Supabase is configured, Supabase is the sole source of truth: DB failures fail
+ *   closed with 503 CATALOG_UNAVAILABLE and missing IDs are NEVER backfilled from static data.
+ * - In production without Supabase configured, fails closed with 503 CATALOG_UNAVAILABLE.
+ * - Static/local catalog fallback is permitted ONLY in non-production environments when Supabase
+ *   is not configured (local dev & unit tests).
+ */
+export async function loadAuthoritativeProducts(
   env: Env,
   productIds: string[],
-): Promise<Map<string, Product>> {
+): Promise<AuthoritativeProductsResult> {
   const uniqueIds = Array.from(new Set(productIds.filter(Boolean)));
   const result = new Map<string, Product>();
 
-  if (isSupabaseConfigured(env) && uniqueIds.length > 0) {
+  if (uniqueIds.length === 0) {
+    return { ok: true, products: result };
+  }
+
+  if (isSupabaseConfigured(env)) {
     const encodedList = uniqueIds.map((id) => `"${id.replace(/"/g, '')}"`).join(',');
     const res = await supabaseAdminFetch(
       env,
       `products?id=in.(${encodeURIComponent(encodedList)})&select=id,slug,name,category_slug,in_stock,stock_quantity,low_stock_threshold,availability,status,payload`,
       { method: 'GET' },
     );
-    if (res && res.ok) {
-      const rows = (await res.json()) as Array<{
-        id: string;
-        in_stock?: boolean;
-        stock_quantity?: number | null;
-        low_stock_threshold?: number | null;
-        availability?: string | null;
-        status?: string | null;
-        payload?: Product;
-      }>;
-      for (const row of rows) {
-        if (row.payload && Array.isArray(row.payload.variants)) {
-          result.set(row.id, {
-            ...row.payload,
-            id: row.id,
-            stockQuantity:
-              row.stock_quantity !== undefined && row.stock_quantity !== null
-                ? Number(row.stock_quantity)
-                : row.payload.stockQuantity,
-            lowStockThreshold:
-              row.low_stock_threshold !== undefined && row.low_stock_threshold !== null
-                ? Number(row.low_stock_threshold)
-                : row.payload.lowStockThreshold,
-            availability: (row.availability || row.payload.availability || 'in_stock') as Product['availability'],
-            status: (row.status || row.payload.status || 'published') as Product['status'],
-          });
-        }
+
+    if (!res || !res.ok) {
+      const inspected = await inspectSupabaseError(
+        'load_authoritative_products',
+        res,
+        'Product catalog is temporarily unavailable. Please retry checkout shortly.',
+      );
+      return {
+        ok: false,
+        status: 503,
+        code: 'CATALOG_UNAVAILABLE',
+        message: inspected.safeMessage,
+      };
+    }
+
+    const rows = (await res.json().catch(() => null)) as
+      | Array<{
+          id: string;
+          in_stock?: boolean;
+          stock_quantity?: number | null;
+          low_stock_threshold?: number | null;
+          availability?: string | null;
+          status?: string | null;
+          payload?: Product;
+        }>
+      | null;
+
+    if (!Array.isArray(rows)) {
+      console.error('[supabase:load_authoritative_products] malformed JSON response');
+      return {
+        ok: false,
+        status: 503,
+        code: 'CATALOG_UNAVAILABLE',
+        message: 'Product catalog is temporarily unavailable. Please retry checkout shortly.',
+      };
+    }
+
+    for (const row of rows) {
+      if (row.payload && Array.isArray(row.payload.variants)) {
+        result.set(row.id, {
+          ...row.payload,
+          id: row.id,
+          stockQuantity:
+            row.stock_quantity !== undefined && row.stock_quantity !== null
+              ? Number(row.stock_quantity)
+              : row.payload.stockQuantity,
+          lowStockThreshold:
+            row.low_stock_threshold !== undefined && row.low_stock_threshold !== null
+              ? Number(row.low_stock_threshold)
+              : row.payload.lowStockThreshold,
+          availability: (row.availability || row.payload.availability || 'in_stock') as Product['availability'],
+          status: (row.status || row.payload.status || 'published') as Product['status'],
+        });
       }
     }
+
+    return { ok: true, products: result };
   }
 
-  // Fallback to runtime / bundled catalog for any IDs not yet hydrated in Supabase (dev/test)
+  if (isProductionEnv(env)) {
+    return {
+      ok: false,
+      status: 503,
+      code: 'CATALOG_UNAVAILABLE',
+      message: 'Live product catalog persistence is required in production.',
+    };
+  }
+
+  // Non-production local dev / unit test fallback when Supabase is not configured
   for (const id of uniqueIds) {
-    if (!result.has(id)) {
-      const local = findLocalCatalogProduct(id);
-      if (local) {
-        const override = runtimeState.inventoryOverrides.get(id);
-        if (override) {
-          result.set(id, {
-            ...local,
-            stockQuantity:
-              typeof override.stockQuantity === 'number'
-                ? (override.stockQuantity as number)
-                : local.stockQuantity,
-            availability: (override.availability as Product['availability']) || local.availability,
-          });
-        } else {
-          result.set(id, local);
-        }
+    const local = findLocalCatalogProduct(id);
+    if (local) {
+      const override = runtimeState.inventoryOverrides.get(id);
+      if (override) {
+        result.set(id, {
+          ...local,
+          stockQuantity:
+            typeof override.stockQuantity === 'number'
+              ? (override.stockQuantity as number)
+              : local.stockQuantity,
+          availability: (override.availability as Product['availability']) || local.availability,
+        });
+      } else {
+        result.set(id, local);
       }
     }
   }
 
-  return result;
+  return { ok: true, products: result };
 }
 
 function findAuthoritativeVariant(product: Product, variantId: string): ProductVariant | null {
@@ -409,7 +462,11 @@ export async function validateAndPriceOrderItems(
   const productIds = rawItems
     .map((r) => (r && typeof r === 'object' ? String((r as Record<string, unknown>).productId || '').trim() : ''))
     .filter(Boolean);
-  const productMap = await loadAuthoritativeProducts(env, productIds);
+  const loadedProducts = await loadAuthoritativeProducts(env, productIds);
+  if (!loadedProducts.ok) {
+    return loadedProducts;
+  }
+  const productMap = loadedProducts.products;
 
   const verifiedItems: VerifiedOrderItem[] = [];
   let subtotalINR = 0;
@@ -573,15 +630,19 @@ export async function validateAndPriceOrderItems(
   const appliedPromoCode = promoRule ? rawPromo : null;
 
   const isIndia = options.countryCode === 'IN';
-  let resolvedShippingMethod = isIndia
-    ? options.shippingMethod === 'domestic_express'
-      ? 'domestic_express'
-      : 'domestic_standard'
-    : 'international_quote';
+  const explicitInternational =
+    options.shippingMethod === 'international_quote' ||
+    options.shippingMethod === 'export_freight_quote';
+  let resolvedShippingMethod =
+    isIndia && !explicitInternational
+      ? options.shippingMethod === 'domestic_express'
+        ? 'domestic_express'
+        : 'domestic_standard'
+      : 'international_quote';
   let shippingLabel = 'Standard Domestic Courier (India)';
   let shippingINR: number | null = 0;
 
-  if (!isIndia) {
+  if (!isIndia || explicitInternational) {
     resolvedShippingMethod = 'international_quote';
     shippingLabel = 'International Export Freight (Quoted Separately)';
     shippingINR = null;
@@ -972,8 +1033,12 @@ export async function createAuthoritativeOrder(
     });
 
     if (!rpcRes || !rpcRes.ok) {
-      const errMsg = await readSupabaseErrorMessage(rpcRes, 'Order persistence failed');
-      if (errMsg.includes('INSUFFICIENT_STOCK')) {
+      const inspected = await inspectSupabaseError(
+        'create_order_atomic',
+        rpcRes,
+        'Unable to create order at this time. Please retry shortly.',
+      );
+      if (inspected.sentinel === 'INSUFFICIENT_STOCK') {
         return {
           ok: false,
           statusCode: 409,
@@ -981,7 +1046,7 @@ export async function createAuthoritativeOrder(
           error: 'One or more items in your order no longer have enough available stock.',
         };
       }
-      if (errMsg.includes('PRODUCT_NOT_FOUND')) {
+      if (inspected.sentinel === 'PRODUCT_NOT_FOUND') {
         return {
           ok: false,
           statusCode: 400,
@@ -993,7 +1058,7 @@ export async function createAuthoritativeOrder(
         ok: false,
         statusCode: 503,
         code: 'ORDER_PERSISTENCE_FAILED',
-        error: errMsg,
+        error: inspected.safeMessage,
       };
     }
 
@@ -1186,8 +1251,12 @@ export async function updateAuthoritativeOrder(
     );
 
     if (!res || !res.ok) {
-      const errMsg = await readSupabaseErrorMessage(res, 'Failed to update order');
-      return { ok: false, error: errMsg };
+      const inspected = await inspectSupabaseError(
+        'update_order',
+        res,
+        'Failed to update order record.',
+      );
+      return { ok: false, error: inspected.safeMessage };
     }
 
     upsertRuntimeOrder(order);
@@ -1249,8 +1318,12 @@ export async function applyOrderStockDelta(
         }),
       });
       if (!rpcRes || !rpcRes.ok) {
-        const errMsg = await readSupabaseErrorMessage(rpcRes, 'Inventory adjustment failed');
-        return { ok: false, error: errMsg };
+        const inspected = await inspectSupabaseError(
+          'adjust_inventory_atomic',
+          rpcRes,
+          'Inventory adjustment could not be completed.',
+        );
+        return { ok: false, error: inspected.safeMessage };
       }
 
       const rows = (await rpcRes.json().catch(() => [])) as Array<{
@@ -2807,8 +2880,12 @@ export async function handleOrderRoutes(
         }),
       });
       if (!rpcRes || !rpcRes.ok) {
-        const errMsg = await readSupabaseErrorMessage(rpcRes, 'Return restock approval failed');
-        return jsonError(errMsg, 503, 'RETURN_RESTOCK_FAILED');
+        const inspected = await inspectSupabaseError(
+          'approve_return_restock_atomic',
+          rpcRes,
+          'Return restock approval could not be completed.',
+        );
+        return jsonError(inspected.safeMessage, 503, 'RETURN_RESTOCK_FAILED');
       }
     } else if (condition === 'restockable') {
       const deltaRes = await applyOrderStockDelta(

@@ -1,97 +1,115 @@
-# MK Traders — Cloudflare Workers Deployment Guide
+# MK Traders — Cloudflare Workers Deployment Guide (OpenNext + Bun)
 
-This guide covers building, previewing, configuring secrets, and deploying MK Traders on **Cloudflare Workers with Static Assets** and **Cloudflare R2**.
+This guide covers building, dry-run verifying, configuring secrets, and deploying MK Traders on **Cloudflare Workers** using `@opennextjs/cloudflare` and **Cloudflare R2**.
 
-> Note: Live deployment is intentionally NOT executed automatically by the build pipeline. Follow these steps when you are ready to publish to your Cloudflare account.
+> Note: Live deployment is never executed automatically by the build pipeline. Run deployment commands only against your intended staging or production Cloudflare account.
 
 ## 1. Prerequisites
 
-- Node.js 20+ or Bun
+- **Bun** (`bun.lock` is the repository lockfile)
 - Cloudflare account with Workers & R2 enabled
 - Authenticated Wrangler CLI:
   ```bash
-  npx wrangler login
+  bunx wrangler login
   ```
 
-## 2. Wrangler Configuration (`wrangler.jsonc`)
+## 2. Unified Single-Worker Configuration (`wrangler.jsonc`)
 
-`wrangler.jsonc` is preconfigured for single-command Workers + Static Assets deployment:
-- **Worker Entry**: `./worker/index.ts`
-- **Assets Routing**: `not_found_handling: "single-page-application"` with `run_worker_first: ["/api/*"]` so all SPA routes (`/shop`, `/product/:slug`, `/track-order`, `/admin/dashboard`, `/login`, etc.) serve `index.html`, while `/api/*` executes the Worker.
-- **R2 Binding**: `MEDIA_BUCKET` mapped to `mk-traders-media` (and `mk-traders-media-preview` for preview).
-- **Compatibility Flags**: Empty (`[]`) — zero Node.js polyfills needed.
+MK Traders deploys as a **single unified Cloudflare Worker** (`mk-traders`):
+- **Entry Point**: `"main": "worker/open-next-entry.ts"`
+  - Re-exports OpenNext Durable Object handlers (`DOQueueHandler`, `DOShardedTagCache`, `BucketCachePurge`).
+  - Delegates `fetch()` to `.open-next/worker.js` (Next.js App Router + `/api/[...path]` bridge to `worker/index.ts`).
+  - Delegates `scheduled()` to `worker/index.ts` (`reconcilePendingPayments` + `processEmailOutbox`).
+- **Cron Trigger**: `triggers.crons: ["*/15 * * * *"]` configured at both top-level and `env.production`.
+- **Static Assets**: `assets.directory: ".open-next/assets"` bound as `ASSETS`.
+- **Self-Reference Service Binding**: `WORKER_SELF_REFERENCE` pointing to `mk-traders` (required by `@opennextjs/cloudflare`).
+- **R2 Media Binding**: `MEDIA_BUCKET` mapped to `mk-traders-media` (`mk-traders-media-preview` in preview).
+- **Compatibility Flags**: `["nodejs_compat", "global_fetch_strictly_public"]`.
 
-## 3. Provision Cloudflare R2 Bucket
+## 3. Provision Cloudflare R2 Buckets
 
 ```bash
-npx wrangler r2 bucket create mk-traders-media
-npx wrangler r2 bucket create mk-traders-media-preview
+bunx wrangler r2 bucket create mk-traders-media
+bunx wrangler r2 bucket create mk-traders-media-preview
 ```
 
-If serving product images from a custom public domain (e.g., `https://media.mktraders.in`), attach the domain in Cloudflare Dashboard → R2 → `mk-traders-media` → Settings → Custom Domains, and set `R2_PUBLIC_BASE_URL` and `VITE_R2_PUBLIC_BASE_URL`.
+If serving product images from a custom domain (e.g., `https://media.mktraders.in`), attach it in Cloudflare Dashboard → R2 → `mk-traders-media` → Settings → Custom Domains, and set both `R2_PUBLIC_BASE_URL` and `NEXT_PUBLIC_R2_PUBLIC_BASE_URL`.
 
 ## 4. Configure Production Secrets (Never Commit Secrets)
 
 Set server-only secrets using `wrangler secret put`:
 
 ```bash
-# Required for Admin Panel security
-npx wrangler secret put ADMIN_PASSCODE
+# Required core security & Supabase persistence
+bunx wrangler secret put SESSION_SECRET --env production
+bunx wrangler secret put SUPABASE_URL --env production
+bunx wrangler secret put SUPABASE_ANON_KEY --env production
+bunx wrangler secret put SUPABASE_SERVICE_ROLE_KEY --env production
+bunx wrangler secret put TURNSTILE_SECRET_KEY --env production
 
-# Supabase Backend Persistence (required for multi-instance persistent storage)
-npx wrangler secret put SUPABASE_SERVICE_ROLE_KEY
+# Primary Payment Gateway (Razorpay)
+bunx wrangler secret put RAZORPAY_KEY_ID --env production
+bunx wrangler secret put RAZORPAY_KEY_SECRET --env production
+bunx wrangler secret put RAZORPAY_WEBHOOK_SECRET --env production
 
-# Payment Gateways (set the provider(s) you use)
-npx wrangler secret put RAZORPAY_KEY_SECRET
-npx wrangler secret put RAZORPAY_WEBHOOK_SECRET
-# Optional secondary gateways:
-npx wrangler secret put STRIPE_SECRET_KEY
-npx wrangler secret put STRIPE_WEBHOOK_SECRET
-npx wrangler secret put CASHFREE_CLIENT_ID
-npx wrangler secret put CASHFREE_CLIENT_SECRET
-npx wrangler secret put CASHFREE_WEBHOOK_SECRET
+# Optional Secondary Gateways (backend support; Razorpay is default in production)
+# bunx wrangler secret put STRIPE_SECRET_KEY --env production
+# bunx wrangler secret put STRIPE_WEBHOOK_SECRET --env production
+# bunx wrangler secret put CASHFREE_CLIENT_ID --env production
+# bunx wrangler secret put CASHFREE_CLIENT_SECRET --env production
+# bunx wrangler secret put CASHFREE_WEBHOOK_SECRET --env production
 
-# Optional Transactional Email (Resend)
-npx wrangler secret put EMAIL_API_KEY
+# Transactional Emails (Resend + email_outbox)
+bunx wrangler secret put EMAIL_API_KEY --env production
+bunx wrangler secret put EMAIL_FROM --env production
 
-# Optional Courier Automation (Shiprocket)
-npx wrangler secret put SHIPROCKET_EMAIL
-npx wrangler secret put SHIPROCKET_PASSWORD
+# Optional Courier Automation (Shiprocket; defaults to Manual Dispatch when unset)
+# bunx wrangler secret put SHIPROCKET_EMAIL --env production
+# bunx wrangler secret put SHIPROCKET_PASSWORD --env production
 ```
 
-Public frontend build variables (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_R2_PUBLIC_BASE_URL`, `VITE_RAZORPAY_KEY_ID`) should be configured in your CI/build environment before running `npm run build`. See `ENVIRONMENT_VARIABLES.md`.
+Public build-time variables (`NEXT_PUBLIC_SITE_URL`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `NEXT_PUBLIC_R2_PUBLIC_BASE_URL`, `NEXT_PUBLIC_TURNSTILE_SITE_KEY`) should be set in your CI/build environment before running `bun run cf:build`. See `ENVIRONMENT_VARIABLES.md`.
 
-## 5. Local Development & Preview
+## 5. Local Development, Build & Dry-Run Verification
 
 ```bash
-# Local development with @cloudflare/vite-plugin (runs frontend + Worker together on port 3000)
-npm run dev
+# Install dependencies via Bun
+bun install
 
-# Production build check (builds client SPA + Worker bundle into dist/)
-npm run build
+# Local Next.js dev server (runs App Router + /api/[...path] bridge on port 3000)
+bun run dev
 
-# Local Wrangler preview of the built Worker + static assets
-npx wrangler dev
+# Standard Next.js production build
+bun run build
+
+# OpenNext Cloudflare Worker build (outputs .open-next/worker.js + .open-next/assets)
+bun run cf:build
+
+# Verify Wrangler bundle & bindings without deploying
+bunx wrangler deploy --dry-run
+
+# Local Cloudflare Worker preview
+bun run cf:preview
 ```
 
-For local secrets during `npm run dev` or `wrangler dev`, create a git-ignored `.dev.vars` file in the project root (copied from the server-only section of `.env.example`).
+For local secrets during `bun run dev` or `bun run cf:preview`, create a git-ignored `.dev.vars` (copied from `.dev.vars.example`) and `.env.local` (copied from `.env.example`).
 
 ## 6. Deploying to Production
 
 ```bash
-npm run build
-npx wrangler deploy --env production
+bun run cf:deploy:prod
 ```
 
 ## 7. Post-Deployment Verification Checklist
 
-1. Verify `GET https://<your-domain>/api/health` returns `status: "ok"`, `runtime: "cloudflare-workers"`, and expected `emailConfigured` / `shippingProvider` flags.
-2. Confirm `GET /api/admin/orders` without an `Authorization: Bearer` header returns HTTP `401`.
-3. Configure payment gateway webhooks to point to:
-   - Razorpay: `https://<your-domain>/api/payments/webhook/razorpay`
-   - Stripe: `https://<your-domain>/api/payments/webhook/stripe`
-   - Cashfree: `https://<your-domain>/api/payments/webhook/cashfree`
-4. Update Supabase Auth → URL Configuration → Site URL and Redirect URLs to include:
+1. Verify `GET https://<your-domain>/api/health` returns HTTP `200`, `status: "ok"`, `ready: true`, `supabaseConfigured: true`, and `r2BindingConfigured: true`.
+2. Confirm `GET /api/admin/orders` without an `Authorization: Bearer` token returns HTTP `401`.
+3. Register payment gateway webhook URL:
+   - Razorpay (Primary): `https://<your-domain>/api/payments/webhook/razorpay`
+   - Optional Stripe: `https://<your-domain>/api/payments/webhook/stripe`
+   - Optional Cashfree: `https://<your-domain>/api/payments/webhook/cashfree`
+4. Configure Supabase Auth → URL Configuration → Site URL and Redirect URLs:
    - `https://<your-domain>/auth/callback`
    - `https://<your-domain>/reset-password`
    - `https://<your-domain>/verify-email`
+5. Confirm Cloudflare Workers Cron Trigger (`*/15 * * * *`) is active on the `mk-traders` Worker for payment reconciliation and email outbox retries.
