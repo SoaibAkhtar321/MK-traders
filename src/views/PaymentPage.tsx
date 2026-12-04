@@ -43,18 +43,34 @@ import {
   PaymentMethodId,
 } from '../types/store';
 
-const ONLINE_PAYMENT_TABS: { id: PaymentMethodId; label: string; subtitle: string }[] = [
-  { id: 'upi', label: 'UPI', subtitle: 'GPay / PhonePe / Paytm / BHIM' },
-  { id: 'card', label: 'Debit / Credit Card', subtitle: 'Visa / Mastercard / RuPay' },
-  { id: 'netbanking', label: 'Net Banking', subtitle: 'Indian Corporate & Retail Banks' },
-  { id: 'international_card', label: 'International Cards', subtitle: 'Global Multi-Currency Cards' },
-  { id: 'bank_transfer', label: 'Bank Transfer', subtitle: 'NEFT / RTGS / SWIFT Wire' },
+const DOMESTIC_PAYMENT_TABS: { id: PaymentMethodId; label: string; subtitle: string }[] = [
+  { id: 'upi', label: 'UPI', subtitle: 'GPay / PhonePe / Paytm / BHIM (INR)' },
+  { id: 'card', label: 'Debit / Credit Card', subtitle: 'Visa / Mastercard / RuPay (INR)' },
+  { id: 'netbanking', label: 'Net Banking', subtitle: 'Indian Corporate & Retail Banks (INR)' },
+  { id: 'bank_transfer', label: 'Bank Transfer', subtitle: 'NEFT / RTGS Domestic Transfer' },
+];
+
+const INTERNATIONAL_PAYMENT_TABS: { id: PaymentMethodId; label: string; subtitle: string }[] = [
+  {
+    id: 'international_card',
+    label: 'International Card',
+    subtitle: 'Global Visa / Mastercard (3DS2 Verified)',
+  },
+  { id: 'paypal', label: 'PayPal', subtitle: 'PayPal Balance & Linked International Cards' },
+  {
+    id: 'bank_transfer',
+    label: 'SWIFT / Wire Transfer',
+    subtitle: 'International Bank Wire (Manual Verification)',
+  },
 ];
 
 export function PaymentPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const isDirectBuyNow = searchParams?.get('mode') === 'buy-now';
+  const paypalReturnFlag = searchParams?.get('paypal_return') === '1';
+  const paypalCancelFlag = searchParams?.get('paypal_cancel') === '1';
+  const paypalTokenParam = searchParams?.get('token') || '';
 
   const { isAuthenticated, profile, accessToken } = useAuth();
   const {
@@ -72,10 +88,13 @@ export function PaymentPage() {
     formatPrice,
   } = useStore();
 
+  const isIndia = (checkoutDraft?.customer.countryCode || 'IN') === 'IN';
   const [gatewayConfig, setGatewayConfig] = useState<PaymentGatewayPublicConfig>(
     DEFAULT_PAYMENT_CONFIG,
   );
-  const [selectedMethod, setSelectedMethod] = useState<PaymentMethodId>('upi');
+  const [selectedMethod, setSelectedMethod] = useState<PaymentMethodId>(
+    isIndia ? 'upi' : 'international_card',
+  );
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -83,31 +102,88 @@ export function PaymentPage() {
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
-  const bankTransferConfigured = areBankTransferDetailsConfigured();
+  const bankTransferConfigured =
+    areBankTransferDetailsConfigured() || Boolean(gatewayConfig.bankTransferConfigured);
 
   useEffect(() => {
     let active = true;
     fetchPaymentGatewayConfig().then((cfg) => {
       if (!active) return;
       setGatewayConfig(cfg);
-      if (cfg.mode !== 'live' && bankTransferConfigured) {
-        setSelectedMethod('bank_transfer');
+      if (isIndia) {
+        if (cfg.mode !== 'live' && bankTransferConfigured) {
+          setSelectedMethod('bank_transfer');
+        }
+      } else {
+        const intlCaps = cfg.capabilities?.international;
+        if (intlCaps?.cardsViaRazorpay) {
+          setSelectedMethod('international_card');
+        } else if (intlCaps?.paypal) {
+          setSelectedMethod('paypal');
+        } else if (intlCaps?.bankTransferSwift || bankTransferConfigured) {
+          setSelectedMethod('bank_transfer');
+        } else {
+          setSelectedMethod('international_card');
+        }
       }
     });
     return () => {
       active = false;
     };
-  }, [bankTransferConfigured]);
+  }, [bankTransferConfigured, isIndia]);
 
   const availableTabs = useMemo(() => {
-    const enabled = ONLINE_PAYMENT_TABS.filter((tab) => {
-      if (tab.id === 'bank_transfer' && !bankTransferConfigured) return false;
-      return gatewayConfig.enabledMethods[tab.id] !== false;
-    });
-    return enabled.length > 0
-      ? enabled
-      : ONLINE_PAYMENT_TABS.filter((t) => t.id !== 'bank_transfer');
-  }, [gatewayConfig.enabledMethods, bankTransferConfigured]);
+    const caps = gatewayConfig.capabilities;
+    if (isIndia) {
+      const enabled = DOMESTIC_PAYMENT_TABS.filter((tab) => {
+        if (tab.id === 'bank_transfer' && !bankTransferConfigured) return false;
+        return gatewayConfig.enabledMethods[tab.id] !== false;
+      });
+      return enabled.length > 0
+        ? enabled
+        : DOMESTIC_PAYMENT_TABS.filter((t) => t.id !== 'bank_transfer');
+    }
+
+    // International buyers NEVER see Indian-only methods (UPI, Netbanking, COD)
+    const intlCaps = caps?.international;
+    const networks = intlCaps?.enabledCardNetworks?.length
+      ? intlCaps.enabledCardNetworks.join(' / ')
+      : 'Visa / Mastercard';
+
+    const tabs: { id: PaymentMethodId; label: string; subtitle: string }[] = [];
+    if (intlCaps?.cardsViaRazorpay) {
+      tabs.push({
+        id: 'international_card',
+        label: 'International Card',
+        subtitle: `${networks} · 3DS2 Protected`,
+      });
+    }
+    if (intlCaps?.paypal) {
+      tabs.push({
+        id: 'paypal',
+        label: 'PayPal',
+        subtitle: 'PayPal Balance & Linked International Cards',
+      });
+    }
+    if (intlCaps?.bankTransferSwift || bankTransferConfigured) {
+      tabs.push({
+        id: 'bank_transfer',
+        label: 'SWIFT / Wire Transfer',
+        subtitle: 'International Bank Wire (Manual Verification)',
+      });
+    }
+    if (tabs.length === 0) {
+      // Honest single tab showing activation pending & export proforma guidance
+      tabs.push(INTERNATIONAL_PAYMENT_TABS[0]);
+    }
+    return tabs;
+  }, [gatewayConfig, bankTransferConfigured, isIndia]);
+
+  useEffect(() => {
+    if (!availableTabs.some((t) => t.id === selectedMethod) && availableTabs[0]) {
+      setSelectedMethod(availableTabs[0].id);
+    }
+  }, [availableTabs, selectedMethod]);
 
   const availableCartItems = useMemo(
     () => reconciledCartItems.filter((r) => !r.isUnavailable).map((r) => r.item),
@@ -132,7 +208,64 @@ export function PaymentPage() {
 
   const checkoutPath = isDirectBuyNow ? '/checkout?mode=buy-now' : '/checkout';
 
+  const completeVerifiedOrder = (order: DemoOrderRecord) => {
+    paymentSandboxService.persistDemoOrder(order);
+    setLastOrder(order);
+    if (isDirectBuyNow) {
+      clearDirectCheckout();
+    } else {
+      clearCart();
+    }
+    storeOrderConfirmationHandoff(order);
+    router.push('/order-confirmation');
+  };
+
+  // Handle PayPal approval redirect return (?paypal_return=1&token=<PAYPAL_ORDER_ID>)
+  useEffect(() => {
+    if (paypalCancelFlag) {
+      setErrorBanner(
+        'PayPal checkout was cancelled before capture. No charge has been taken and you can retry anytime.',
+      );
+      return;
+    }
+    if (!paypalReturnFlag || !paypalTokenParam) return;
+    let active = true;
+    setIsProcessing(true);
+    setStatusMessage('Capturing & verifying your PayPal payment on server...');
+    verifyPaymentOrder({ gatewayOrderId: paypalTokenParam }).then((verifyRes) => {
+      if (!active) return;
+      setIsProcessing(false);
+      setStatusMessage(null);
+      if (!verifyRes.verified || !verifyRes.order) {
+        setErrorBanner(
+          verifyRes.error || 'PayPal capture verification failed. Please retry or contact support.',
+        );
+        return;
+      }
+      const orderWithToken: DemoOrderRecord = verifyRes.guestAccessToken
+        ? { ...verifyRes.order, guestAccessToken: verifyRes.guestAccessToken }
+        : verifyRes.order;
+      completeVerifiedOrder(orderWithToken);
+    });
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paypalReturnFlag, paypalCancelFlag, paypalTokenParam]);
+
   if (!checkoutDraft || activeItems.length === 0) {
+    if (paypalReturnFlag && isProcessing) {
+      return (
+        <section className="max-w-3xl mx-auto px-4 py-20 text-center">
+          <h1 className="font-serif text-3xl font-semibold text-[#141914] mb-3">
+            Verifying Your PayPal Payment...
+          </h1>
+          <p className="text-sm text-[#2E352D]">
+            {statusMessage || 'Confirming capture with PayPal and locking your order.'}
+          </p>
+        </section>
+      );
+    }
     return (
       <section className="max-w-3xl mx-auto px-4 py-20 text-center">
         <h1 className="font-serif text-3xl sm:text-4xl font-semibold text-[#141914] mb-3">
@@ -159,7 +292,6 @@ export function PaymentPage() {
     );
   }
 
-  const isIndia = checkoutDraft.customer.countryCode === 'IN';
   const discountedSubtotalINR = Math.max(0, activeSubtotalINR - activeDiscountINR);
   const shippingINR: number | null = isIndia
     ? paymentSandboxService.calculateDomesticShipping(
@@ -181,26 +313,36 @@ export function PaymentPage() {
       ? 'Standard Domestic Courier (India)'
       : 'International Export Freight (Quoted Separately)';
 
-  const completeVerifiedOrder = (order: DemoOrderRecord) => {
-    paymentSandboxService.persistDemoOrder(order);
-    setLastOrder(order);
-    if (isDirectBuyNow) {
-      clearDirectCheckout();
-    } else {
-      clearCart();
-    }
-    storeOrderConfirmationHandoff(order);
-    router.push('/order-confirmation');
-  };
+  const intlCaps = gatewayConfig.capabilities?.international;
+  const isDomesticOnlineLive = gatewayConfig.mode === 'live';
+  const isInternationalCardLive = Boolean(intlCaps?.cardsViaRazorpay);
+  const isPayPalLive = Boolean(intlCaps?.paypal);
 
-  const isOnlineGatewayLive = gatewayConfig.mode === 'live';
-  const isSelectedMethodAvailable =
-    (selectedMethod === 'bank_transfer' && bankTransferConfigured) || isOnlineGatewayLive;
+  const isSelectedMethodAvailable = (() => {
+    if (selectedMethod === 'bank_transfer') {
+      return isIndia
+        ? bankTransferConfigured
+        : Boolean(intlCaps?.bankTransferSwift || bankTransferConfigured);
+    }
+    if (selectedMethod === 'paypal') {
+      return !isIndia && isPayPalLive;
+    }
+    if (selectedMethod === 'international_card') {
+      return !isIndia && isInternationalCardLive;
+    }
+    return isIndia && isDomesticOnlineLive;
+  })();
+
+  const isOnlineGatewayLive = isIndia
+    ? isDomesticOnlineLive
+    : isInternationalCardLive || isPayPalLive;
 
   const handlePayNow = async () => {
     if (!isSelectedMethodAvailable) {
       setErrorBanner(
-        'Online payment gateway setup is pending. Return to checkout to place your order via Cash on Delivery.',
+        isIndia
+          ? 'Online payment gateway setup is pending. Return to checkout to place your order via Cash on Delivery.'
+          : 'International online payment activation is pending for this method. Request an export proforma quotation or use SWIFT bank transfer when configured.',
       );
       return;
     }
@@ -214,15 +356,20 @@ export function PaymentPage() {
     setStatusMessage(
       selectedMethod === 'bank_transfer'
         ? 'Recording bank transfer order...'
+        : selectedMethod === 'paypal'
+        ? 'Creating secure PayPal checkout session...'
         : 'Creating secure payment session...',
     );
     setIsProcessing(true);
+
+    const requestedCurrency = isIndia ? 'INR' : region.currency;
 
     const createRes = await createPaymentOrder(
       {
         items: activeItems,
         customer: checkoutDraft.customer,
-        currency: region.currency,
+        billingAddress: checkoutDraft.billingAddress ?? null,
+        currency: requestedCurrency,
         shippingMethod: checkoutDraft.shippingMethod,
         shippingLabel,
         paymentMethod: selectedMethod,
@@ -249,7 +396,19 @@ export function PaymentPage() {
 
     const orderSession = createRes.data;
 
-    // 1. Live Razorpay Checkout Popup Flow
+    // 0. Live PayPal Hosted Checkout Redirect Flow
+    if (
+      orderSession.mode === 'live' &&
+      orderSession.provider === 'paypal' &&
+      orderSession.paypalApproveUrl &&
+      selectedMethod === 'paypal'
+    ) {
+      setStatusMessage('Redirecting to PayPal for secure payment authorization...');
+      window.location.assign(orderSession.paypalApproveUrl);
+      return;
+    }
+
+    // 1. Live Razorpay Checkout Popup Flow (Domestic INR & International Multi-Currency)
     if (
       orderSession.mode === 'live' &&
       orderSession.provider === 'razorpay' &&
@@ -393,13 +552,24 @@ export function PaymentPage() {
             )}
             <p className="font-medium">
               {isOnlineGatewayLive ? (
+                isIndia ? (
+                  <>
+                    <strong>Live Payment Gateway Active ({gatewayConfig.activeProvider}):</strong>{' '}
+                    All payment signatures and INR totals are verified server-side.
+                  </>
+                ) : (
+                  <>
+                    <strong>International Online Checkout Active:</strong>{' '}
+                    Currency ({region.currency}) and amount are locked server-side before gateway authorization.
+                  </>
+                )
+              ) : isIndia ? (
                 <>
-                  <strong>Live Payment Gateway Active ({gatewayConfig.activeProvider}):</strong>{' '}
-                  All payment signatures are verified server-side.
+                  <strong>Test / Setup Mode:</strong> Live UPI, Card, and Net Banking keys are not active on the server. Unpaid orders are never marked as paid. Use Cash on Delivery at checkout to complete your order.
                 </>
               ) : (
                 <>
-                  <strong>Test / Setup Mode:</strong> Live UPI, Card, and Net Banking keys are not active on the server. Unpaid orders are never marked as paid. Use Cash on Delivery at checkout to complete your order.
+                  <strong>International Online Gateway Setup Pending:</strong> Live international card/PayPal merchant activation is not yet enabled on this server. Request an Export Proforma Quotation or use SWIFT Bank Transfer when configured.
                 </>
               )}
             </p>
@@ -409,7 +579,7 @@ export function PaymentPage() {
             className="inline-flex items-center gap-1 text-xs font-bold text-[#173F32] underline whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Use Cash on Delivery</span>
+            <span>{isIndia ? 'Use Cash on Delivery' : 'Return to Checkout'}</span>
           </Link>
         </div>
       </div>
@@ -466,7 +636,7 @@ export function PaymentPage() {
                   href={checkoutPath}
                   className="px-3.5 py-2 bg-white border border-red-300 text-xs font-bold text-red-900 hover:bg-red-100 whitespace-nowrap rounded-lg"
                 >
-                  Switch to COD
+                  {isIndia ? 'Switch to COD' : 'Back to Checkout'}
                 </Link>
                 <button
                   type="button"
@@ -481,10 +651,25 @@ export function PaymentPage() {
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
             <div className="lg:col-span-7 bg-white border border-[#DED6C6] rounded-xl overflow-hidden">
-              <div className="grid grid-cols-2 sm:grid-cols-5 border-b border-[#DED6C6]">
+              <div
+                className={`grid border-b border-[#DED6C6] ${
+                  availableTabs.length <= 2
+                    ? 'grid-cols-2'
+                    : availableTabs.length === 3
+                    ? 'grid-cols-3'
+                    : 'grid-cols-2 sm:grid-cols-4'
+                }`}
+              >
                 {availableTabs.map((tab) => {
                   const active = selectedMethod === tab.id;
-                  const disabledPending = !isOnlineGatewayLive && tab.id !== 'bank_transfer';
+                  const tabEnabled =
+                    tab.id === 'bank_transfer'
+                      ? bankTransferConfigured
+                      : tab.id === 'paypal'
+                      ? isPayPalLive
+                      : tab.id === 'international_card'
+                      ? isInternationalCardLive
+                      : isDomesticOnlineLive;
                   return (
                     <button
                       key={tab.id}
@@ -497,7 +682,7 @@ export function PaymentPage() {
                         active
                           ? 'border-[#173F32] bg-[#F8F6F1] text-[#173F32]'
                           : 'border-transparent text-[#2E352D] hover:text-[#141914] hover:bg-[#FAF8F4]'
-                      } ${disabledPending ? 'opacity-65' : ''}`}
+                      } ${!tabEnabled ? 'opacity-65' : ''}`}
                     >
                       {tab.label}
                     </button>
@@ -511,7 +696,9 @@ export function PaymentPage() {
                     {selectedMethod === 'upi' && <Smartphone className="w-5 h-5 text-[#173F32]" />}
                     {selectedMethod === 'card' && <CreditCard className="w-5 h-5 text-[#173F32]" />}
                     {selectedMethod === 'netbanking' && <Landmark className="w-5 h-5 text-[#173F32]" />}
-                    {selectedMethod === 'international_card' && <Globe className="w-5 h-5 text-[#173F32]" />}
+                    {(selectedMethod === 'international_card' || selectedMethod === 'paypal') && (
+                      <Globe className="w-5 h-5 text-[#173F32]" />
+                    )}
                     {selectedMethod === 'bank_transfer' && <Building2 className="w-5 h-5 text-[#173F32]" />}
                     <div>
                       <h2 className="font-serif text-2xl font-semibold text-[#141914]">
@@ -522,17 +709,21 @@ export function PaymentPage() {
                   </div>
                   <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#173F32]">
                     <Lock className="w-3.5 h-3.5" />
-                    <span>{isOnlineGatewayLive ? 'Live Gateway' : 'Pending Setup'}</span>
+                    <span>{isSelectedMethodAvailable ? 'Active' : 'Pending Setup'}</span>
                   </span>
                 </div>
 
-                {!isOnlineGatewayLive && selectedMethod !== 'bank_transfer' ? (
+                {!isSelectedMethodAvailable && selectedMethod !== 'bank_transfer' ? (
                   <div className="p-5 rounded-xl bg-[#FAF4E8] border border-[#E5D4B3] space-y-3">
                     <p className="text-sm font-bold text-[#141914]">
-                      Online Payment Gateway Setup Pending
+                      {isIndia
+                        ? 'Online Payment Gateway Setup Pending'
+                        : 'International Online Payment Activation Pending'}
                     </p>
                     <p className="text-xs text-[#4A5248] leading-relaxed">
-                      Live UPI, Credit/Debit Card, and Net Banking processing will become active once merchant credentials (Razorpay / Stripe / Cashfree) are configured on the server. MK Traders never simulates successful online payments.
+                      {isIndia
+                        ? 'Live UPI, Credit/Debit Card, and Net Banking processing will become active once merchant credentials are configured on the server. MK Traders never simulates successful online payments.'
+                        : 'Live international card processing (Razorpay International) and PayPal checkout require merchant activation and server credentials. You can submit an Export Proforma Quotation or contact our export desk directly.'}
                     </p>
                     <div className="pt-1 flex flex-wrap gap-3">
                       <Link
@@ -540,15 +731,29 @@ export function PaymentPage() {
                         className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
                       >
                         <ArrowLeft className="w-3.5 h-3.5" />
-                        <span>Return to Checkout for Cash on Delivery</span>
+                        <span>
+                          {isIndia
+                            ? 'Return to Checkout for Cash on Delivery'
+                            : 'Return to Checkout (Export Quote)'}
+                        </span>
                       </Link>
+                      {!isIndia && (
+                        <Link
+                          href="/contact?type=international"
+                          className="px-4 py-2.5 rounded-lg border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-white"
+                        >
+                          Contact Export Desk
+                        </Link>
+                      )}
                       {bankTransferConfigured && (
                         <button
                           type="button"
                           onClick={() => setSelectedMethod('bank_transfer')}
                           className="px-4 py-2.5 rounded-lg border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-white cursor-pointer"
                         >
-                          Use Bank Transfer (NEFT / RTGS)
+                          {isIndia
+                            ? 'Use Bank Transfer (NEFT / RTGS)'
+                            : 'Use International SWIFT Wire'}
                         </button>
                       )}
                     </div>
@@ -557,7 +762,9 @@ export function PaymentPage() {
                   <div className="space-y-4">
                     <div className="p-4 bg-[#F8F6F1] border border-[#DED6C6] rounded-lg space-y-2 text-xs">
                       <p className="font-bold text-[#141914]">
-                        Beneficiary Details (NEFT / RTGS / SWIFT)
+                        {isIndia
+                          ? 'Beneficiary Details (NEFT / RTGS)'
+                          : 'International SWIFT / Wire Beneficiary Details'}
                       </p>
                       <dl className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                         <div>
@@ -592,32 +799,54 @@ export function PaymentPage() {
 
                     <div>
                       <label htmlFor="pay-wire-ref" className="block text-xs font-bold text-[#141914] mb-1.5">
-                        Transfer Reference / UTR Number (Optional)
+                        {isIndia
+                          ? 'Transfer Reference / UTR Number (Optional)'
+                          : 'SWIFT / Wire Reference Number (Optional — can also be uploaded after placing order)'}
                       </label>
                       <input
                         id="pay-wire-ref"
                         type="text"
                         value={wireRef}
                         onChange={(e) => setWireRef(e.target.value)}
-                        placeholder="Enter UTR or wire reference for verification"
+                        placeholder={isIndia ? 'Enter UTR number' : 'Enter SWIFT MT103 / wire reference'}
                         className="w-full h-11 px-3.5 bg-[#F8F6F1] border border-[#D4CBB9] text-sm text-[#141914] rounded-lg focus:bg-white focus:border-[#173F32] focus:outline-none"
                       />
                     </div>
 
                     <p className="text-xs text-[#4A5248]">
-                      Your order will be created with Payment Status set to <strong>Pending</strong> until MK Traders verifies the transfer.
+                      Your order will be created with Payment Status set to <strong>Pending</strong> until MK Traders manually verifies receipt of funds. Uploading transfer proof never auto-marks an order as paid.
                     </p>
                   </div>
                 ) : selectedMethod === 'bank_transfer' ? (
                   <div className="p-5 rounded-xl bg-[#FAF4E8] border border-[#E5D4B3] space-y-3 text-xs text-[#4A5248]">
                     <p className="text-sm font-bold text-[#141914]">Direct Bank Transfer Not Configured</p>
                     <p>
-                      Direct NEFT / RTGS / SWIFT details have not been published yet. Return to checkout for Cash on Delivery or contact MK Traders on {businessSettings.phoneNumber} for wholesale invoice instructions.
+                      Direct NEFT / RTGS / SWIFT details have not been published yet. Return to checkout or contact MK Traders on {businessSettings.phoneNumber} for proforma invoice banking instructions.
+                    </p>
+                  </div>
+                ) : selectedMethod === 'paypal' ? (
+                  <div className="space-y-3">
+                    <p className="p-4 bg-[#F4F8F5] border border-[#C6E2CE] rounded-lg text-xs text-[#173F32] leading-relaxed">
+                      Clicking Pay with PayPal redirects you to PayPal&apos;s hosted checkout in{' '}
+                      <strong>{region.currency}</strong>. Your order is only marked paid after server-side PayPal capture and verification.
+                    </p>
+                    <p className="text-[11px] text-[#4A5248] leading-relaxed">
+                      PayPal availability applies to international (non-INR) orders only. Your card issuer or PayPal may apply currency conversion fees.
+                    </p>
+                  </div>
+                ) : selectedMethod === 'international_card' ? (
+                  <div className="space-y-3">
+                    <p className="p-4 bg-[#F4F8F5] border border-[#C6E2CE] rounded-lg text-xs text-[#173F32] leading-relaxed">
+                      Clicking Pay Securely opens Razorpay&apos;s hosted international card checkout in{' '}
+                      <strong>{region.currency}</strong> ({intlCaps?.enabledCardNetworks?.join(', ') || 'Visa, Mastercard'}). Card credentials are entered exclusively inside Razorpay&apos;s PCI-DSS checkout modal with 3D Secure 2 (3DS2) authentication where required.
+                    </p>
+                    <p className="text-[11px] text-[#4A5248] leading-relaxed">
+                      Storefront display amounts are indicative until locked by the server when your payment session begins. Your issuing bank may apply foreign transaction fees. Destination import duties and VAT/GST are borne by the buyer unless stated on an export proforma invoice.
                     </p>
                   </div>
                 ) : (
                   <p className="p-4 bg-[#F4F8F5] border border-[#C6E2CE] rounded-lg text-xs text-[#173F32] leading-relaxed">
-                    Clicking Pay Securely opens the live hosted {gatewayConfig.activeProvider.toUpperCase()} checkout modal. Card and UPI credentials are entered exclusively inside the gateway popup.
+                    Clicking Pay Securely opens the live hosted {gatewayConfig.activeProvider.toUpperCase()} checkout modal in INR. Card and UPI credentials are entered exclusively inside the gateway popup.
                   </p>
                 )}
 
@@ -639,7 +868,9 @@ export function PaymentPage() {
                       {isProcessing
                         ? statusMessage || 'Processing...'
                         : selectedMethod === 'bank_transfer'
-                        ? `Place Bank Transfer Order (${formatPrice(finalPayableINR)})`
+                        ? `Place ${isIndia ? 'Bank Transfer' : 'SWIFT Wire'} Order (${formatPrice(finalPayableINR)})`
+                        : selectedMethod === 'paypal'
+                        ? `Continue to PayPal (${formatPrice(finalPayableINR)})`
                         : `Pay ${formatPrice(finalPayableINR)} Securely`}
                     </TactileButton>
                   </div>

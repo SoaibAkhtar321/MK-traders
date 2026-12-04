@@ -231,6 +231,7 @@ export const paymentSandboxService = {
         card: 'Online card payment gateway setup is pending.',
         netbanking: 'Online net banking gateway setup is pending.',
         international_card: 'International card payment gateway setup is pending.',
+        paypal: 'PayPal checkout gateway setup is pending.',
         bank_transfer: 'Bank transfer verification is pending.',
       };
       return {

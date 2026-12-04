@@ -1,6 +1,7 @@
 import {
   AdminAnalyticsPayload,
   AuditLogRecord,
+  BillingAddress,
   CartItem,
   CurrencyCode,
   CustomerAddress,
@@ -23,6 +24,7 @@ import {
 export interface CreatePaymentOrderPayload {
   items: CartItem[];
   customer: CustomerAddress;
+  billingAddress?: BillingAddress | CustomerAddress | null;
   currency: CurrencyCode;
   shippingMethod: ShippingMethodId;
   shippingLabel: string;
@@ -40,21 +42,42 @@ export interface CreatePaymentOrderPayload {
 
 export interface CreatePaymentOrderResponse {
   mode: 'live' | 'sandbox';
-  provider: 'razorpay' | 'stripe' | 'cashfree' | 'sandbox';
+  provider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'bank_transfer' | 'sandbox';
   orderNumber: string;
   gatewayOrderId: string;
   razorpayKeyId?: string;
+  paypalClientId?: string | null;
+  paypalApproveUrl?: string | null;
   clientSecret?: string;
   stripePublishableKey?: string | null;
   paymentSessionId?: string;
   amountSubunits: number;
   currency: string;
   verifiedPricing?: {
+    catalogCurrency?: 'INR';
     subtotalINR: number;
     discountINR: number;
     shippingINR: number | null;
     taxINR: number;
     totalINR: number;
+    paymentCurrency?: CurrencyCode;
+    providerCurrency?: CurrencyCode;
+    providerAmountSubunits?: number;
+    formattedPayableAmount?: string;
+    settlementCurrency?: 'INR';
+    fxRate?: number;
+    fxRateSource?: string;
+    fxRateTimestamp?: string;
+  };
+  bankTransferInstructions?: {
+    accountHolder: string;
+    bankName: string;
+    accountNumber: string;
+    ifscCode: string;
+    swiftCode: string;
+    paymentReference: string;
+    expectedCurrency: string;
+    expectedAmountFormatted: string;
   };
 }
 
@@ -75,6 +98,7 @@ export interface AuthoritativeOrderQuoteResponse {
   ok: true;
   items: AuthoritativeOrderQuoteItem[];
   pricing: {
+    catalogCurrency?: 'INR';
     subtotalINR: number;
     volumeSavingsINR: number;
     discountINR: number;
@@ -85,14 +109,25 @@ export interface AuthoritativeOrderQuoteResponse {
     taxRatePercent: number;
     taxINR: number;
     totalINR: number;
+    presentmentCurrency?: CurrencyCode;
+    presentmentTotalSubunits?: number;
+    formattedPayableAmount?: string;
+    fxRate?: number;
+    fxRateSource?: string;
+    fxRateTimestamp?: string;
+    isIndicative?: boolean;
+    fxUnavailableReason?: string | null;
   };
   paymentAvailability: {
+    isDomesticIndia?: boolean;
     codEnabled: boolean;
     codAvailableForOrder: boolean;
     codUnavailableReason: string | null;
     codMaxOrderINR: number;
     onlinePaymentsConfigured: boolean;
+    internationalOnlinePaymentsConfigured?: boolean;
     activeOnlineProvider: string | null;
+    capabilities?: PaymentGatewayPublicConfig['capabilities'];
   };
 }
 
@@ -102,6 +137,7 @@ export interface CreateGuestOrderPayload {
     'productId' | 'variantId' | 'quantity' | 'selectedSize' | 'selectedColor'
   >[];
   customer: CustomerAddress;
+  billingAddress?: import('../types/store').BillingAddress | null;
   currency: CurrencyCode;
   shippingMethod: ShippingMethodId;
   paymentMethod: PaymentMethodId;
@@ -159,9 +195,37 @@ export const DEFAULT_PAYMENT_CONFIG: PaymentGatewayPublicConfig = {
   codEnabled: true,
   codMaxOrderINR: 50000,
   onlinePaymentsConfigured: false,
+  internationalOnlinePaymentsConfigured: false,
+  bankTransferConfigured: false,
+  supportedCurrencies: ['INR'],
+  internationalCurrencies: [],
+  capabilities: {
+    domesticIndia: {
+      currency: 'INR',
+      upi: false,
+      cards: false,
+      netbanking: false,
+      cod: true,
+      bankTransfer: false,
+    },
+    international: {
+      cardsViaRazorpay: false,
+      razorpayInternationalCurrencies: [],
+      enabledCardNetworks: ['Visa', 'Mastercard'],
+      paypal: false,
+      paypalCurrencies: [],
+      stripe: false,
+      stripeIndiaEligible: false,
+      applePay: false,
+      googlePay: false,
+      bankTransferSwift: false,
+      exportQuotation: true,
+    },
+  },
   providers: {
-    razorpay: { configured: false, keyId: null, webhookConfigured: false },
-    stripe: { configured: false, publishableKey: null, webhookConfigured: false },
+    razorpay: { configured: false, internationalEnabled: false, supportedCurrencies: ['INR'], keyId: null, webhookConfigured: false },
+    paypal: { configured: false, clientId: null, env: 'sandbox', supportedCurrencies: [], webhookConfigured: false },
+    stripe: { configured: false, indiaEligible: false, publishableKey: null, webhookConfigured: false },
     cashfree: { configured: false, env: 'sandbox', webhookConfigured: false },
   },
   enabledMethods: {
@@ -169,11 +233,13 @@ export const DEFAULT_PAYMENT_CONFIG: PaymentGatewayPublicConfig = {
     upi: true,
     card: true,
     netbanking: true,
-    international_card: true,
-    bank_transfer: true,
+    international_card: false,
+    paypal: false,
+    bank_transfer: false,
   },
   webhookPaths: {
     razorpay: '/api/payments/webhook/razorpay',
+    paypal: '/api/payments/webhook/paypal',
     stripe: '/api/payments/webhook/stripe',
     cashfree: '/api/payments/webhook/cashfree',
   },
@@ -205,6 +271,7 @@ export async function fetchAuthoritativeOrderQuote(payload: {
   >[];
   shippingMethod: ShippingMethodId;
   countryCode: string;
+  currency?: CurrencyCode;
   promoCode?: string | null;
 }): Promise<
   | { ok: true; data: AuthoritativeOrderQuoteResponse }
@@ -1522,6 +1589,61 @@ export async function moderateAdminReview(
     return { ok: true };
   } catch {
     return { ok: false, error: 'Network error while moderating review.' };
+  }
+}
+
+export async function uploadBankTransferProof(
+  orderNumber: string,
+  file: File,
+  auth: { accessToken?: string | null; guestAccessToken?: string | null },
+  wireReference?: string,
+): Promise<
+  | {
+      ok: true;
+      orderNumber: string;
+      paymentStatus: string;
+      proofKey: string;
+      message: string;
+    }
+  | { ok: false; error: string; code?: string }
+> {
+  try {
+    const form = new FormData();
+    form.append('file', file);
+    if (wireReference && wireReference.trim()) {
+      form.append('wireReference', wireReference.trim());
+    }
+    const headers: Record<string, string> = {};
+    if (auth.accessToken) {
+      headers.Authorization = `Bearer ${auth.accessToken}`;
+    } else if (auth.guestAccessToken) {
+      headers['X-Guest-Order-Token'] = auth.guestAccessToken;
+    }
+    const res = await fetch(
+      `/api/orders/${encodeURIComponent(orderNumber)}/payment-proof`,
+      {
+        method: 'POST',
+        headers,
+        body: form,
+      },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: data?.code,
+        error: data?.error || 'Could not upload payment proof.',
+      };
+    }
+    return {
+      ok: true,
+      orderNumber: String(data.orderNumber || orderNumber),
+      paymentStatus: String(data.paymentStatus || 'pending'),
+      proofKey: String(data.proofKey || ''),
+      message: String(data.message || 'Payment proof uploaded for manual verification.'),
+    };
+  } catch {
+    return { ok: false, error: 'Network error while uploading payment proof.' };
   }
 }
 

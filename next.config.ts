@@ -6,22 +6,22 @@ const isProduction =
 function buildContentSecurityPolicy(): string {
   const directives = [
     "default-src 'self'",
-    // Next.js hydration scripts + Razorpay, Stripe, Cashfree, Cloudflare Turnstile
+    // Next.js hydration scripts + Razorpay, PayPal, Stripe, Cashfree, Cloudflare Turnstile
     // React 19 requires 'unsafe-eval' strictly in development mode for callstack reconstruction; never enabled in production.
-    `script-src 'self' 'unsafe-inline'${isProduction ? '' : " 'unsafe-eval'"} https://checkout.razorpay.com https://js.stripe.com https://sdk.cashfree.com https://challenges.cloudflare.com`,
+    `script-src 'self' 'unsafe-inline'${isProduction ? '' : " 'unsafe-eval'"} https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://www.paypalobjects.com https://js.stripe.com https://sdk.cashfree.com https://challenges.cloudflare.com`,
     // Tailwind inline styles & Google Fonts
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    // Self, R2 custom domains/public URLs, Supabase storage, Razorpay/Stripe/Cashfree assets, data/blob for local previews
-    "img-src 'self' data: blob: https://*.r2.dev https://*.r2.cloudflarestorage.com https://*.supabase.co https://checkout.razorpay.com https://*.razorpay.com https://*.stripe.com https://*.cashfree.com",
+    // Self, R2 custom domains/public URLs, Supabase storage, Razorpay/PayPal/Stripe/Cashfree assets, data/blob for local previews
+    "img-src 'self' data: blob: https://*.r2.dev https://*.r2.cloudflarestorage.com https://*.supabase.co https://checkout.razorpay.com https://*.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://www.paypalobjects.com https://*.stripe.com https://*.cashfree.com",
     "font-src 'self' data: https://fonts.gstatic.com",
-    // API calls to self, Supabase, Razorpay, Stripe, Cashfree, Cloudflare Turnstile, R2
-    "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.razorpay.com https://lumberjack.razorpay.com https://checkout.razorpay.com https://api.stripe.com https://api.cashfree.com https://sandbox.cashfree.com https://challenges.cloudflare.com https://*.r2.dev https://*.r2.cloudflarestorage.com",
+    // API calls to self, Supabase, Razorpay, PayPal, Stripe, Cashfree, Cloudflare Turnstile, R2
+    "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.razorpay.com https://lumberjack.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://api-m.paypal.com https://api-m.sandbox.paypal.com https://api.stripe.com https://api.cashfree.com https://sandbox.cashfree.com https://challenges.cloudflare.com https://*.r2.dev https://*.r2.cloudflarestorage.com",
     // Hosted payment popups, Cloudflare Turnstile, & Google Maps showroom embed
-    "frame-src 'self' https://www.google.com https://api.razorpay.com https://checkout.razorpay.com https://js.stripe.com https://hooks.stripe.com https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://challenges.cloudflare.com",
+    "frame-src 'self' https://www.google.com https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://js.stripe.com https://hooks.stripe.com https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://challenges.cloudflare.com",
     "worker-src 'self' blob:",
     "object-src 'none'",
     "base-uri 'self'",
-    "form-action 'self' https://api.razorpay.com https://checkout.razorpay.com https://checkout.stripe.com https://api.cashfree.com https://sandbox.cashfree.com",
+    "form-action 'self' https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://checkout.stripe.com https://api.cashfree.com https://sandbox.cashfree.com",
   ];
 
   return directives.join('; ');

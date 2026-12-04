@@ -34,6 +34,7 @@ export type PaymentMethodKey =
   | 'card'
   | 'netbanking'
   | 'international_card'
+  | 'paypal'
   | 'bank_transfer';
 
 export type FulfillmentStatusValue =
@@ -75,6 +76,24 @@ export type PaymentRefundStatus =
   | 'fully_refunded'
   | 'failed';
 
+export type DisputeStatusValue = 'none' | 'open' | 'under_review' | 'won' | 'lost' | 'closed';
+
+export interface PaymentDisputeRecord {
+  id: string;
+  orderNumber: string | null;
+  provider: string;
+  providerDisputeId: string;
+  gatewayPaymentId: string | null;
+  amountSubunits: number;
+  currency: string;
+  reasonCode: string | null;
+  status: Exclude<DisputeStatusValue, 'none'>;
+  evidenceDueAt: string | null;
+  rawMeta: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface PaymentLedgerRecord {
   id: string;
   orderId: string | null;
@@ -85,6 +104,14 @@ export interface PaymentLedgerRecord {
   webhookEventId: string | null;
   amountSubunits: number;
   currency: string;
+  providerCurrency?: string;
+  settlementCurrency?: string;
+  settlementAmountSubunits?: number | null;
+  paymentMethodDetail?: string | null;
+  cardNetwork?: string | null;
+  threeDsStatus?: string | null;
+  reconciliationStatus?: 'pending' | 'matched' | 'manual_verified' | 'discrepancy' | 'disputed';
+  disputeStatus?: DisputeStatusValue;
   status: PaymentLedgerStatus;
   attemptNumber: number;
   failureCode: string | null;
@@ -127,9 +154,21 @@ export interface Env {
   ENABLE_COD?: string;
   ENABLE_DEMO_PROMOS?: string;
   CASHFREE_ENV?: string;
+  PAYPAL_ENV?: string;
+  RAZORPAY_INTERNATIONAL_ENABLED?: string;
+  RAZORPAY_SUPPORTED_CURRENCIES?: string;
+  RAZORPAY_ENABLED_NETWORKS?: string;
+  PAYPAL_SUPPORTED_CURRENCIES?: string;
+  STRIPE_INDIA_ELIGIBLE?: string;
+  APPLE_PAY_ENABLED?: string;
+  GOOGLE_PAY_ENABLED?: string;
+  FX_RATE_API_URL?: string;
+  FX_RATES_JSON?: string;
+  FX_RATE_MAX_AGE_SECONDS?: string;
   SUPABASE_URL?: string;
   SUPABASE_ANON_KEY?: string;
   RAZORPAY_KEY_ID?: string;
+  PAYPAL_CLIENT_ID?: string;
   STRIPE_PUBLISHABLE_KEY?: string;
   EMAIL_FROM?: string;
   REQUIRE_ADMIN_MFA?: string;
@@ -140,6 +179,8 @@ export interface Env {
   TURNSTILE_SECRET_KEY?: string;
   RAZORPAY_KEY_SECRET?: string;
   RAZORPAY_WEBHOOK_SECRET?: string;
+  PAYPAL_CLIENT_SECRET?: string;
+  PAYPAL_WEBHOOK_ID?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   CASHFREE_CLIENT_ID?: string;
@@ -155,16 +196,22 @@ export interface Env {
 }
 
 export interface GatewayPrefs {
-  preferredProvider: 'auto' | 'razorpay' | 'stripe' | 'cashfree';
+  preferredProvider: 'auto' | 'razorpay' | 'paypal' | 'stripe' | 'cashfree';
   enabledMethods: Record<PaymentMethodKey, boolean>;
 }
 
 export interface PendingPaymentSession {
   orderNumber: string;
-  provider: 'razorpay' | 'stripe' | 'cashfree' | 'sandbox';
+  provider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'sandbox';
   gatewayOrderId: string;
   amountSubunits: number;
   currency: string;
+  providerCurrency?: string;
+  catalogCurrency?: string;
+  settlementCurrency?: string;
+  fxRate?: number;
+  fxRateSource?: string;
+  fxRateTimestamp?: string;
   method: PaymentMethodKey;
   createdAt: number;
   guestAccessToken?: string;

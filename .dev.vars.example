@@ -30,17 +30,37 @@ CRON_SECRET=""
 # Cloudflare R2 optional custom CDN base URL (if unset, Worker serves /api/media/<key>)
 R2_PUBLIC_BASE_URL=""
 
-# Razorpay (Primary Payment Gateway)
+# Razorpay (Primary Payment Gateway — Domestic INR + International Cards when merchant-activated)
 RAZORPAY_KEY_ID=""
 RAZORPAY_KEY_SECRET=""
 RAZORPAY_WEBHOOK_SECRET=""
+RAZORPAY_INTERNATIONAL_ENABLED="false"
+RAZORPAY_SUPPORTED_CURRENCIES="INR,USD,EUR,GBP,AED,SGD,AUD,CAD"
+RAZORPAY_ENABLED_NETWORKS="Visa,Mastercard"
 
-# Stripe (Optional)
+# PayPal (Independent International Payment Provider — non-INR international orders only)
+PAYPAL_ENV="sandbox"
+PAYPAL_CLIENT_ID=""
+PAYPAL_CLIENT_SECRET=""
+PAYPAL_WEBHOOK_ID=""
+PAYPAL_SUPPORTED_CURRENCIES="USD,EUR,GBP,AUD,CAD,SGD,JPY"
+
+# Stripe (Optional — gated behind explicit India merchant eligibility flag)
+STRIPE_INDIA_ELIGIBLE="false"
 STRIPE_PUBLISHABLE_KEY=""
 STRIPE_SECRET_KEY=""
 STRIPE_WEBHOOK_SECRET=""
 
-# Cashfree (Optional)
+# Accelerated Wallets (Keep false unless merchant domain & provider wallet verification is complete)
+APPLE_PAY_ENABLED="false"
+GOOGLE_PAY_ENABLED="false"
+
+# Server-Authoritative FX Rates (Fail-closed in staging/production if unconfigured for foreign currencies)
+FX_RATE_API_URL=""
+FX_RATES_JSON=""
+FX_RATE_MAX_AGE_SECONDS="3600"
+
+# Cashfree (Optional Domestic India)
 CASHFREE_CLIENT_ID=""
 CASHFREE_CLIENT_SECRET=""
 CASHFREE_WEBHOOK_SECRET=""

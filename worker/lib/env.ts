@@ -15,11 +15,21 @@ export interface EnvValidationReport {
     r2Binding: boolean;
     email: boolean;
     razorpay: boolean;
+    razorpayInternational: boolean;
+    paypal: boolean;
     stripe: boolean;
+    stripeIndiaEligible: boolean;
     cashfree: boolean;
+    applePay: boolean;
+    googlePay: boolean;
     shiprocket: boolean;
     adminMfaEnforced: boolean;
   };
+}
+
+export function isFlagEnabled(value: string | undefined): boolean {
+  const normalized = (value || '').trim().toLowerCase();
+  return normalized === 'true' || normalized === '1' || normalized === 'yes';
 }
 
 export function resolveAppEnv(env: Env): 'production' | 'staging' | 'development' {
@@ -31,6 +41,11 @@ export function resolveAppEnv(env: Env): 'production' | 'staging' | 'development
 
 export function isProductionEnv(env: Env): boolean {
   return resolveAppEnv(env) === 'production';
+}
+
+export function isStrictRuntimeEnv(env: Env): boolean {
+  const appEnv = resolveAppEnv(env);
+  return appEnv === 'production' || appEnv === 'staging';
 }
 
 export function isAdminMfaEnforced(env: Env): boolean {
@@ -54,6 +69,13 @@ export function validateWorkerEnv(env: Env): EnvValidationReport {
   const hasTurnstile = Boolean(env.TURNSTILE_SECRET_KEY?.trim());
   const hasAppUrl = Boolean(env.APP_URL?.trim());
 
+  const hasRazorpay = Boolean(env.RAZORPAY_KEY_ID?.trim() && env.RAZORPAY_KEY_SECRET?.trim());
+  const hasRazorpayInternational = hasRazorpay && isFlagEnabled(env.RAZORPAY_INTERNATIONAL_ENABLED);
+  const hasPaypal = Boolean(env.PAYPAL_CLIENT_ID?.trim() && env.PAYPAL_CLIENT_SECRET?.trim());
+  const hasStripeKeys = Boolean(env.STRIPE_PUBLISHABLE_KEY?.trim() && env.STRIPE_SECRET_KEY?.trim());
+  const hasStripeEligible = hasStripeKeys && isFlagEnabled(env.STRIPE_INDIA_ELIGIBLE);
+  const hasCashfree = Boolean(env.CASHFREE_CLIENT_ID?.trim() && env.CASHFREE_CLIENT_SECRET?.trim());
+
   const missingRequired: string[] = [];
   const warnings: string[] = [];
 
@@ -66,14 +88,26 @@ export function validateWorkerEnv(env: Env): EnvValidationReport {
     if (!hasTurnstile) missingRequired.push('TURNSTILE_SECRET_KEY');
   } else {
     if (!hasSupabaseUrl || !hasSupabaseService) {
-      warnings.push('Supabase server credentials not set — running in local development mode.');
+      warnings.push(
+        environment === 'staging'
+          ? 'Supabase server credentials not set in staging environment.'
+          : 'Supabase server credentials not set — running in local development mode.',
+      );
     }
     if (!hasSessionSecret) {
       warnings.push('SESSION_SECRET unset or < 32 chars — using dev-only fallback secret.');
     }
     if (!hasTurnstile) {
-      warnings.push('TURNSTILE_SECRET_KEY unset — Turnstile verification bypassed in development.');
+      warnings.push('TURNSTILE_SECRET_KEY unset — Turnstile verification bypassed outside production.');
     }
+  }
+
+  if (hasPaypal && !env.PAYPAL_WEBHOOK_ID?.trim()) {
+    warnings.push('PAYPAL_WEBHOOK_ID unset — PayPal webhook verification will fail closed until configured.');
+  }
+
+  if (hasStripeKeys && !isFlagEnabled(env.STRIPE_INDIA_ELIGIBLE)) {
+    warnings.push('Stripe keys present but STRIPE_INDIA_ELIGIBLE is not enabled — Stripe remains gated.');
   }
 
   return {
@@ -89,9 +123,14 @@ export function validateWorkerEnv(env: Env): EnvValidationReport {
       appUrl: hasAppUrl,
       r2Binding: Boolean(env.MEDIA_BUCKET),
       email: Boolean(env.EMAIL_API_KEY?.trim() && env.EMAIL_FROM?.trim()),
-      razorpay: Boolean(env.RAZORPAY_KEY_ID?.trim() && env.RAZORPAY_KEY_SECRET?.trim()),
-      stripe: Boolean(env.STRIPE_PUBLISHABLE_KEY?.trim() && env.STRIPE_SECRET_KEY?.trim()),
-      cashfree: Boolean(env.CASHFREE_CLIENT_ID?.trim() && env.CASHFREE_CLIENT_SECRET?.trim()),
+      razorpay: hasRazorpay,
+      razorpayInternational: hasRazorpayInternational,
+      paypal: hasPaypal,
+      stripe: hasStripeKeys,
+      stripeIndiaEligible: hasStripeEligible,
+      cashfree: hasCashfree,
+      applePay: isFlagEnabled(env.APPLE_PAY_ENABLED) && (hasRazorpayInternational || hasStripeEligible),
+      googlePay: isFlagEnabled(env.GOOGLE_PAY_ENABLED) && (hasRazorpayInternational || hasStripeEligible),
       shiprocket: Boolean(env.SHIPROCKET_EMAIL?.trim() && env.SHIPROCKET_PASSWORD?.trim()),
       adminMfaEnforced: isAdminMfaEnforced(env),
     },

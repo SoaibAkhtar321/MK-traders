@@ -81,6 +81,7 @@ export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
     card: true,
     netbanking: true,
     international_card: true,
+    paypal: false,
     bank_transfer: true,
   },
 };
@@ -311,7 +312,11 @@ export function formatMoney(amountINR: number, region: RegionOption): string {
   if (region.currency === 'INR') {
     return `${region.symbol}${Math.round(converted).toLocaleString('en-IN')}`;
   }
-  return `${region.symbol}${converted.toFixed(2)}`;
+  const decimals = region.currency === 'JPY' ? 0 : region.currency === 'KWD' ? 3 : 2;
+  return `${region.currency} ${converted.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })}`;
 }
 
 export function getRegionByCurrency(code: CurrencyCode): RegionOption {

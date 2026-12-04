@@ -3,6 +3,7 @@ import type {
   Env,
   GatewayPrefs,
   IdempotentOrderRecord,
+  PaymentDisputeRecord,
   PaymentLedgerRecord,
   PaymentLedgerStatus,
   PaymentRefundStatus,
@@ -27,6 +28,7 @@ export const DEFAULT_GATEWAY_PREFS: GatewayPrefs = {
     card: true,
     netbanking: true,
     international_card: true,
+    paypal: true,
     bank_transfer: true,
   },
 };
@@ -135,6 +137,9 @@ export interface OrderRefundRecord {
   provider: string;
   gatewayRefundId?: string | null;
   amountINR: number;
+  refundCurrency?: string;
+  refundAmountSubunits?: number;
+  idempotencyKey?: string | null;
   reason: string;
   status: 'pending' | 'processed' | 'failed';
   actorUserId?: string | null;
@@ -179,6 +184,8 @@ export interface WorkerRuntimeState {
   orderEvents: OrderTimelineEvent[];
   orderNotes: OrderInternalNote[];
   orderRefunds: OrderRefundRecord[];
+  paymentDisputes: PaymentDisputeRecord[];
+  paymentProofs: Map<string, { data: Uint8Array; contentType: string; filename: string; uploadedAt: string }>;
   emailOutbox: Map<string, LocalEmailOutboxRecord>;
   mediaMetadata: Record<string, unknown>[];
   roleAssignments: ManagedRoleAssignment[];
@@ -214,6 +221,8 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     orderEvents: [],
     orderNotes: [],
     orderRefunds: [],
+    paymentDisputes: [],
+    paymentProofs: new Map<string, { data: Uint8Array; contentType: string; filename: string; uploadedAt: string }>(),
     emailOutbox: new Map<string, LocalEmailOutboxRecord>(),
     mediaMetadata: [],
     roleAssignments: [],

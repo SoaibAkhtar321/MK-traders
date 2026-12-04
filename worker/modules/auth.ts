@@ -325,7 +325,7 @@ function getSupabaseAuthConfig(env: Env): { url: string; anonKey: string } | nul
   return { url, anonKey };
 }
 
-function resolveSafeRedirectUrl(env: Env, rawRedirect: unknown): string | undefined {
+export function resolveSafeRedirectUrl(env: Env, rawRedirect: unknown): string | undefined {
   if (typeof rawRedirect !== 'string' || !rawRedirect.trim()) return undefined;
   const appUrl = env.APP_URL?.trim();
   try {
@@ -333,10 +333,19 @@ function resolveSafeRedirectUrl(env: Env, rawRedirect: unknown): string | undefi
     if (appUrl) {
       const allowedOrigin = new URL(appUrl).origin;
       if (parsed.origin !== allowedOrigin) return undefined;
-    } else if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return parsed.toString();
+    }
+    // Fail closed in production when APP_URL is unset; only allow localhost in non-prod dev
+    if (isProductionEnv(env)) {
       return undefined;
     }
-    return parsed.toString();
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return parsed.toString();
+    }
+    return undefined;
   } catch {
     return undefined;
   }

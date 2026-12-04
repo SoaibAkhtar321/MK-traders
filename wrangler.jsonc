@@ -1,16 +1,19 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "mk-traders",
+  // Top-level configuration is strictly the isolated DEVELOPMENT Worker.
+  // Production is isolated under `env.production` (`name: "mk-traders"`, `workers_dev: false`).
+  "name": "mk-traders-dev",
   "main": "worker/open-next-entry.ts",
   "compatibility_date": "2026-11-29",
   // Required by @opennextjs/cloudflare for Next.js App Router runtime APIs
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
   "observability": {
     "enabled": true
   },
-  // Unified single-worker cron trigger: reconciles stale pending payments and flushes email outbox retries
+  // Development omits automatic production cron runs by default; use staging/production envs for scheduled reconciliation
   "triggers": {
-    "crons": ["*/15 * * * *"]
+    "crons": []
   },
   "assets": {
     "directory": ".open-next/assets",
@@ -20,28 +23,68 @@
   "services": [
     {
       "binding": "WORKER_SELF_REFERENCE",
-      "service": "mk-traders"
+      "service": "mk-traders-dev"
     }
   ],
-  // R2 bucket binding for `/api/media/*` product and hero asset storage
+  // Isolated development R2 bucket binding (never points at production media bucket)
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",
-      "bucket_name": "mk-traders-media",
+      "bucket_name": "mk-traders-media-dev",
       "preview_bucket_name": "mk-traders-media-preview"
     }
   ],
   "vars": {
     "APP_ENV": "development",
     "PAYMENT_PROVIDER": "auto",
-    "CASHFREE_ENV": "sandbox"
+    "CASHFREE_ENV": "sandbox",
+    "PAYPAL_ENV": "sandbox",
+    "RAZORPAY_INTERNATIONAL_ENABLED": "false",
+    "STRIPE_INDIA_ELIGIBLE": "false",
+    "APPLE_PAY_ENABLED": "false",
+    "GOOGLE_PAY_ENABLED": "false"
   },
   "env": {
-    "production": {
-      "name": "mk-traders",
+    "staging": {
+      "name": "mk-traders-staging",
+      "workers_dev": true,
       "observability": {
         "enabled": true
       },
+      "triggers": {
+        "crons": ["*/15 * * * *"]
+      },
+      "services": [
+        {
+          "binding": "WORKER_SELF_REFERENCE",
+          "service": "mk-traders-staging"
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "MEDIA_BUCKET",
+          "bucket_name": "mk-traders-media-staging"
+        }
+      ],
+      "vars": {
+        "APP_ENV": "staging",
+        "PAYMENT_PROVIDER": "razorpay",
+        "CASHFREE_ENV": "sandbox",
+        "PAYPAL_ENV": "sandbox",
+        "RAZORPAY_INTERNATIONAL_ENABLED": "false",
+        "STRIPE_INDIA_ELIGIBLE": "false",
+        "APPLE_PAY_ENABLED": "false",
+        "GOOGLE_PAY_ENABLED": "false"
+      }
+    },
+    "production": {
+      "name": "mk-traders",
+      // Disable public *.workers.dev route in production; serve exclusively via configured custom domain routes
+      "workers_dev": false,
+      "observability": {
+        "enabled": true
+      },
+      // Unified single-worker cron trigger: reconciles stale pending payments and flushes email outbox retries
       "triggers": {
         "crons": ["*/15 * * * *"]
       },
@@ -60,7 +103,12 @@
       "vars": {
         "APP_ENV": "production",
         "PAYMENT_PROVIDER": "razorpay",
-        "CASHFREE_ENV": "production"
+        "CASHFREE_ENV": "production",
+        "PAYPAL_ENV": "live",
+        "RAZORPAY_INTERNATIONAL_ENABLED": "false",
+        "STRIPE_INDIA_ELIGIBLE": "false",
+        "APPLE_PAY_ENABLED": "false",
+        "GOOGLE_PAY_ENABLED": "false"
       }
     }
   }

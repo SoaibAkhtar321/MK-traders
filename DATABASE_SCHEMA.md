@@ -15,10 +15,11 @@ All relational schema definitions, atomic RPCs, and security policies live in fo
 11. `0011_showroom_location_settings.sql` — Adds `showroom_label`, `showroom_latitude`, and `showroom_longitude` to `public.business_settings`.
 12. `0012_email_outbox.sql` — Adds `public.email_outbox` (strict `service_role`-only RLS) and atomic `public.claim_due_email_outbox(p_limit)` (`FOR UPDATE SKIP LOCKED`) for reliable transactional email delivery with retries and `event_key` deduplication.
 13. `0013_analytics_ist_boundaries.sql` — Replaces `public.get_admin_analytics(p_from, p_to, p_granularity)` with strict `Asia/Kolkata` (IST) day/week/month bucketing, accurate partial/full refund net revenue accounting, and exact alignment with the Worker/UI analytics contract.
+14. `0014_international_multicurrency_payments.sql` — Forward-only international multi-currency extension: adds `base_amount_inr`, `base_amount_subunits`, `presentment_currency`, `presentment_amount_subunits`, `fx_rate_used`, `fx_rate_source`, `fx_rate_timestamp`, `settlement_currency`, `payment_provider`, `billing_address`, `bank_transfer_proof_key`, `bank_transfer_reference`, `dispute_status` on `public.orders`; multi-currency columns on `public.payments` and `public.order_refunds` (`idempotency_key` unique index); creates `public.payment_disputes` with strict `service_role`-only RLS; updates `get_admin_analytics` with mixed-currency-safe `byCurrency` breakdown.
 
 ## Monetary & Security Conventions
 
-- Monetary columns use `numeric(12, 2)` or integer paise subunits (`amount_subunits`) to prevent floating-point drift on INR totals, GST, volume discounts, and refunds.
+- Monetary columns use `numeric(12, 2)` or exact integer minor-unit subunits (`amount_subunits`, `presentment_amount_subunits`) respecting ISO 4217 decimal exponents (`0`, `2`, `3`) to prevent floating-point drift on INR and foreign-currency totals, GST, volume discounts, and refunds.
 - Guest order access tokens are never stored in plaintext: `orders.guest_access_token_hash` stores a SHA-256 hex digest.
 - All privileged RPCs (`check_rate_limit`, `create_order_atomic`, `adjust_inventory_atomic`, `reserve_stock_atomic`, `commit_stock_reservation`, `release_stock_reservation`, `approve_return_restock_atomic`, `begin_webhook_processing`, `complete_webhook_processing`, `fail_webhook_processing`, `upsert_payment_ledger`, `sync_product_images_atomic`, `claim_due_email_outbox`, `get_admin_analytics`) revoke execution from `PUBLIC`, `anon`, and `authenticated` and grant `EXECUTE` strictly to `service_role`.
 
@@ -27,11 +28,11 @@ All relational schema definitions, atomic RPCs, and security policies live in fo
 - **Public Storefront Reads**: Anonymous and authenticated shoppers can read only `published` products, active categories, approved reviews, active banners, and public business settings.
 - **Customer Isolation**: `profiles`, `addresses`, `customer_wishlists`, `customer_carts`, and customer `orders` enforce `user_id = auth.uid()`.
 - **Guest Order Privacy**: Guest orders are never directly readable by `anon`; lookups go through Worker `/api/orders/:orderNumber` or `POST /api/orders/lookup` with constant-time SHA-256 token verification.
-- **Internal Operational Tables**: `rate_limits`, `revoked_admin_sessions`, `processed_webhooks`, `pending_payment_sessions`, `idempotent_orders`, `email_outbox`, and `audit_logs` have RLS enabled with zero `anon`/`authenticated` access (accessible only via `service_role`).
+- **Internal Operational Tables**: `rate_limits`, `revoked_admin_sessions`, `processed_webhooks`, `pending_payment_sessions`, `idempotent_orders`, `email_outbox`, `payment_disputes`, and `audit_logs` have RLS enabled with zero `anon`/`authenticated` access (accessible only via `service_role`).
 
 ## Applying Migrations
 
-Apply migrations `0001` through `0013` in exact numerical order against your Supabase PostgreSQL instance (`supabase db push` or SQL Editor), then promote your first Super Admin account:
+Apply migrations `0001` through `0014` in exact numerical order against your Supabase PostgreSQL instance (`supabase db push` or SQL Editor), then promote your first Super Admin account:
 
 ```sql
 SELECT public.bootstrap_first_super_admin('<YOUR_AUTH_EMAIL>');

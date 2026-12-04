@@ -53,5 +53,25 @@ Security guarantees:
 
 ## 4. Sandbox vs Live Mode Transparency
 
-- `GET /api/payments/config` exposes only public status and public keys (`RAZORPAY_KEY_ID`, `STRIPE_PUBLISHABLE_KEY`, `mode: "live" | "sandbox"`). Private secret keys are never returned to the browser.
-- When no live gateway credentials are set, the UI clearly labels checkout as **Sandbox Mode** so test payments are never misrepresented as real financial charges.
+- `GET /api/payments/config` exposes only public status, server-verified capability flags (`capabilities.domesticIndia`, `capabilities.international`), and public keys (`RAZORPAY_KEY_ID`, `PAYPAL_CLIENT_ID`, `STRIPE_PUBLISHABLE_KEY`). Private secret keys are never returned to the browser.
+- Every international payment method (`international_card`, `paypal`, `stripe`, `applePay`, `googlePay`, `bankTransferSwift`) is strictly capability-gated. Non-activated methods are never misrepresented as active.
+
+## 5. International Multi-Currency Payments & Security Guarantees
+
+1. **Server-Authoritative Currency & Integer Minor Units (`src/config/currency.ts`, `worker/lib/paymentProviders.ts`, `worker/lib/fxRates.ts`)**:
+   - Base catalog pricing is stored in **INR** (`base_amount_inr`, `base_amount_subunits`).
+   - Supported international presentment currencies (`USD`, `EUR`, `GBP`, `AED`, `SGD`, `AUD`, `CAD`, `JPY`, `KWD`) respect exact ISO 4217 decimal exponents (`0`, `2`, `3`) using BigInt half-up rounding with zero floating-point drift.
+   - In `staging` and `production`, foreign currency conversion fails closed (`503 FX_RATES_UNAVAILABLE`) if no server FX feed (`FX_RATE_API_URL` or `FX_RATES_JSON`) is configured.
+   - The server-locked `provider_currency` and `provider_amount_subunits` are passed identically to the payment provider, the pending session, the `orders` record, the `payments` ledger, webhooks, and refunds (resolving P1.1 currency mismatch).
+2. **Domestic vs International Isolation**:
+   - Domestic India orders (`countryCode === 'IN'`) use `INR` (UPI, Indian cards, Net Banking, COD, NEFT/RTGS).
+   - International orders (`countryCode !== 'IN'`) never see UPI, Indian Net Banking, or COD; they use Razorpay International Cards (Visa/Mastercard/Amex when `RAZORPAY_INTERNATIONAL_ENABLED=true`), PayPal (`PAYPAL_CLIENT_ID` + `PAYPAL_CLIENT_SECRET`, non-INR only), Stripe (only when `STRIPE_INDIA_ELIGIBLE=true`), or International SWIFT Bank Transfer / Export Proforma Quotation.
+3. **PayPal Orders v2 (`POST /api/payments/create-order`, `/api/payments/verify`, `/api/payments/webhook/paypal`)**:
+   - Creates orders server-side via PayPal Orders v2, redirects buyer to PayPal approval URL, captures server-side on return, and verifies webhooks cryptographically via `/v1/notifications/verify-webhook-signature` (fails closed when `PAYPAL_WEBHOOK_ID` is unset).
+4. **International Bank Transfer / SWIFT Proof Upload & Manual Verification**:
+   - Buyers upload transfer proof (`POST /api/orders/:orderNumber/payment-proof`) with customer JWT or guest order token; magic bytes (PDF/JPG/PNG/WebP) are validated and stored privately under `payment-proofs/` in R2. Uploading proof **never** marks an order as paid.
+   - Admins review proof via `GET /api/admin/orders/:orderNumber/payment-proof` and confirm settlement via `POST /api/admin/orders/:orderNumber/verify-bank-transfer`.
+5. **Cross-Provider Webhook Isolation, Disputes & Refunds**:
+   - All webhooks verify provider ownership (`409 WEBHOOK_PROVIDER_MISMATCH` if a webhook targets an order owned by a different provider) and exact currency + subunit amounts.
+   - Chargeback/dispute webhooks (`payment.dispute.*` on Razorpay, `CUSTOMER.DISPUTE.*` on PayPal) are recorded in `payment_disputes` and reflected on the order's `dispute_status`.
+   - Partial and full refunds (`POST /api/admin/orders/:orderNumber/refund`) enforce currency consistency (`400 REFUND_CURRENCY_MISMATCH`), support `Idempotency-Key` replay safety, execute against Razorpay/PayPal/Stripe in exact subunits, and never auto-restock returned items without admin QC approval.

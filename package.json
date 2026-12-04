@@ -16,7 +16,9 @@
     "test:e2e": "playwright test",
     "cf:build": "NODE_ENV=production opennextjs-cloudflare build",
     "cf:preview": "bun run cf:build && wrangler dev",
-    "cf:deploy": "bun run cf:build && wrangler deploy",
+    "cf:deploy": "bun run cf:deploy:dev",
+    "cf:deploy:dev": "bun run cf:build && wrangler deploy --env=\"\"",
+    "cf:deploy:staging": "bun run cf:build && wrangler deploy --env staging",
     "cf:deploy:prod": "bun run cf:build && wrangler deploy --env production"
   },
   "dependencies": {

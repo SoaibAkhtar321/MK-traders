@@ -3,6 +3,12 @@ import {
   areBankTransferDetailsConfigured,
   isDemoPromosEnabled,
 } from '../../src/config/business';
+import {
+  formatCurrencyMinorUnits,
+  isSupportedCurrency,
+  majorToMinorUnits,
+  type SupportedCurrencyCode,
+} from '../../src/config/currency';
 import { PRODUCTS } from '../../src/data/products';
 import type { Product } from '../../src/types/store';
 import {
@@ -13,7 +19,16 @@ import {
   timingSafeEqualString,
 } from '../lib/crypto';
 import { assertProductionPersistence, isProductionEnv, validateWorkerEnv } from '../lib/env';
+import { resolveServerFxRateTable } from '../lib/fxRates';
 import { isValidEmail, jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+import {
+  capturePayPalOrder,
+  createPayPalOrder,
+  getEnabledProviderCurrenciesSummary,
+  resolveProviderCapabilities,
+  resolveServerPaymentCurrency,
+  verifyPayPalWebhookSignature,
+} from '../lib/paymentProviders';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
   beginWebhookProcessing,
@@ -34,7 +49,7 @@ import {
   withKeyLock,
 } from '../lib/state';
 import { verifyTurnstileToken } from '../lib/turnstile';
-import type { Env, PaymentMethodKey, PaymentStatusValue } from '../types';
+import type { DisputeStatusValue, Env, PaymentMethodKey, PaymentStatusValue } from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
 import { isEmailConfigured, sendOrderNotification } from './notifications';
 import {
@@ -51,15 +66,9 @@ const ALLOWED_METHODS: PaymentMethodKey[] = [
   'card',
   'netbanking',
   'international_card',
+  'paypal',
   'bank_transfer',
 ];
-
-const ONLINE_METHODS = new Set<PaymentMethodKey>([
-  'upi',
-  'card',
-  'netbanking',
-  'international_card',
-]);
 
 const PAID_OR_REFUNDED_ORDER_STATUSES = new Set<string>([
   'paid',
@@ -111,39 +120,47 @@ export function buildPublicTrackingUrl(env: Env, orderNumber: string): string | 
 }
 
 export function detectGatewayConfig(env: Env) {
+  const caps = resolveProviderCapabilities(env);
   const razorpayKeyId = env.RAZORPAY_KEY_ID?.trim() || null;
-  const razorpaySecret = env.RAZORPAY_KEY_SECRET?.trim() || null;
-  const razorpayReady = Boolean(razorpayKeyId && razorpaySecret);
+  const razorpayReady = caps.razorpayConfigured;
+
+  const paypalClientId = env.PAYPAL_CLIENT_ID?.trim() || null;
+  const paypalReady = caps.paypalConfigured;
 
   const stripePublishable = env.STRIPE_PUBLISHABLE_KEY?.trim() || null;
-  const stripeSecret = env.STRIPE_SECRET_KEY?.trim() || null;
-  const stripeReady = Boolean(stripePublishable && stripeSecret);
+  const stripeReady = caps.stripeActive;
 
-  const cashfreeId = env.CASHFREE_CLIENT_ID?.trim() || null;
-  const cashfreeSecret = env.CASHFREE_CLIENT_SECRET?.trim() || null;
-  const cashfreeReady = Boolean(cashfreeId && cashfreeSecret);
+  const cashfreeReady = caps.cashfreeConfigured;
   const cashfreeEnv = env.CASHFREE_ENV === 'production' ? 'production' : 'sandbox';
 
   const envPreferred = (env.PAYMENT_PROVIDER || '').trim().toLowerCase();
   const preferred =
     runtimeState.gatewayPrefs.preferredProvider !== 'auto'
       ? runtimeState.gatewayPrefs.preferredProvider
-      : envPreferred === 'razorpay' || envPreferred === 'stripe' || envPreferred === 'cashfree'
+      : envPreferred === 'razorpay' ||
+        envPreferred === 'paypal' ||
+        envPreferred === 'stripe' ||
+        envPreferred === 'cashfree'
       ? envPreferred
       : 'auto';
 
-  let activeProvider: 'razorpay' | 'stripe' | 'cashfree' | 'sandbox' = 'sandbox';
+  let activeProvider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'sandbox' = 'sandbox';
   if (preferred === 'razorpay' && razorpayReady) activeProvider = 'razorpay';
+  else if (preferred === 'paypal' && paypalReady) activeProvider = 'paypal';
   else if (preferred === 'stripe' && stripeReady) activeProvider = 'stripe';
   else if (preferred === 'cashfree' && cashfreeReady) activeProvider = 'cashfree';
   else if (razorpayReady) activeProvider = 'razorpay';
   else if (stripeReady) activeProvider = 'stripe';
   else if (cashfreeReady) activeProvider = 'cashfree';
+  else if (paypalReady) activeProvider = 'paypal';
 
   const codEnabled = isCodEnabled(env);
-  const onlinePaymentsConfigured = activeProvider !== 'sandbox';
+  const onlinePaymentsConfigured = razorpayReady || stripeReady || cashfreeReady || paypalReady;
+  const internationalOnlinePaymentsConfigured =
+    caps.razorpayInternationalEnabled || paypalReady || stripeReady;
   const bankTransferConfigured = areBankTransferDetailsConfigured();
   const demoPromosEnabled = isDemoPromosEnabled(env.ENABLE_DEMO_PROMOS, isProductionEnv(env));
+  const currencySummary = getEnabledProviderCurrenciesSummary(env);
 
   return {
     mode: onlinePaymentsConfigured ? ('live' as const) : ('sandbox' as const),
@@ -152,16 +169,54 @@ export function detectGatewayConfig(env: Env) {
     codEnabled,
     codMaxOrderINR: BUSINESS_CONFIG.paymentSettings.codMaxOrderINR,
     onlinePaymentsConfigured,
+    internationalOnlinePaymentsConfigured,
     bankTransferConfigured,
     demoPromosEnabled,
+    supportedCurrencies: currencySummary.allSupported,
+    internationalCurrencies: currencySummary.internationalCurrencies,
+    capabilities: {
+      domesticIndia: {
+        currency: 'INR' as const,
+        upi: Boolean((razorpayReady || cashfreeReady) && runtimeState.gatewayPrefs.enabledMethods.upi),
+        cards: Boolean((razorpayReady || cashfreeReady || stripeReady) && runtimeState.gatewayPrefs.enabledMethods.card),
+        netbanking: Boolean((razorpayReady || cashfreeReady) && runtimeState.gatewayPrefs.enabledMethods.netbanking),
+        cod: codEnabled,
+        bankTransfer: Boolean(runtimeState.gatewayPrefs.enabledMethods.bank_transfer && bankTransferConfigured),
+      },
+      international: {
+        cardsViaRazorpay: Boolean(
+          caps.razorpayInternationalEnabled && runtimeState.gatewayPrefs.enabledMethods.international_card,
+        ),
+        razorpayInternationalCurrencies: caps.razorpayCurrencies.filter((c) => c !== 'INR'),
+        enabledCardNetworks: caps.razorpayEnabledNetworks,
+        paypal: Boolean(paypalReady && runtimeState.gatewayPrefs.enabledMethods.paypal !== false),
+        paypalCurrencies: caps.paypalCurrencies,
+        stripe: stripeReady,
+        stripeIndiaEligible: caps.stripeIndiaEligible,
+        applePay: caps.applePayEnabled,
+        googlePay: caps.googlePayEnabled,
+        bankTransferSwift: Boolean(runtimeState.gatewayPrefs.enabledMethods.bank_transfer && bankTransferConfigured),
+        exportQuotation: true,
+      },
+    },
     providers: {
       razorpay: {
         configured: razorpayReady,
+        internationalEnabled: caps.razorpayInternationalEnabled,
+        supportedCurrencies: caps.razorpayCurrencies,
         keyId: razorpayReady ? razorpayKeyId : null,
         webhookConfigured: Boolean(env.RAZORPAY_WEBHOOK_SECRET?.trim()),
       },
+      paypal: {
+        configured: paypalReady,
+        clientId: paypalReady ? paypalClientId : null,
+        env: caps.paypalEnv,
+        supportedCurrencies: caps.paypalCurrencies,
+        webhookConfigured: Boolean(env.PAYPAL_WEBHOOK_ID?.trim()),
+      },
       stripe: {
         configured: stripeReady,
+        indiaEligible: caps.stripeIndiaEligible,
         publishableKey: stripeReady ? stripePublishable : null,
         webhookConfigured: Boolean(env.STRIPE_WEBHOOK_SECRET?.trim()),
       },
@@ -174,12 +229,18 @@ export function detectGatewayConfig(env: Env) {
     enabledMethods: {
       ...runtimeState.gatewayPrefs.enabledMethods,
       cod: codEnabled,
+      paypal: Boolean(runtimeState.gatewayPrefs.enabledMethods.paypal !== false && paypalReady),
+      international_card: Boolean(
+        runtimeState.gatewayPrefs.enabledMethods.international_card &&
+          (caps.razorpayInternationalEnabled || stripeReady),
+      ),
       bank_transfer: Boolean(
         runtimeState.gatewayPrefs.enabledMethods.bank_transfer && bankTransferConfigured,
       ),
     },
     webhookPaths: {
       razorpay: '/api/payments/webhook/razorpay',
+      paypal: '/api/payments/webhook/paypal',
       stripe: '/api/payments/webhook/stripe',
       cashfree: '/api/payments/webhook/cashfree',
     },
@@ -929,6 +990,122 @@ async function ensureOrderPersistedForPayment(
   return { orderId: created.orderId || null, order: created.order || order };
 }
 
+function getExpectedOrderPaymentAmounts(match: Record<string, unknown>): {
+  expectedSubunits: number;
+  expectedCurrency: string;
+} {
+  const expectedCurrency = String(
+    match.providerCurrency || match.paymentCurrency || match.currency || 'INR',
+  )
+    .trim()
+    .toUpperCase();
+  const explicitSubunits = Number(match.providerAmountSubunits);
+  if (Number.isFinite(explicitSubunits) && explicitSubunits > 0) {
+    return { expectedSubunits: Math.round(explicitSubunits), expectedCurrency };
+  }
+  return {
+    expectedSubunits: Math.round((Number(match.totalINR) || 0) * 100),
+    expectedCurrency,
+  };
+}
+
+async function checkWebhookProviderMismatch(
+  env: Env,
+  match: Record<string, unknown>,
+  webhookProvider: string,
+  eventId: string,
+): Promise<Response | null> {
+  const orderProvider = String(match.paymentProvider || '').trim().toLowerCase();
+  if (orderProvider && orderProvider !== webhookProvider) {
+    await recordAuditLog(env, {
+      actorRole: 'system',
+      action: 'webhook_provider_mismatch',
+      entityType: 'payment',
+      entityId: String(match.orderNumber || 'unknown'),
+      changes: {
+        webhookProvider,
+        orderProvider,
+        eventId,
+      },
+    });
+    await failWebhookProcessing(
+      env,
+      webhookProvider,
+      eventId,
+      `Cross-provider mismatch: order belongs to "${orderProvider}", received "${webhookProvider}" webhook`,
+    );
+    return jsonError(
+      'Webhook provider does not match the payment provider associated with this order.',
+      409,
+      'WEBHOOK_PROVIDER_MISMATCH',
+    );
+  }
+  return null;
+}
+
+async function recordPaymentDispute(
+  env: Env,
+  params: {
+    orderId: string | null;
+    orderNumber: string;
+    provider: string;
+    providerDisputeId: string;
+    gatewayPaymentId: string | null;
+    amountSubunits: number;
+    currency: string;
+    reasonCode: string | null;
+    status: Exclude<DisputeStatusValue, 'none'>;
+    evidenceDueAt?: string | null;
+    rawMeta?: Record<string, unknown>;
+  },
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  if (isSupabaseConfigured(env)) {
+    await supabaseAdminFetch(env, 'payment_disputes', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        order_id: params.orderId,
+        order_number: params.orderNumber,
+        provider: params.provider,
+        provider_dispute_id: params.providerDisputeId,
+        gateway_payment_id: params.gatewayPaymentId,
+        amount_subunits: Math.max(0, Math.round(params.amountSubunits)),
+        currency: params.currency.toUpperCase(),
+        reason_code: params.reasonCode,
+        status: params.status,
+        evidence_due_at: params.evidenceDueAt || null,
+        raw_meta: params.rawMeta || {},
+        updated_at: nowIso,
+      }),
+    });
+  }
+
+  const existingIdx = runtimeState.paymentDisputes.findIndex(
+    (d) => d.provider === params.provider && d.providerDisputeId === params.providerDisputeId,
+  );
+  const record = {
+    id: existingIdx >= 0 ? runtimeState.paymentDisputes[existingIdx].id : `dsp_${Date.now()}_${randomHex(3)}`,
+    orderNumber: params.orderNumber,
+    provider: params.provider,
+    providerDisputeId: params.providerDisputeId,
+    gatewayPaymentId: params.gatewayPaymentId,
+    amountSubunits: Math.max(0, Math.round(params.amountSubunits)),
+    currency: params.currency.toUpperCase(),
+    reasonCode: params.reasonCode,
+    status: params.status,
+    evidenceDueAt: params.evidenceDueAt || null,
+    rawMeta: params.rawMeta || {},
+    createdAt: existingIdx >= 0 ? runtimeState.paymentDisputes[existingIdx].createdAt : nowIso,
+    updatedAt: nowIso,
+  };
+  if (existingIdx >= 0) {
+    runtimeState.paymentDisputes[existingIdx] = record;
+  } else {
+    runtimeState.paymentDisputes.unshift(record);
+  }
+}
+
 export async function handlePaymentRoutes(
   request: Request,
   env: Env,
@@ -936,7 +1113,17 @@ export async function handlePaymentRoutes(
 ): Promise<Response | null> {
   // 1. Public safe payment gateway configuration (never returns secret keys)
   if (pathname === '/api/payments/config' && request.method === 'GET') {
-    return jsonResponse(detectGatewayConfig(env));
+    const baseConfig = detectGatewayConfig(env);
+    const fxTable = await resolveServerFxRateTable(env);
+    return jsonResponse({
+      ...baseConfig,
+      fxMetadata: {
+        source: fxTable.source,
+        timestamp: fxTable.timestamp,
+        isLiveFeed: fxTable.source === 'live-fx-feed',
+        availableCurrencies: Object.keys(fxTable.rates),
+      },
+    });
   }
 
   // 2. Admin update gateway preferences (`payments:manage`)
@@ -953,11 +1140,12 @@ export async function handlePaymentRoutes(
     const preferred = parsed.data.preferredProvider;
     if (
       typeof preferred === 'string' &&
-      ['auto', 'razorpay', 'stripe', 'cashfree'].includes(preferred)
+      ['auto', 'razorpay', 'paypal', 'stripe', 'cashfree'].includes(preferred)
     ) {
       runtimeState.gatewayPrefs.preferredProvider = preferred as
         | 'auto'
         | 'razorpay'
+        | 'paypal'
         | 'stripe'
         | 'cashfree';
     }
@@ -990,7 +1178,19 @@ export async function handlePaymentRoutes(
   if (pathname === '/api/admin/payments/checklist' && request.method === 'GET') {
     const guard = await requireAdmin(request, env, 'payments:read');
     if (!guard.authorized) return guard.response;
-    return jsonResponse(buildPaymentSetupChecklist(env));
+    const baseChecklist = buildPaymentSetupChecklist(env);
+    const caps = resolveProviderCapabilities(env);
+    return jsonResponse({
+      ...baseChecklist,
+      checks: {
+        ...baseChecklist.checks,
+        razorpayInternationalEnabled: caps.razorpayInternationalEnabled,
+        paypalClientId: Boolean(env.PAYPAL_CLIENT_ID?.trim()),
+        paypalClientSecret: Boolean(env.PAYPAL_CLIENT_SECRET?.trim()),
+        paypalWebhookId: Boolean(env.PAYPAL_WEBHOOK_ID?.trim()),
+        stripeIndiaEligible: caps.stripeIndiaEligible,
+      },
+    });
   }
 
   // 2c. Admin On-Demand Payment Reconciliation
@@ -1045,7 +1245,6 @@ export async function handlePaymentRoutes(
     }
 
     const method = String(body.paymentMethod || 'upi') as PaymentMethodKey;
-    const currency = typeof body.currency === 'string' ? body.currency.toUpperCase() : 'INR';
 
     if (method === 'cod') {
       return jsonError(
@@ -1059,23 +1258,69 @@ export async function handlePaymentRoutes(
       return jsonError('Unsupported payment method selected.', 400, 'UNSUPPORTED_METHOD');
     }
 
-    if (ONLINE_METHODS.has(method) && !config.onlinePaymentsConfigured) {
-      return jsonError(
-        'Online payment gateway setup is pending. Please use Cash on Delivery at checkout or configure live Razorpay, Stripe, or Cashfree keys.',
-        503,
-        'PAYMENT_SETUP_PENDING',
-      );
-    }
-
     if (method === 'bank_transfer' && !areBankTransferDetailsConfigured()) {
       return jsonError(
-        'Direct bank transfer credentials are not configured on this store yet. Use Cash on Delivery or online payment.',
+        'Direct bank transfer / SWIFT credentials are not configured on this store yet. Use an active online payment method or request a Proforma Invoice.',
         503,
         'BANK_TRANSFER_UNAVAILABLE',
       );
     }
 
-    if (!config.enabledMethods[method]) {
+    // Resolve target payment provider strictly server-side
+    const caps = resolveProviderCapabilities(env);
+    let targetProvider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'bank_transfer' | 'sandbox';
+    if (method === 'bank_transfer') {
+      targetProvider = 'bank_transfer';
+    } else if (method === 'paypal') {
+      if (!caps.paypalConfigured) {
+        return jsonError(
+          'PayPal checkout is not configured yet. Please select another payment method.',
+          503,
+          'PAYPAL_NOT_CONFIGURED',
+        );
+      }
+      targetProvider = 'paypal';
+    } else if (method === 'international_card') {
+      if (caps.razorpayInternationalEnabled) {
+        targetProvider = 'razorpay';
+      } else if (caps.stripeActive) {
+        targetProvider = 'stripe';
+      } else if (caps.razorpayConfigured) {
+        // Let resolveServerPaymentCurrency return precise INTERNATIONAL_CURRENCY_NOT_ACTIVATED when foreign currency requested
+        targetProvider = 'razorpay';
+      } else {
+        return jsonError(
+          'International card payments require Razorpay International activation or eligible international gateway credentials.',
+          503,
+          'INTERNATIONAL_PAYMENT_SETUP_PENDING',
+        );
+      }
+    } else {
+      if (!config.onlinePaymentsConfigured || config.activeProvider === 'sandbox') {
+        return jsonError(
+          'Online payment gateway setup is pending. Please use Cash on Delivery at checkout or configure live Razorpay, PayPal, Stripe, or Cashfree keys.',
+          503,
+          'PAYMENT_SETUP_PENDING',
+        );
+      }
+      // Domestic methods (upi/card/netbanking) must never accidentally route to PayPal
+      if (config.activeProvider === 'paypal') {
+        if (caps.razorpayConfigured) targetProvider = 'razorpay';
+        else if (caps.cashfreeConfigured) targetProvider = 'cashfree';
+        else if (caps.stripeActive) targetProvider = 'stripe';
+        else {
+          return jsonError(
+            'Domestic Indian payment gateway is not configured.',
+            503,
+            'PAYMENT_SETUP_PENDING',
+          );
+        }
+      } else {
+        targetProvider = config.activeProvider;
+      }
+    }
+
+    if (method !== 'international_card' && !config.enabledMethods[method]) {
       return jsonError(
         'This payment method is currently disabled by store administration.',
         400,
@@ -1102,6 +1347,12 @@ export async function handlePaymentRoutes(
       typeof customer.countryCode === 'string' && customer.countryCode.trim()
         ? customer.countryCode.trim().toUpperCase().slice(0, 6)
         : 'IN';
+    const customerCountryName =
+      typeof customer.countryName === 'string' && customer.countryName.trim()
+        ? customer.countryName.trim()
+        : countryCode === 'IN'
+        ? 'India'
+        : countryCode;
     const shippingMethod = String(body.shippingMethod || 'domestic_standard');
     const priced = await validateAndPriceOrderItems(env, rawItems, {
       shippingMethod,
@@ -1119,9 +1370,32 @@ export async function handlePaymentRoutes(
     const shippingINR = priced.shippingINR;
     const taxINR = priced.taxINR;
     const totalINR = Math.max(1, priced.totalINR);
-    const amountSubunits = totalINR * 100;
-    const orderNumber = generateOrderNumber();
 
+    // Server-authoritative currency & minor-unit conversion (P1.1 fix: NEVER trust raw client currency blindly or mismatch gateway currency!)
+    const currencyResolution = await resolveServerPaymentCurrency({
+      env,
+      provider: targetProvider,
+      method,
+      customerCountry: customerCountryName,
+      requestedCurrencyRaw: body.currency,
+      totalInrMajor: totalINR,
+    });
+    if (!currencyResolution.ok) {
+      return jsonError(currencyResolution.error, currencyResolution.status, currencyResolution.code);
+    }
+
+    const paymentCurrency = currencyResolution.paymentCurrency;
+    const providerCurrency = currencyResolution.providerCurrency;
+    const providerAmountSubunits = currencyResolution.providerAmountSubunits;
+    const settlementAmountSubunits = currencyResolution.settlementAmountSubunits;
+    const fxQuote = currencyResolution.fxQuote;
+
+    const billingAddress =
+      body.billingAddress && typeof body.billingAddress === 'object' && !Array.isArray(body.billingAddress)
+        ? (body.billingAddress as Record<string, unknown>)
+        : null;
+
+    const orderNumber = generateOrderNumber();
     const guestAccessToken = randomHex(32);
     const guestAccessTokenHash = await sha256Hex(guestAccessToken);
     const verifiedUserId = verifiedCustomer ? verifiedCustomer.id : null;
@@ -1137,10 +1411,26 @@ export async function handlePaymentRoutes(
       status: method === 'bank_transfer' ? 'order_placed' : 'pending_payment',
       fulfillmentStatus: 'pending',
       paymentStatus: 'pending',
-      paymentProvider: method === 'bank_transfer' ? 'bank_transfer' : config.activeProvider,
-      currency,
+      paymentProvider: targetProvider,
+      currency: paymentCurrency,
+      catalogCurrency: 'INR',
+      paymentCurrency,
+      presentmentCurrency: paymentCurrency,
+      presentmentAmountSubunits: providerAmountSubunits,
+      providerCurrency,
+      providerAmountSubunits,
+      baseAmountINR: totalINR,
+      baseAmountSubunits: settlementAmountSubunits,
+      settlementCurrency: 'INR',
+      settlementAmountSubunits,
+      fxRate: fxQuote.rate,
+      fxRateUsed: fxQuote.rate,
+      fxRateSource: fxQuote.source,
+      fxRateTimestamp: fxQuote.timestamp,
+      disputeStatus: 'none',
       items: verifiedItems,
       customer,
+      ...(billingAddress ? { billingAddress } : {}),
       shippingMethod,
       shippingLabel: String(body.shippingLabel || 'Standard Domestic Courier'),
       paymentMethod: method,
@@ -1155,9 +1445,26 @@ export async function handlePaymentRoutes(
       refundedINR: 0,
     };
 
+    const verifiedPricingPayload = {
+      catalogCurrency: 'INR' as const,
+      subtotalINR: computedSubtotalINR,
+      discountINR,
+      shippingINR,
+      taxINR,
+      totalINR,
+      paymentCurrency,
+      providerCurrency,
+      providerAmountSubunits,
+      formattedPayableAmount: formatCurrencyMinorUnits(providerAmountSubunits, providerCurrency),
+      settlementCurrency: 'INR' as const,
+      fxRate: fxQuote.rate,
+      fxRateSource: fxQuote.source,
+      fxRateTimestamp: fxQuote.timestamp,
+    };
+
     try {
-      // Live Razorpay Order Creation (Primary Gateway)
-      if (config.activeProvider === 'razorpay' && method !== 'bank_transfer') {
+      // 1. Live Razorpay Order Creation (Domestic INR + Multi-Currency International when activated)
+      if (targetProvider === 'razorpay') {
         const keyId = env.RAZORPAY_KEY_ID!.trim();
         const keySecret = env.RAZORPAY_KEY_SECRET!.trim();
         const auth = btoa(`${keyId}:${keySecret}`);
@@ -1169,14 +1476,18 @@ export async function handlePaymentRoutes(
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            amount: amountSubunits,
-            currency: 'INR',
+            amount: providerAmountSubunits,
+            currency: providerCurrency,
             receipt: orderNumber,
             notes: {
               order_number: orderNumber,
               customer_name: String(customer.fullName).slice(0, 120),
               customer_email: emailVal.slice(0, 120),
               payment_method_hint: method,
+              catalog_currency: 'INR',
+              payment_currency: paymentCurrency,
+              fx_rate: String(fxQuote.rate),
+              fx_source: fxQuote.source,
             },
           }),
         });
@@ -1202,10 +1513,17 @@ export async function handlePaymentRoutes(
           orderNumber,
           provider: 'razorpay',
           gatewayOrderId: rzpData.id,
-          amountSubunits,
-          currency: 'INR',
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
           status: 'initiated',
-          rawMeta: { method },
+          rawMeta: {
+            method,
+            paymentCurrency,
+            providerCurrency,
+            settlementCurrency: 'INR',
+            fxRate: fxQuote.rate,
+            fxRateSource: fxQuote.source,
+          },
         });
         if (!ledgerRes.ok) {
           await releaseStockReservationForPayment(env, rzpData.id, 'Payment ledger creation failed');
@@ -1220,8 +1538,14 @@ export async function handlePaymentRoutes(
           orderNumber,
           provider: 'razorpay',
           gatewayOrderId: rzpData.id,
-          amountSubunits,
-          currency: 'INR',
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          providerCurrency,
+          catalogCurrency: 'INR',
+          settlementCurrency: 'INR',
+          fxRate: fxQuote.rate,
+          fxRateSource: fxQuote.source,
+          fxRateTimestamp: fxQuote.timestamp,
           method,
           createdAt: Date.now(),
           guestAccessToken,
@@ -1239,26 +1563,108 @@ export async function handlePaymentRoutes(
           orderNumber,
           gatewayOrderId: rzpData.id,
           razorpayKeyId: keyId,
-          amountSubunits,
-          currency: 'INR',
-          verifiedPricing: {
-            subtotalINR: computedSubtotalINR,
-            discountINR,
-            shippingINR,
-            taxINR,
-            totalINR,
-          },
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          verifiedPricing: verifiedPricingPayload,
         });
       }
 
-      // Live Stripe PaymentIntent Creation
-      if (config.activeProvider === 'stripe' && method !== 'bank_transfer') {
+      // 2. Live PayPal Orders v2 Creation (Independent International Provider)
+      if (targetProvider === 'paypal') {
+        const appBase = env.APP_URL?.trim().replace(/\/+$/, '') || 'http://localhost:3000';
+        const idempotencyKey =
+          request.headers.get('idempotency-key')?.trim() || `mkt-pp-${orderNumber}`;
+
+        const ppOrder = await createPayPalOrder({
+          env,
+          orderNumber,
+          currency: providerCurrency,
+          amountSubunits: providerAmountSubunits,
+          returnUrl: `${appBase}/payment?paypal_return=1&order=${encodeURIComponent(orderNumber)}`,
+          cancelUrl: `${appBase}/payment?paypal_cancelled=1&order=${encodeURIComponent(orderNumber)}`,
+          idempotencyKey,
+        });
+
+        if (!ppOrder.ok) {
+          return jsonError(ppOrder.error, 502, 'PAYPAL_CREATE_FAILED');
+        }
+
+        const rsv = await reserveStockForPendingPayment(env, ppOrder.gatewayOrderId, orderNumber, verifiedItems);
+        if (!rsv.ok) {
+          return jsonError(rsv.message, rsv.status, rsv.code);
+        }
+
+        const pendingOrder = { ...draftOrder, gatewayOrderId: ppOrder.gatewayOrderId };
+        const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
+        const ledgerRes = await upsertPaymentLedger(env, {
+          orderId: persisted.orderId,
+          orderNumber,
+          provider: 'paypal',
+          gatewayOrderId: ppOrder.gatewayOrderId,
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          status: 'initiated',
+          rawMeta: {
+            method,
+            paypalStatus: ppOrder.status,
+            fxRate: fxQuote.rate,
+            fxRateSource: fxQuote.source,
+          },
+        });
+        if (!ledgerRes.ok) {
+          await releaseStockReservationForPayment(env, ppOrder.gatewayOrderId, 'Payment ledger creation failed');
+          return jsonError(
+            ledgerRes.error || 'Unable to record payment attempt.',
+            503,
+            'PAYMENT_LEDGER_FAILED',
+          );
+        }
+
+        const saved = await savePendingPaymentSession(env, {
+          orderNumber,
+          provider: 'paypal',
+          gatewayOrderId: ppOrder.gatewayOrderId,
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          providerCurrency,
+          catalogCurrency: 'INR',
+          settlementCurrency: 'INR',
+          fxRate: fxQuote.rate,
+          fxRateSource: fxQuote.source,
+          fxRateTimestamp: fxQuote.timestamp,
+          method: 'paypal',
+          createdAt: Date.now(),
+          guestAccessToken,
+          guestAccessTokenHash,
+          draftOrder: persisted.order,
+        });
+        if (!saved) {
+          await releaseStockReservationForPayment(env, ppOrder.gatewayOrderId, 'Payment session save failed');
+          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+        }
+
+        return jsonResponse({
+          mode: 'live',
+          provider: 'paypal',
+          orderNumber,
+          gatewayOrderId: ppOrder.gatewayOrderId,
+          paypalClientId: env.PAYPAL_CLIENT_ID?.trim() || null,
+          paypalApproveUrl: ppOrder.approveUrl,
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          verifiedPricing: verifiedPricingPayload,
+        });
+      }
+
+      // 3. Live Stripe PaymentIntent Creation (Gated behind STRIPE_INDIA_ELIGIBLE=true)
+      if (targetProvider === 'stripe') {
         const stripeSecret = env.STRIPE_SECRET_KEY!.trim();
         const params = new URLSearchParams({
-          amount: String(amountSubunits),
-          currency: 'inr',
+          amount: String(providerAmountSubunits),
+          currency: providerCurrency.toLowerCase(),
           'automatic_payment_methods[enabled]': 'true',
           'metadata[order_number]': orderNumber,
+          'metadata[payment_currency]': paymentCurrency,
           ...(emailVal ? { receipt_email: emailVal } : {}),
         });
 
@@ -1296,18 +1702,24 @@ export async function handlePaymentRoutes(
           orderNumber,
           provider: 'stripe',
           gatewayOrderId: stripeData.id,
-          amountSubunits,
-          currency: 'INR',
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
           status: 'initiated',
-          rawMeta: { method },
+          rawMeta: { method, fxRate: fxQuote.rate, fxRateSource: fxQuote.source },
         });
 
         const saved = await savePendingPaymentSession(env, {
           orderNumber,
           provider: 'stripe',
           gatewayOrderId: stripeData.id,
-          amountSubunits,
-          currency: 'INR',
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          providerCurrency,
+          catalogCurrency: 'INR',
+          settlementCurrency: 'INR',
+          fxRate: fxQuote.rate,
+          fxRateSource: fxQuote.source,
+          fxRateTimestamp: fxQuote.timestamp,
           method,
           createdAt: Date.now(),
           guestAccessToken,
@@ -1326,20 +1738,14 @@ export async function handlePaymentRoutes(
           gatewayOrderId: stripeData.id,
           clientSecret: stripeData.client_secret,
           stripePublishableKey: env.STRIPE_PUBLISHABLE_KEY?.trim() || null,
-          amountSubunits,
-          currency: 'INR',
-          verifiedPricing: {
-            subtotalINR: computedSubtotalINR,
-            discountINR,
-            shippingINR,
-            taxINR,
-            totalINR,
-          },
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          verifiedPricing: verifiedPricingPayload,
         });
       }
 
-      // Live Cashfree Order Creation
-      if (config.activeProvider === 'cashfree' && method !== 'bank_transfer') {
+      // 4. Live Cashfree Order Creation (Domestic INR Only)
+      if (targetProvider === 'cashfree') {
         const cfId = env.CASHFREE_CLIENT_ID!.trim();
         const cfSecret = env.CASHFREE_CLIENT_SECRET!.trim();
         const cfBase =
@@ -1395,7 +1801,7 @@ export async function handlePaymentRoutes(
           orderNumber,
           provider: 'cashfree',
           gatewayOrderId: orderNumber,
-          amountSubunits,
+          amountSubunits: providerAmountSubunits,
           currency: 'INR',
           status: 'initiated',
           rawMeta: { method },
@@ -1405,8 +1811,14 @@ export async function handlePaymentRoutes(
           orderNumber,
           provider: 'cashfree',
           gatewayOrderId: orderNumber,
-          amountSubunits,
+          amountSubunits: providerAmountSubunits,
           currency: 'INR',
+          providerCurrency: 'INR',
+          catalogCurrency: 'INR',
+          settlementCurrency: 'INR',
+          fxRate: 1,
+          fxRateSource: 'catalog-base',
+          fxRateTimestamp: fxQuote.timestamp,
           method,
           createdAt: Date.now(),
           guestAccessToken,
@@ -1424,27 +1836,27 @@ export async function handlePaymentRoutes(
           orderNumber,
           gatewayOrderId: orderNumber,
           paymentSessionId: cfData.payment_session_id,
-          amountSubunits,
+          amountSubunits: providerAmountSubunits,
           currency: 'INR',
-          verifiedPricing: {
-            subtotalINR: computedSubtotalINR,
-            discountINR,
-            shippingINR,
-            taxINR,
-            totalINR,
-          },
+          verifiedPricing: verifiedPricingPayload,
         });
       }
 
-      // Direct Bank Transfer / Wire Order (paymentStatus stays strictly 'pending')
-      if (method === 'bank_transfer') {
+      // 5. Domestic Bank Transfer / International SWIFT Wire Order (paymentStatus stays strictly 'pending')
+      if (targetProvider === 'bank_transfer') {
         const refId = `bnk_ord_${randomHex(6)}`;
         const saved = await savePendingPaymentSession(env, {
           orderNumber,
           provider: 'sandbox',
           gatewayOrderId: refId,
-          amountSubunits,
-          currency: 'INR',
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          providerCurrency,
+          catalogCurrency: 'INR',
+          settlementCurrency: 'INR',
+          fxRate: fxQuote.rate,
+          fxRateSource: fxQuote.source,
+          fxRateTimestamp: fxQuote.timestamp,
           method: 'bank_transfer',
           createdAt: Date.now(),
           guestAccessToken,
@@ -1457,17 +1869,21 @@ export async function handlePaymentRoutes(
 
         return jsonResponse({
           mode: 'sandbox',
-          provider: 'sandbox',
+          provider: 'bank_transfer',
           orderNumber,
           gatewayOrderId: refId,
-          amountSubunits,
-          currency: 'INR',
-          verifiedPricing: {
-            subtotalINR: computedSubtotalINR,
-            discountINR,
-            shippingINR,
-            taxINR,
-            totalINR,
+          amountSubunits: providerAmountSubunits,
+          currency: providerCurrency,
+          verifiedPricing: verifiedPricingPayload,
+          bankTransferInstructions: {
+            accountHolder: BUSINESS_CONFIG.bankTransferPlaceholders.accountName,
+            bankName: BUSINESS_CONFIG.bankTransferPlaceholders.bankName,
+            accountNumber: BUSINESS_CONFIG.bankTransferPlaceholders.accountNumber,
+            ifscCode: BUSINESS_CONFIG.bankTransferPlaceholders.ifscCode,
+            swiftCode: BUSINESS_CONFIG.bankTransferPlaceholders.swiftCode,
+            paymentReference: orderNumber,
+            expectedCurrency: providerCurrency,
+            expectedAmountFormatted: formatCurrencyMinorUnits(providerAmountSubunits, providerCurrency),
           },
         });
       }
@@ -1638,6 +2054,150 @@ export async function handlePaymentRoutes(
       } catch (err) {
         return jsonError(
           err instanceof Error ? err.message : 'Failed to finalize verified payment.',
+          503,
+          'PAYMENT_FINALIZE_FAILED',
+        );
+      }
+    }
+
+    // PayPal Server-Side Order Capture & Verification
+    if (session.provider === 'paypal') {
+      const idempotencyKey =
+        request.headers.get('idempotency-key')?.trim() || `mkt-pp-cap-${session.gatewayOrderId}`;
+      const capture = await capturePayPalOrder({
+        env,
+        paypalOrderId: session.gatewayOrderId,
+        idempotencyKey,
+      });
+      if (!capture.ok) {
+        return jsonError(capture.error, 502, 'PAYPAL_CAPTURE_FAILED');
+      }
+      if (capture.status !== 'COMPLETED') {
+        await upsertPaymentLedger(env, {
+          orderId: typeof session.draftOrder.id === 'string' ? session.draftOrder.id : null,
+          orderNumber: session.orderNumber,
+          provider: 'paypal',
+          gatewayOrderId: session.gatewayOrderId,
+          gatewayPaymentId: capture.captureId,
+          amountSubunits: session.amountSubunits,
+          currency: session.currency,
+          status: capture.status === 'PENDING' ? 'pending' : 'failed',
+          failureCode: capture.status === 'PENDING' ? null : 'PAYPAL_NOT_COMPLETED',
+          failureReason: `PayPal capture status: ${capture.status}`,
+        });
+        return jsonError(
+          `PayPal capture is not completed yet (status: ${capture.status}).`,
+          400,
+          'PAYPAL_NOT_COMPLETED',
+        );
+      }
+
+      const expectedCurrency = String(session.providerCurrency || session.currency || 'USD').toUpperCase();
+      if (capture.currency !== expectedCurrency) {
+        return jsonError(
+          'Captured PayPal currency does not match order currency.',
+          400,
+          'CURRENCY_MISMATCH',
+        );
+      }
+      if (isSupportedCurrency(capture.currency)) {
+        const capturedSubunits = majorToMinorUnits(Number(capture.amountValue), capture.currency);
+        if (capturedSubunits !== session.amountSubunits) {
+          return jsonError(
+            'Captured PayPal amount does not match order total.',
+            400,
+            'AMOUNT_MISMATCH',
+          );
+        }
+      }
+
+      const finalizedOrder = {
+        ...session.draftOrder,
+        status: 'confirmed_live',
+        paymentStatus: 'paid',
+        fulfillmentStatus: 'confirmed',
+        paymentProvider: 'paypal',
+        gatewayOrderId: session.gatewayOrderId,
+        gatewayPaymentId: capture.captureId,
+        transactionRef: capture.captureId,
+        paymentLabel: `${String(session.draftOrder.paymentLabel)} · PayPal (${capture.captureId})`,
+        updatedAt: new Date().toISOString(),
+      };
+
+      try {
+        const existingInDb = await findOrderByNumber(env, session.orderNumber);
+        const persisted = await ensureOrderPersistedForPayment(
+          env,
+          existingInDb ? { ...existingInDb, ...finalizedOrder } : finalizedOrder,
+          Boolean(existingInDb),
+        );
+
+        const ledger = await upsertPaymentLedger(env, {
+          orderId: persisted.orderId,
+          orderNumber: session.orderNumber,
+          provider: 'paypal',
+          gatewayOrderId: session.gatewayOrderId,
+          gatewayPaymentId: capture.captureId,
+          amountSubunits: session.amountSubunits,
+          currency: expectedCurrency,
+          status: 'captured',
+          rawMeta: { verifiedVia: 'paypal_orders_v2_capture', captureStatus: capture.status },
+        });
+        if (!ledger.ok) {
+          throw new Error(ledger.error || 'Failed to record PayPal payment ledger entry');
+        }
+
+        await commitStockReservationForPayment(env, session.gatewayOrderId);
+        await deletePendingPaymentSession(env, session.gatewayOrderId);
+
+        await recordOrderEvent(env, {
+          orderNumber: session.orderNumber,
+          eventType: 'payment_verified',
+          title: `PayPal payment captured (${capture.captureId})`,
+          details: {
+            provider: 'paypal',
+            captureId: capture.captureId,
+            currency: expectedCurrency,
+            amountSubunits: session.amountSubunits,
+          },
+          actorRole: 'system',
+        });
+
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'payment_verified',
+          entityType: 'payment',
+          entityId: session.orderNumber,
+          changes: {
+            provider: 'paypal',
+            captureId: capture.captureId,
+            currency: expectedCurrency,
+            amountSubunits: session.amountSubunits,
+          },
+        });
+
+        const emailResult = customerEmail
+          ? await sendOrderNotification(env, 'payment_confirmed', customerEmail, {
+              orderNumber: session.orderNumber,
+              customerName,
+              totalINR: verifiedTotalINR,
+              trackingUrl,
+            })
+          : { sent: false };
+
+        return jsonResponse({
+          verified: true,
+          transactionRef: capture.captureId,
+          guestAccessToken: session.guestAccessToken,
+          notificationSent: emailResult.sent,
+          order: {
+            ...stripSensitiveOrderFields(persisted.order),
+            guestAccessToken: session.guestAccessToken,
+          },
+        });
+      } catch (err) {
+        return jsonError(
+          err instanceof Error ? err.message : 'Failed to finalize verified PayPal payment.',
           503,
           'PAYMENT_FINALIZE_FAILED',
         );
@@ -1987,8 +2547,10 @@ export async function handlePaymentRoutes(
           }
 
           const { order: match, persistedInDb } = found;
-          const expectedSubunits = Math.round((Number(match.totalINR) || 0) * 100);
-          const expectedCurrency = String(match.currency || 'INR').toUpperCase();
+          const providerMismatch = await checkWebhookProviderMismatch(env, match, 'razorpay', eventId);
+          if (providerMismatch) return providerMismatch;
+
+          const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
           const reportedAmount = Number(paymentEntity?.amount ?? orderEntity?.amount_paid ?? 0);
           const reportedCurrency = String(
             paymentEntity?.currency ?? orderEntity?.currency ?? '',
@@ -2280,12 +2842,79 @@ export async function handlePaymentRoutes(
                 await recordOrderEvent(env, {
                   orderNumber: String(match.orderNumber),
                   eventType: 'webhook_refund_processed',
-                  title: `Razorpay ${isFull ? 'full' : 'partial'} refund processed (₹${refundINR.toLocaleString('en-IN')})`,
-                  details: { provider: 'razorpay', eventId, refundId, refundINR, nextRefundedINR },
+                  title: `Razorpay ${isFull ? 'full' : 'partial'} refund processed (${formatCurrencyMinorUnits(refundSubunits, isSupportedCurrency(String(refundEntity.currency || match.providerCurrency || 'INR')) ? (String(refundEntity.currency || match.providerCurrency || 'INR').toUpperCase() as SupportedCurrencyCode) : 'INR')})`,
+                  details: { provider: 'razorpay', eventId, refundId, refundSubunits, refundINR, nextRefundedINR },
                   actorRole: 'system',
                 });
               }
             }
+          }
+        } else if (
+          eventType === 'payment.dispute.created' ||
+          eventType === 'payment.dispute.under_review' ||
+          eventType === 'payment.dispute.won' ||
+          eventType === 'payment.dispute.lost' ||
+          eventType === 'payment.dispute.closed'
+        ) {
+          const disputeEntity = (pObj.dispute as Record<string, unknown> | undefined)?.entity as
+            | Record<string, unknown>
+            | undefined;
+          const disputePaymentId = String(disputeEntity?.payment_id || gatewayPaymentId || '').trim();
+          const disputeId = String(disputeEntity?.id || eventId).trim();
+          const found = await findOrderForWebhook(env, gatewayOrderId, orderNumberHint, disputePaymentId);
+          if (found) {
+            const { order: match, persistedInDb } = found;
+            const providerMismatch = await checkWebhookProviderMismatch(env, match, 'razorpay', eventId);
+            if (providerMismatch) return providerMismatch;
+
+            const mappedDisputeStatus: Exclude<DisputeStatusValue, 'none'> =
+              eventType === 'payment.dispute.won'
+                ? 'won'
+                : eventType === 'payment.dispute.lost'
+                ? 'lost'
+                : eventType === 'payment.dispute.closed'
+                ? 'closed'
+                : eventType === 'payment.dispute.under_review'
+                ? 'under_review'
+                : 'open';
+
+            const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
+            const disputeAmount = Number(disputeEntity?.amount ?? expectedSubunits) || expectedSubunits;
+            const disputeCurrency = String(disputeEntity?.currency || expectedCurrency).toUpperCase();
+
+            await recordPaymentDispute(env, {
+              orderId: typeof match.id === 'string' ? match.id : null,
+              orderNumber: String(match.orderNumber),
+              provider: 'razorpay',
+              providerDisputeId: disputeId,
+              gatewayPaymentId: disputePaymentId || null,
+              amountSubunits: disputeAmount,
+              currency: disputeCurrency,
+              reasonCode: disputeEntity?.reason_code ? String(disputeEntity.reason_code) : null,
+              status: mappedDisputeStatus,
+              rawMeta: { eventType, eventId },
+            });
+
+            await ensureOrderPersistedForPayment(
+              env,
+              { ...match, disputeStatus: mappedDisputeStatus, updatedAt: new Date().toISOString() },
+              persistedInDb,
+            );
+
+            await recordOrderEvent(env, {
+              orderNumber: String(match.orderNumber),
+              eventType: `webhook_dispute_${mappedDisputeStatus}`,
+              title: `Razorpay dispute ${mappedDisputeStatus} (${disputeId})`,
+              details: { provider: 'razorpay', disputeId, disputeAmount, disputeCurrency, eventId },
+              actorRole: 'system',
+            });
+            await recordAuditLog(env, {
+              actorRole: 'system',
+              action: `webhook_dispute_${mappedDisputeStatus}`,
+              entityType: 'payment',
+              entityId: String(match.orderNumber),
+              changes: { provider: 'razorpay', disputeId, disputeAmount, disputeCurrency },
+            });
           }
         }
 
@@ -2357,12 +2986,19 @@ export async function handlePaymentRoutes(
           const found = await findOrderForWebhook(env, piId, orderNumberHint, piId);
           if (found) {
             const { order: match, persistedInDb } = found;
-            const expectedSubunits = Math.round((Number(match.totalINR) || 0) * 100);
+            const providerMismatch = await checkWebhookProviderMismatch(env, match, 'stripe', eventId);
+            if (providerMismatch) return providerMismatch;
+
+            const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
             const reportedAmount = Number(piObj?.amount_received ?? piObj?.amount ?? 0);
-            const reportedCurrency = String(piObj?.currency || 'INR').toUpperCase();
+            const reportedCurrency = String(piObj?.currency || expectedCurrency).toUpperCase();
             if (expectedSubunits > 0 && reportedAmount > 0 && reportedAmount !== expectedSubunits) {
               await failWebhookProcessing(env, 'stripe', eventId, 'Stripe amount mismatch');
               return jsonError('Stripe payment amount mismatch.', 400, 'WEBHOOK_AMOUNT_MISMATCH');
+            }
+            if (reportedCurrency && reportedCurrency !== expectedCurrency) {
+              await failWebhookProcessing(env, 'stripe', eventId, 'Stripe currency mismatch');
+              return jsonError('Stripe payment currency mismatch.', 400, 'WEBHOOK_CURRENCY_MISMATCH');
             }
 
             const currentPaymentStatus = String(match.paymentStatus || 'pending');
@@ -2494,6 +3130,9 @@ export async function handlePaymentRoutes(
           const found = await findOrderForWebhook(env, orderIdStr, orderIdStr, cfPaymentId);
           if (found) {
             const { order: match, persistedInDb } = found;
+            const providerMismatch = await checkWebhookProviderMismatch(env, match, 'cashfree', eventId);
+            if (providerMismatch) return providerMismatch;
+
             const currentPaymentStatus = String(match.paymentStatus || 'pending');
             const updated = {
               ...match,
@@ -2573,6 +3212,297 @@ export async function handlePaymentRoutes(
         const diagMessage = err instanceof Error ? err.message : 'Cashfree webhook processing failed';
         console.error('[webhook:cashfree] processing failed:', diagMessage.slice(0, 200));
         await failWebhookProcessing(env, 'cashfree', eventId, diagMessage.slice(0, 300));
+        return jsonError(
+          'Webhook processing failed; event marked for safe retry.',
+          500,
+          'WEBHOOK_PROCESSING_FAILED',
+        );
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // PAYPAL WEBHOOK
+    // -------------------------------------------------------------------------
+    if (provider === 'paypal') {
+      const sigCheck = await verifyPayPalWebhookSignature({
+        env,
+        request,
+        rawBody: rawText,
+      });
+      if (!sigCheck.ok) {
+        return jsonError(sigCheck.error, sigCheck.status, 'INVALID_WEBHOOK_SIGNATURE');
+      }
+
+      const eventType = typeof payload.event_type === 'string' ? payload.event_type.trim() : '';
+      const eventId =
+        typeof payload.id === 'string' && payload.id.trim()
+          ? payload.id.trim()
+          : `pp_${await sha256Hex(rawText)}`;
+
+      const begin = await beginWebhookProcessing(env, 'paypal', eventId, eventType, payload);
+      if (begin.outcome === 'duplicate') {
+        return jsonResponse({ received: true, duplicate: true, eventId });
+      }
+      if (begin.outcome === 'in_progress') {
+        return jsonError('Webhook event is currently being processed.', 409, 'WEBHOOK_IN_PROGRESS');
+      }
+      if (begin.outcome === 'error') {
+        return jsonError('Webhook persistence temporarily unavailable.', 503, 'WEBHOOK_STORE_UNAVAILABLE');
+      }
+
+      try {
+        const resource = (payload.resource || {}) as Record<string, unknown>;
+        const supplementary = (resource.supplementary_data || {}) as Record<string, unknown>;
+        const relatedIds = (supplementary.related_ids || {}) as Record<string, unknown>;
+        const paypalOrderId = String(relatedIds.order_id || resource.order_id || '').trim();
+        const captureId = String(resource.id || '').trim();
+        const orderNumberHint =
+          typeof resource.custom_id === 'string' && resource.custom_id.trim()
+            ? resource.custom_id.trim()
+            : undefined;
+        const amountObj = (resource.amount || {}) as { currency_code?: string; value?: string };
+
+        if (eventType === 'PAYMENT.CAPTURE.COMPLETED') {
+          const found = await findOrderForWebhook(env, paypalOrderId, orderNumberHint, captureId);
+          if (!found) {
+            throw new Error(`Order not found for PayPal capture ${captureId || paypalOrderId}`);
+          }
+          const { order: match, persistedInDb } = found;
+          const providerMismatch = await checkWebhookProviderMismatch(env, match, 'paypal', eventId);
+          if (providerMismatch) return providerMismatch;
+
+          const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
+          const reportedCurrency = String(amountObj.currency_code || '').toUpperCase();
+          const reportedSubunits =
+            reportedCurrency && isSupportedCurrency(reportedCurrency) && amountObj.value
+              ? majorToMinorUnits(Number(amountObj.value), reportedCurrency)
+              : 0;
+
+          if (reportedCurrency && reportedCurrency !== expectedCurrency) {
+            await failWebhookProcessing(
+              env,
+              'paypal',
+              eventId,
+              `PayPal currency mismatch: expected ${expectedCurrency}, got ${reportedCurrency}`,
+            );
+            return jsonError(
+              'PayPal payment currency does not match order currency.',
+              400,
+              'WEBHOOK_CURRENCY_MISMATCH',
+            );
+          }
+
+          if (expectedSubunits > 0 && reportedSubunits !== expectedSubunits) {
+            await failWebhookProcessing(
+              env,
+              'paypal',
+              eventId,
+              `PayPal amount mismatch: expected ${expectedSubunits}, got ${reportedSubunits}`,
+            );
+            return jsonError(
+              'PayPal payment amount does not match order total.',
+              400,
+              'WEBHOOK_AMOUNT_MISMATCH',
+            );
+          }
+
+          const currentPaymentStatus = String(match.paymentStatus || 'pending');
+          const nextPaymentStatus =
+            currentPaymentStatus === 'refunded' || currentPaymentStatus === 'partially_refunded'
+              ? currentPaymentStatus
+              : 'paid';
+
+          const updated = {
+            ...match,
+            status: 'confirmed_live',
+            paymentStatus: nextPaymentStatus,
+            paymentProvider: 'paypal',
+            gatewayOrderId: paypalOrderId || match.gatewayOrderId,
+            gatewayPaymentId: captureId || match.gatewayPaymentId,
+            transactionRef: captureId || match.transactionRef,
+            fulfillmentStatus:
+              match.fulfillmentStatus === 'pending' ? 'confirmed' : match.fulfillmentStatus,
+            updatedAt: new Date().toISOString(),
+          };
+          const persisted = await ensureOrderPersistedForPayment(env, updated, persistedInDb);
+          await upsertPaymentLedger(env, {
+            orderId: persisted.orderId,
+            orderNumber: String(match.orderNumber),
+            provider: 'paypal',
+            gatewayOrderId: paypalOrderId || String(match.gatewayOrderId || ''),
+            gatewayPaymentId: captureId || null,
+            webhookEventId: eventId,
+            amountSubunits: reportedSubunits || expectedSubunits,
+            currency: reportedCurrency || expectedCurrency,
+            status: 'captured',
+            rawMeta: { eventType, eventId },
+          });
+          if (paypalOrderId) {
+            await commitStockReservationForPayment(env, paypalOrderId);
+            await deletePendingPaymentSession(env, paypalOrderId);
+          }
+          await recordOrderEvent(env, {
+            orderNumber: String(match.orderNumber),
+            eventType: 'webhook_payment_captured',
+            title: `PayPal webhook captured (${captureId || paypalOrderId})`,
+            details: { provider: 'paypal', eventId, captureId, currency: reportedCurrency || expectedCurrency },
+            actorRole: 'system',
+          });
+          await recordAuditLog(env, {
+            actorRole: 'system',
+            action: 'webhook_payment_captured',
+            entityType: 'payment',
+            entityId: String(match.orderNumber),
+            changes: { provider: 'paypal', eventId, captureId },
+          });
+        } else if (
+          eventType === 'PAYMENT.CAPTURE.DENIED' ||
+          eventType === 'PAYMENT.CAPTURE.DECLINED'
+        ) {
+          const found = await findOrderForWebhook(env, paypalOrderId, orderNumberHint, captureId);
+          if (found) {
+            const { order: match, persistedInDb } = found;
+            const providerMismatch = await checkWebhookProviderMismatch(env, match, 'paypal', eventId);
+            if (providerMismatch) return providerMismatch;
+
+            const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
+            await upsertPaymentLedger(env, {
+              orderId: typeof match.id === 'string' ? match.id : null,
+              orderNumber: String(match.orderNumber),
+              provider: 'paypal',
+              gatewayOrderId: paypalOrderId || null,
+              gatewayPaymentId: captureId || null,
+              webhookEventId: eventId,
+              amountSubunits: expectedSubunits,
+              currency: expectedCurrency,
+              status: 'failed',
+              failureCode: eventType,
+              failureReason: 'PayPal payment capture was denied or declined',
+              rawMeta: { eventType, eventId },
+            });
+            if (!PAID_OR_REFUNDED_ORDER_STATUSES.has(String(match.paymentStatus || 'pending'))) {
+              await ensureOrderPersistedForPayment(
+                env,
+                { ...match, paymentStatus: 'failed', updatedAt: new Date().toISOString() },
+                persistedInDb,
+              );
+              if (paypalOrderId) {
+                await releaseStockReservationForPayment(env, paypalOrderId, 'PayPal capture denied');
+              }
+            }
+          }
+        } else if (eventType === 'PAYMENT.CAPTURE.REFUNDED') {
+          const found = await findOrderForWebhook(env, paypalOrderId, orderNumberHint, captureId);
+          if (found) {
+            const { order: match, persistedInDb } = found;
+            const providerMismatch = await checkWebhookProviderMismatch(env, match, 'paypal', eventId);
+            if (providerMismatch) return providerMismatch;
+
+            const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
+            const refundCurrency = String(amountObj.currency_code || expectedCurrency).toUpperCase();
+            const refundSubunits =
+              isSupportedCurrency(refundCurrency) && amountObj.value
+                ? majorToMinorUnits(Number(amountObj.value), refundCurrency)
+                : expectedSubunits;
+            const orderTotalINR = Number(match.totalINR) || 0;
+            const ratio = expectedSubunits > 0 ? Math.min(1, refundSubunits / expectedSubunits) : 1;
+            const refundInrEquivalent = Math.round(orderTotalINR * ratio);
+            const nextRefundedINR = Math.min(orderTotalINR, (Number(match.refundedINR) || 0) + refundInrEquivalent);
+            const isFull = nextRefundedINR >= orderTotalINR && orderTotalINR > 0;
+
+            await upsertPaymentLedger(env, {
+              orderId: typeof match.id === 'string' ? match.id : null,
+              orderNumber: String(match.orderNumber),
+              provider: 'paypal',
+              gatewayOrderId: paypalOrderId || String(match.gatewayOrderId || ''),
+              gatewayPaymentId: captureId || String(match.gatewayPaymentId || ''),
+              webhookEventId: eventId,
+              amountSubunits: expectedSubunits,
+              currency: expectedCurrency,
+              status: isFull ? 'fully_refunded' : 'partially_refunded',
+              refundedAmountSubunits: Math.min(expectedSubunits, refundSubunits),
+              refundStatus: isFull ? 'fully_refunded' : 'partially_refunded',
+              rawMeta: { eventType, eventId, refundSubunits, refundCurrency },
+            });
+
+            await ensureOrderPersistedForPayment(
+              env,
+              {
+                ...match,
+                paymentStatus: isFull ? 'refunded' : 'partially_refunded',
+                refundedINR: nextRefundedINR,
+                updatedAt: new Date().toISOString(),
+              },
+              persistedInDb,
+            );
+            await recordOrderEvent(env, {
+              orderNumber: String(match.orderNumber),
+              eventType: 'webhook_refund_processed',
+              title: `PayPal ${isFull ? 'full' : 'partial'} refund processed`,
+              details: { provider: 'paypal', eventId, refundSubunits, refundCurrency },
+              actorRole: 'system',
+            });
+          }
+        } else if (
+          eventType === 'CUSTOMER.DISPUTE.CREATED' ||
+          eventType === 'CUSTOMER.DISPUTE.RESOLVED'
+        ) {
+          const disputeId = String(resource.dispute_id || eventId);
+          const disputedTx = Array.isArray(resource.disputed_transactions)
+            ? (resource.disputed_transactions[0] as Record<string, unknown> | undefined)
+            : undefined;
+          const disputedCaptureId = String(disputedTx?.seller_transaction_id || captureId || '');
+          const disputeOrderHint =
+            typeof disputedTx?.custom === 'string' ? disputedTx.custom : orderNumberHint;
+          const found = await findOrderForWebhook(env, paypalOrderId, disputeOrderHint, disputedCaptureId);
+          if (found) {
+            const { order: match, persistedInDb } = found;
+            const providerMismatch = await checkWebhookProviderMismatch(env, match, 'paypal', eventId);
+            if (providerMismatch) return providerMismatch;
+
+            const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
+            const disputeAmtObj = (resource.dispute_amount || {}) as { currency_code?: string; value?: string };
+            const disputeCurrency = String(disputeAmtObj.currency_code || expectedCurrency).toUpperCase();
+            const disputeSubunits =
+              isSupportedCurrency(disputeCurrency) && disputeAmtObj.value
+                ? majorToMinorUnits(Number(disputeAmtObj.value), disputeCurrency)
+                : expectedSubunits;
+            const nextDisputeStatus: Exclude<DisputeStatusValue, 'none'> =
+              eventType === 'CUSTOMER.DISPUTE.RESOLVED' ? 'closed' : 'open';
+
+            await recordPaymentDispute(env, {
+              orderId: typeof match.id === 'string' ? match.id : null,
+              orderNumber: String(match.orderNumber),
+              provider: 'paypal',
+              providerDisputeId: disputeId,
+              gatewayPaymentId: disputedCaptureId || null,
+              amountSubunits: disputeSubunits,
+              currency: disputeCurrency,
+              reasonCode: resource.reason ? String(resource.reason) : null,
+              status: nextDisputeStatus,
+              rawMeta: { eventType, eventId },
+            });
+            await ensureOrderPersistedForPayment(
+              env,
+              { ...match, disputeStatus: nextDisputeStatus, updatedAt: new Date().toISOString() },
+              persistedInDb,
+            );
+            await recordOrderEvent(env, {
+              orderNumber: String(match.orderNumber),
+              eventType: `webhook_dispute_${nextDisputeStatus}`,
+              title: `PayPal dispute ${nextDisputeStatus} (${disputeId})`,
+              details: { provider: 'paypal', disputeId, disputeSubunits, disputeCurrency, eventId },
+              actorRole: 'system',
+            });
+          }
+        }
+
+        await completeWebhookProcessing(env, 'paypal', eventId);
+        return jsonResponse({ received: true, eventId, eventType });
+      } catch (err) {
+        const diagMessage = err instanceof Error ? err.message : 'PayPal webhook processing failed';
+        console.error('[webhook:paypal] processing failed:', diagMessage.slice(0, 200));
+        await failWebhookProcessing(env, 'paypal', eventId, diagMessage.slice(0, 300));
         return jsonError(
           'Webhook processing failed; event marked for safe retry.',
           500,

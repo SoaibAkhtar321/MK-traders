@@ -55,6 +55,12 @@ export interface AdminAnalyticsPayload {
   }>;
   byStatus: Array<{ status: string; count: number; total_inr: number }>;
   byPaymentMethod: Array<{ method: string; orders_count: number; revenue_inr: number }>;
+  byCurrency?: Array<{
+    currency: string;
+    orders_count: number;
+    gross_subunits: number;
+    revenue_inr: number;
+  }>;
   lowStock: Array<{
     product_id: string;
     name: string;
@@ -163,6 +169,7 @@ export function computeLocalAnalytics(
   const prodMap = new Map<string, { product_name: string; revenue_inr: number; units_sold: number }>();
   const statusMap = new Map<string, { count: number; total_inr: number }>();
   const payMap = new Map<string, { orders_count: number; revenue_inr: number }>();
+  const currencyMap = new Map<string, { orders_count: number; gross_subunits: number; revenue_inr: number }>();
 
   for (const order of inRange) {
     const total = Number(order.totalINR) || 0;
@@ -207,6 +214,26 @@ export function computeLocalAnalytics(
     pm.orders_count += 1;
     pm.revenue_inr += netTotal;
     payMap.set(provider, pm);
+
+    const payCurrency = String(
+      order.providerCurrency ||
+        order.presentmentCurrency ||
+        order.paymentCurrency ||
+        order.currency ||
+        'INR'
+    ).toUpperCase();
+    const rawSubunits =
+      typeof order.providerAmountSubunits === 'number' && order.providerAmountSubunits > 0
+        ? order.providerAmountSubunits
+        : typeof order.presentmentAmountSubunits === 'number' && order.presentmentAmountSubunits > 0
+        ? order.presentmentAmountSubunits
+        : null;
+    const grossSubunits = rawSubunits !== null ? Math.round(rawSubunits) : Math.round(total * 100);
+    const curr = currencyMap.get(payCurrency) || { orders_count: 0, gross_subunits: 0, revenue_inr: 0 };
+    curr.orders_count += 1;
+    curr.gross_subunits += grossSubunits;
+    curr.revenue_inr += netTotal;
+    currencyMap.set(payCurrency, curr);
 
     const items = Array.isArray(order.items) ? (order.items as Record<string, unknown>[]) : [];
     for (const item of items) {
@@ -302,6 +329,14 @@ export function computeLocalAnalytics(
       .sort((a, b) => b.count - a.count),
     byPaymentMethod: Array.from(payMap.entries())
       .map(([method, v]) => ({ method, ...v }))
+      .sort((a, b) => b.revenue_inr - a.revenue_inr),
+    byCurrency: Array.from(currencyMap.entries())
+      .map(([currency, v]) => ({
+        currency,
+        orders_count: v.orders_count,
+        gross_subunits: v.gross_subunits,
+        revenue_inr: Math.round(v.revenue_inr * 100) / 100,
+      }))
       .sort((a, b) => b.revenue_inr - a.revenue_inr),
     lowStock,
   };

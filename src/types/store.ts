@@ -6,7 +6,17 @@ export type CategorySlug =
   | 'copper-brass'
   | 'gate-hardware';
 
-export type CurrencyCode = 'INR' | 'USD' | 'GBP' | 'EUR' | 'AED' | 'SGD';
+export type CurrencyCode =
+  | 'INR'
+  | 'USD'
+  | 'GBP'
+  | 'EUR'
+  | 'AED'
+  | 'SGD'
+  | 'AUD'
+  | 'CAD'
+  | 'JPY'
+  | 'KWD';
 
 export interface RegionOption {
   countryCode: string;
@@ -240,10 +250,24 @@ export type PaymentMethodId =
   | 'card'
   | 'netbanking'
   | 'international_card'
+  | 'paypal'
   | 'bank_transfer';
+
+export interface BillingAddress {
+  fullName: string;
+  addressLine1: string;
+  addressLine2?: string;
+  city: string;
+  state: string;
+  postalCode: string;
+  countryCode: string;
+  countryName: string;
+}
 
 export interface CheckoutDraft {
   customer: CustomerAddress;
+  billingAddress?: BillingAddress | CustomerAddress | null;
+  billingSameAsShipping?: boolean;
   shippingMethod: ShippingMethodId;
   orderNotes: string;
   isGuestOrder?: boolean;
@@ -268,7 +292,14 @@ export type PaymentStatus =
   | 'partially_refunded'
   | 'refunded';
 
-export type PaymentProviderId = 'cod' | 'razorpay' | 'stripe' | 'cashfree' | 'sandbox' | 'bank_transfer';
+export type PaymentProviderId =
+  | 'cod'
+  | 'razorpay'
+  | 'paypal'
+  | 'stripe'
+  | 'cashfree'
+  | 'sandbox'
+  | 'bank_transfer';
 
 export interface PaymentLedgerRecord {
   id: string;
@@ -279,6 +310,13 @@ export interface PaymentLedgerRecord {
   gatewayPaymentId?: string | null;
   amountSubunits: number;
   currency: string;
+  providerCurrency?: string;
+  settlementCurrency?: string;
+  settlementAmountSubunits?: number | null;
+  cardNetwork?: string | null;
+  threeDsStatus?: string | null;
+  reconciliationStatus?: string;
+  disputeStatus?: string;
   status: string;
   attemptNumber: number;
   failureCode?: string | null;
@@ -311,8 +349,22 @@ export interface DemoOrderRecord {
   fulfillmentNotes?: string;
   orderNotes?: string;
   currency: CurrencyCode;
+  catalogCurrency?: CurrencyCode;
+  paymentCurrency?: CurrencyCode;
+  providerCurrency?: CurrencyCode;
+  providerAmountSubunits?: number;
+  settlementCurrency?: CurrencyCode;
+  settlementAmountSubunits?: number;
+  fxRate?: number;
+  fxRateSource?: string;
+  fxRateTimestamp?: string;
+  paymentProofKey?: string | null;
+  paymentProofUploadedAt?: string | null;
+  paymentVerifiedAt?: string | null;
+  disputeStatus?: 'none' | 'open' | 'under_review' | 'won' | 'lost' | 'closed';
   items: CartItem[];
   customer: CustomerAddress;
+  billingAddress?: CustomerAddress | null;
   shippingMethod: ShippingMethodId;
   shippingLabel: string;
   paymentMethod: PaymentMethodId;
@@ -353,19 +405,71 @@ export interface TradeEnquiryRecord {
 
 export interface PaymentGatewayPublicConfig {
   mode: 'live' | 'sandbox';
-  activeProvider: 'razorpay' | 'stripe' | 'cashfree' | 'sandbox';
-  preferredProvider: 'auto' | 'razorpay' | 'stripe' | 'cashfree';
+  activeProvider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'sandbox';
+  preferredProvider: 'auto' | 'razorpay' | 'paypal' | 'stripe' | 'cashfree';
   codEnabled?: boolean;
   codMaxOrderINR?: number;
   onlinePaymentsConfigured?: boolean;
+  internationalOnlinePaymentsConfigured?: boolean;
+  bankTransferConfigured?: boolean;
+  supportedCurrencies?: CurrencyCode[];
+  internationalCurrencies?: CurrencyCode[];
+  fxMetadata?: {
+    source: string;
+    timestamp: string;
+    isLiveFeed: boolean;
+    availableCurrencies: CurrencyCode[];
+  };
+  capabilities?: {
+    domesticIndia: {
+      currency: 'INR';
+      upi: boolean;
+      cards: boolean;
+      netbanking: boolean;
+      cod: boolean;
+      bankTransfer: boolean;
+    };
+    international: {
+      cardsViaRazorpay: boolean;
+      razorpayInternationalCurrencies: CurrencyCode[];
+      enabledCardNetworks: string[];
+      paypal: boolean;
+      paypalCurrencies: CurrencyCode[];
+      stripe: boolean;
+      stripeIndiaEligible: boolean;
+      applePay: boolean;
+      googlePay: boolean;
+      bankTransferSwift: boolean;
+      exportQuotation: boolean;
+    };
+  };
   providers: {
-    razorpay: { configured: boolean; keyId: string | null; webhookConfigured: boolean };
-    stripe: { configured: boolean; publishableKey: string | null; webhookConfigured: boolean };
+    razorpay: {
+      configured: boolean;
+      internationalEnabled?: boolean;
+      supportedCurrencies?: CurrencyCode[];
+      keyId: string | null;
+      webhookConfigured: boolean;
+    };
+    paypal?: {
+      configured: boolean;
+      clientId: string | null;
+      env: 'sandbox' | 'live';
+      supportedCurrencies: CurrencyCode[];
+      webhookConfigured: boolean;
+    };
+    stripe: {
+      configured: boolean;
+      indiaEligible?: boolean;
+      publishableKey: string | null;
+      webhookConfigured: boolean;
+    };
     cashfree: { configured: boolean; env: 'sandbox' | 'production'; webhookConfigured: boolean };
   };
   enabledMethods: Record<PaymentMethodId, boolean>;
   webhookPaths: {
     razorpay: string;
+    paypal?: string;
     stripe: string;
     cashfree: string;
   };
@@ -475,6 +579,12 @@ export interface AdminAnalyticsPayload {
   }>;
   byStatus: Array<{ status: string; count: number; total_inr: number }>;
   byPaymentMethod: Array<{ method: string; orders_count: number; revenue_inr: number }>;
+  byCurrency?: Array<{
+    currency: string;
+    orders_count: number;
+    gross_subunits: number;
+    revenue_inr: number;
+  }>;
   lowStock: Array<{
     product_id: string;
     name: string;
@@ -526,6 +636,9 @@ export interface OrderRefundRecord {
   provider: string;
   gatewayRefundId?: string | null;
   amountINR: number;
+  refundCurrency?: CurrencyCode;
+  refundAmountSubunits?: number;
+  idempotencyKey?: string | null;
   reason: string;
   status: 'pending' | 'processed' | 'failed';
   actorUserId?: string | null;
@@ -545,9 +658,14 @@ export interface PaymentSetupChecklist {
     razorpayKeyId: boolean;
     razorpayKeySecret: boolean;
     razorpayWebhookSecret: boolean;
+    razorpayInternationalEnabled?: boolean;
+    paypalClientId?: boolean;
+    paypalClientSecret?: boolean;
+    paypalWebhookId?: boolean;
     stripePublishableKey: boolean;
     stripeSecretKey: boolean;
     stripeWebhookSecret: boolean;
+    stripeIndiaEligible?: boolean;
     cashfreeClientId: boolean;
     cashfreeClientSecret: boolean;
     cashfreeWebhookSecret: boolean;

@@ -31,10 +31,17 @@ import {
   BUSINESS_CONFIG,
   INDIAN_STATES,
   INTERNATIONAL_COUNTRIES,
+  REGIONS,
   areBankTransferDetailsConfigured,
   isClientDemoPromosEnabled,
 } from '../config/business';
 import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
+import {
+  COUNTRY_SUGGESTED_CURRENCY,
+  formatCurrencyMinorUnits,
+  getCountryAddressRule,
+  validatePostalCodeForCountry,
+} from '../config/currency';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeOrderConfirmationHandoff } from '../lib/handoff';
@@ -44,11 +51,15 @@ import {
   type AuthoritativeOrderQuoteResponse,
 } from '../services/paymentGateway';
 import { paymentSandboxService } from '../services/storeServices';
-import { CustomerAddress, PaymentMethodId, ShippingMethodId } from '../types/store';
+import {
+  BillingAddress,
+  CustomerAddress,
+  PaymentMethodId,
+  ShippingMethodId,
+} from '../types/store';
 
 type CheckoutStep = 1 | 2 | 3;
 
-const INDIA_PIN_REGEX = /^[1-9][0-9]{5}$/;
 const INDIA_MOBILE_REGEX = /^[6-9][0-9]{9}$/;
 
 function normalizeMobileDigits(raw: string): string {
@@ -80,6 +91,7 @@ export function CheckoutPage() {
     applyPromoCode,
     removePromoCode,
     region,
+    setRegionByCurrency,
     account,
     savedAddresses,
     addSavedAddress,
@@ -140,6 +152,23 @@ export function CheckoutPage() {
   });
 
   const isIndia = customer.countryCode === 'IN';
+  const addressRule = getCountryAddressRule(customer.countryCode);
+  const [billingSameAsShipping, setBillingSameAsShipping] = useState(
+    !checkoutDraft?.billingAddress,
+  );
+  const [billingAddress, setBillingAddress] = useState<BillingAddress>(
+    () =>
+      checkoutDraft?.billingAddress || {
+        fullName: '',
+        addressLine1: '',
+        addressLine2: '',
+        city: '',
+        state: '',
+        postalCode: '',
+        countryCode: customer.countryCode,
+        countryName: customer.countryName,
+      },
+  );
   const [shippingMethod, setShippingMethod] = useState<ShippingMethodId>(
     checkoutDraft?.shippingMethod || (isIndia ? 'domestic_standard' : 'international_quote'),
   );
@@ -194,6 +223,7 @@ export function CheckoutPage() {
       })),
       shippingMethod: isIndia ? shippingMethod : 'international_quote',
       countryCode: customer.countryCode,
+      currency: isIndia ? 'INR' : region.currency,
       promoCode,
     }).then((res) => {
       if (cancelled) return;
@@ -206,14 +236,25 @@ export function CheckoutPage() {
       setQuote(res.data);
       // Sync default payment method with genuinely configured backend availability
       if (customer.countryCode !== 'IN') {
-        setSelectedPaymentMethod('bank_transfer');
+        const intlOnlineActive = Boolean(
+          res.data.paymentAvailability.internationalOnlinePaymentsConfigured,
+        );
+        setSelectedPaymentMethod((prev) =>
+          (prev === 'international_card' || prev === 'paypal') && intlOnlineActive
+            ? prev
+            : intlOnlineActive
+            ? res.data.paymentAvailability.capabilities?.international.cardsViaRazorpay
+              ? 'international_card'
+              : 'paypal'
+            : 'bank_transfer',
+        );
       } else if (res.data.paymentAvailability.codAvailableForOrder) {
         setSelectedPaymentMethod((prev) =>
           prev === 'upi' || prev === 'card' || prev === 'netbanking'
             ? res.data.paymentAvailability.onlinePaymentsConfigured
               ? prev
               : 'cod'
-            : prev === 'bank_transfer'
+            : prev === 'bank_transfer' || prev === 'international_card' || prev === 'paypal'
             ? 'cod'
             : prev,
         );
@@ -229,7 +270,7 @@ export function CheckoutPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeItems, itemsFingerprint, isIndia, shippingMethod, customer.countryCode, promoCode]);
+  }, [activeItems, itemsFingerprint, isIndia, shippingMethod, customer.countryCode, region.currency, promoCode]);
 
   if (!isDirectBuyNow && hasUnavailableCartItems) {
     return (
@@ -341,20 +382,39 @@ export function CheckoutPage() {
   const validateStep2 = (): boolean => {
     const nextErrors: Record<string, string> = {};
     const pin = customer.postalCode.trim();
-    if (isIndia) {
-      if (!INDIA_PIN_REGEX.test(pin)) {
-        nextErrors.postalCode = 'Enter a valid 6-digit Indian PIN code.';
-      }
-    } else if (pin.length < 3) {
-      nextErrors.postalCode = 'Postal code is required.';
+    const postalCheck = validatePostalCodeForCountry(pin, customer.countryCode);
+    if (!postalCheck.valid) {
+      nextErrors.postalCode = postalCheck.error || 'Please enter a valid postal code.';
     }
-    if (!customer.state.trim()) nextErrors.state = isIndia ? 'Please select your state.' : 'State or province is required.';
+    if (!customer.state.trim()) {
+      nextErrors.state = isIndia
+        ? 'Please select your state.'
+        : `${addressRule.stateLabel} is required.`;
+    }
     if (customer.city.trim().length < 2) nextErrors.city = 'City or town is required.';
     if (!(customer.houseBuilding || '').trim()) {
       nextErrors.houseBuilding = 'House, flat, or building number is required.';
     }
     if (!(customer.streetArea || '').trim()) {
       nextErrors.streetArea = 'Street, locality, or area is required.';
+    }
+    if (!billingSameAsShipping) {
+      if (billingAddress.fullName.trim().length < 2) {
+        nextErrors.billingFullName = 'Billing recipient name is required.';
+      }
+      if (billingAddress.addressLine1.trim().length < 3) {
+        nextErrors.billingAddressLine1 = 'Billing street address is required.';
+      }
+      if (billingAddress.city.trim().length < 2) {
+        nextErrors.billingCity = 'Billing city is required.';
+      }
+      const billingPostal = validatePostalCodeForCountry(
+        billingAddress.postalCode,
+        billingAddress.countryCode,
+      );
+      if (!billingPostal.valid) {
+        nextErrors.billingPostalCode = billingPostal.error || 'Invalid billing postal code.';
+      }
     }
     setErrors(nextErrors);
     return Object.keys(nextErrors).length === 0;
@@ -430,12 +490,25 @@ export function CheckoutPage() {
   const paymentAvailability = quote?.paymentAvailability;
   const codAvailable = Boolean(paymentAvailability?.codAvailableForOrder);
   const onlineConfigured = Boolean(paymentAvailability?.onlinePaymentsConfigured);
+  const internationalOnlineConfigured = Boolean(
+    paymentAvailability?.internationalOnlinePaymentsConfigured,
+  );
+  const intlCaps = paymentAvailability?.capabilities?.international;
+  const suggestedCurrency = COUNTRY_SUGGESTED_CURRENCY[customer.countryCode] || null;
+  const showCurrencySuggestion =
+    Boolean(suggestedCurrency) &&
+    suggestedCurrency !== region.currency &&
+    REGIONS.some((r) => r.currency === suggestedCurrency);
+
   const canPlaceDirectOrder =
     !quoteLoading &&
     !quoteError &&
     Boolean(quote) &&
     ((isIndia && selectedPaymentMethod === 'cod' && codAvailable) ||
       (!isIndia && selectedPaymentMethod === 'bank_transfer') ||
+      (!isIndia &&
+        (selectedPaymentMethod === 'international_card' || selectedPaymentMethod === 'paypal') &&
+        internationalOnlineConfigured) ||
       (isIndia && selectedPaymentMethod === 'upi' && onlineConfigured));
 
   const handlePlaceOrder = async () => {
@@ -454,12 +527,19 @@ export function CheckoutPage() {
       addressLine1: [customer.houseBuilding, customer.streetArea].filter(Boolean).join(', '),
       addressLine2: customer.streetArea || '',
     };
+    const resolvedBilling: BillingAddress | null = billingSameAsShipping ? null : billingAddress;
 
     // If a live online gateway IS configured and customer chose online payment, hand off to /payment
-    if (isIndia && selectedPaymentMethod === 'upi' && onlineConfigured) {
+    if (
+      (isIndia && selectedPaymentMethod === 'upi' && onlineConfigured) ||
+      (!isIndia &&
+        (selectedPaymentMethod === 'international_card' || selectedPaymentMethod === 'paypal') &&
+        internationalOnlineConfigured)
+    ) {
       setCheckoutDraft({
         customer: normalizedCustomer,
-        shippingMethod,
+        billingAddress: resolvedBilling,
+        shippingMethod: isIndia ? shippingMethod : 'international_quote',
         orderNotes,
         isGuestOrder: !isAuthenticated,
       });
@@ -491,7 +571,8 @@ export function CheckoutPage() {
           selectedColor: i.selectedColor,
         })),
         customer: normalizedCustomer,
-        currency: region.currency,
+        billingAddress: resolvedBilling,
+        currency: isIndia ? 'INR' : region.currency,
         shippingMethod: isIndia ? shippingMethod : 'international_quote',
         paymentMethod: isIndia ? 'cod' : 'bank_transfer',
         promoCode: promoCode || null,
@@ -553,8 +634,12 @@ export function CheckoutPage() {
       ? 'Review Order'
       : isSubmitting
       ? 'Placing Order...'
+      : !isIndia &&
+        (selectedPaymentMethod === 'international_card' || selectedPaymentMethod === 'paypal') &&
+        internationalOnlineConfigured
+      ? 'Continue to International Payment'
       : !isIndia
-      ? 'Submit Export Quote Order'
+      ? 'Submit Export Quote / Wire Order'
       : selectedPaymentMethod === 'upi' && onlineConfigured
       ? 'Continue to Live Payment'
       : codAvailable
@@ -870,11 +955,27 @@ export function CheckoutPage() {
                   </select>
                 </div>
 
+                {showCurrencySuggestion && suggestedCurrency && (
+                  <div className="p-3.5 rounded-xl bg-[#EDF5F0] border border-[#C6E2CE] flex flex-wrap items-center justify-between gap-2.5 text-xs text-[#173F32]">
+                    <span>
+                      Shipping to <strong>{customer.countryName}</strong>? You can switch display &amp; checkout currency to{' '}
+                      <strong>{suggestedCurrency}</strong> (optional — never forced).
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRegionByCurrency(suggestedCurrency)}
+                      className="px-3 py-1.5 rounded-lg bg-[#173F32] text-white text-[11px] font-semibold hover:bg-[#102B24] cursor-pointer shrink-0"
+                    >
+                      Switch to {suggestedCurrency}
+                    </button>
+                  </div>
+                )}
+
                 {/* PIN Code, State, City row first for fast Indian mobile checkout */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
                     <label htmlFor="chk-pin" className="block text-xs font-semibold text-[#252821] mb-1.5">
-                      {isIndia ? 'PIN Code *' : 'Postal Code *'}
+                      {addressRule.postalLabel} {addressRule.postalRequired ? '*' : '(Optional)'}
                     </label>
                     <input
                       id="chk-pin"
@@ -889,7 +990,7 @@ export function CheckoutPage() {
                           isIndia ? e.target.value.replace(/\D/g, '').slice(0, 6) : e.target.value,
                         )
                       }
-                      placeholder={isIndia ? '400001' : 'Postal code'}
+                      placeholder={addressRule.postalPlaceholder}
                       className={`w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border text-sm text-[#141914] focus:bg-white focus:outline-none ${
                         errors.postalCode ? 'border-[#9E2A2B]' : 'border-[#D4CBB8] focus:border-[#173F32]'
                       }`}
@@ -909,7 +1010,7 @@ export function CheckoutPage() {
                       autoComplete="address-level2"
                       value={customer.city}
                       onChange={(e) => updateField('city', e.target.value)}
-                      placeholder="e.g., Mumbai"
+                      placeholder={isIndia ? 'e.g., Mumbai' : 'City or town'}
                       className={`w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border text-sm text-[#141914] focus:bg-white focus:outline-none ${
                         errors.city ? 'border-[#9E2A2B]' : 'border-[#D4CBB8] focus:border-[#173F32]'
                       }`}
@@ -919,7 +1020,7 @@ export function CheckoutPage() {
 
                   <div>
                     <label htmlFor="chk-state" className="block text-xs font-semibold text-[#252821] mb-1.5">
-                      {isIndia ? 'State *' : 'State / Province *'}
+                      {addressRule.stateLabel} *
                     </label>
                     {isIndia ? (
                       <select
@@ -942,7 +1043,7 @@ export function CheckoutPage() {
                         type="text"
                         value={customer.state}
                         onChange={(e) => updateField('state', e.target.value)}
-                        placeholder="State or Province"
+                        placeholder={addressRule.stateLabel}
                         className={`w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border text-sm text-[#141914] focus:bg-white focus:outline-none ${
                           errors.state ? 'border-[#9E2A2B]' : 'border-[#D4CBB8] focus:border-[#173F32]'
                         }`}
@@ -1019,6 +1120,143 @@ export function CheckoutPage() {
                       className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB8] text-sm focus:bg-white focus:border-[#173F32] focus:outline-none"
                     />
                   </div>
+                </div>
+
+                {/* Optional Separate Billing Address */}
+                <div className="pt-2 border-t border-[#EAE2D3] space-y-3">
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#252821] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={billingSameAsShipping}
+                      onChange={(e) => setBillingSameAsShipping(e.target.checked)}
+                      className="accent-[#173F32]"
+                    />
+                    <span>Billing address is the same as delivery address</span>
+                  </label>
+
+                  {!billingSameAsShipping && (
+                    <div className="p-4 rounded-xl bg-[#FAF8F3] border border-[#DED6C6] space-y-3">
+                      <p className="text-xs font-bold uppercase tracking-wider text-[#252821]">
+                        Billing Address
+                      </p>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label htmlFor="chk-bill-name" className="block text-xs font-semibold text-[#252821] mb-1">
+                            Billing Full Name / Company *
+                          </label>
+                          <input
+                            id="chk-bill-name"
+                            type="text"
+                            value={billingAddress.fullName}
+                            onChange={(e) =>
+                              setBillingAddress((prev) => ({ ...prev, fullName: e.target.value }))
+                            }
+                            className="w-full h-10 px-3 rounded-lg bg-white border border-[#D4CBB8] text-sm focus:border-[#173F32] focus:outline-none"
+                          />
+                          {errors.billingFullName && (
+                            <p className="text-xs text-[#9E2A2B] mt-1">{errors.billingFullName}</p>
+                          )}
+                        </div>
+                        <div>
+                          <label htmlFor="chk-bill-country" className="block text-xs font-semibold text-[#252821] mb-1">
+                            Billing Country *
+                          </label>
+                          <select
+                            id="chk-bill-country"
+                            value={billingAddress.countryCode}
+                            onChange={(e) => {
+                              const code = e.target.value;
+                              const name =
+                                code === 'IN'
+                                  ? 'India'
+                                  : INTERNATIONAL_COUNTRIES.find((c) => c.code === code)?.name ||
+                                    'International';
+                              setBillingAddress((prev) => ({
+                                ...prev,
+                                countryCode: code,
+                                countryName: name,
+                              }));
+                            }}
+                            className="w-full h-10 px-3 rounded-lg bg-white border border-[#D4CBB8] text-sm focus:border-[#173F32] focus:outline-none"
+                          >
+                            <option value="IN">India</option>
+                            {INTERNATIONAL_COUNTRIES.map((c) => (
+                              <option key={c.code} value={c.code}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <label htmlFor="chk-bill-line1" className="block text-xs font-semibold text-[#252821] mb-1">
+                          Billing Street Address *
+                        </label>
+                        <input
+                          id="chk-bill-line1"
+                          type="text"
+                          value={billingAddress.addressLine1}
+                          onChange={(e) =>
+                            setBillingAddress((prev) => ({ ...prev, addressLine1: e.target.value }))
+                          }
+                          className="w-full h-10 px-3 rounded-lg bg-white border border-[#D4CBB8] text-sm focus:border-[#173F32] focus:outline-none"
+                        />
+                        {errors.billingAddressLine1 && (
+                          <p className="text-xs text-[#9E2A2B] mt-1">{errors.billingAddressLine1}</p>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label htmlFor="chk-bill-city" className="block text-xs font-semibold text-[#252821] mb-1">
+                            City *
+                          </label>
+                          <input
+                            id="chk-bill-city"
+                            type="text"
+                            value={billingAddress.city}
+                            onChange={(e) =>
+                              setBillingAddress((prev) => ({ ...prev, city: e.target.value }))
+                            }
+                            className="w-full h-10 px-3 rounded-lg bg-white border border-[#D4CBB8] text-sm focus:border-[#173F32] focus:outline-none"
+                          />
+                          {errors.billingCity && (
+                            <p className="text-xs text-[#9E2A2B] mt-1">{errors.billingCity}</p>
+                          )}
+                        </div>
+                        <div>
+                          <label htmlFor="chk-bill-state" className="block text-xs font-semibold text-[#252821] mb-1">
+                            State / Province
+                          </label>
+                          <input
+                            id="chk-bill-state"
+                            type="text"
+                            value={billingAddress.state}
+                            onChange={(e) =>
+                              setBillingAddress((prev) => ({ ...prev, state: e.target.value }))
+                            }
+                            className="w-full h-10 px-3 rounded-lg bg-white border border-[#D4CBB8] text-sm focus:border-[#173F32] focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="chk-bill-pin" className="block text-xs font-semibold text-[#252821] mb-1">
+                            Postal Code
+                          </label>
+                          <input
+                            id="chk-bill-pin"
+                            type="text"
+                            value={billingAddress.postalCode}
+                            onChange={(e) =>
+                              setBillingAddress((prev) => ({ ...prev, postalCode: e.target.value }))
+                            }
+                            className="w-full h-10 px-3 rounded-lg bg-white border border-[#D4CBB8] text-sm focus:border-[#173F32] focus:outline-none"
+                          />
+                          {errors.billingPostalCode && (
+                            <p className="text-xs text-[#9E2A2B] mt-1">{errors.billingPostalCode}</p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <label className="inline-flex items-center gap-2 text-xs text-[#252821] cursor-pointer pt-1">
@@ -1270,16 +1508,80 @@ export function CheckoutPage() {
                       )}
                     </div>
                   ) : (
-                    <div className="p-4 rounded-xl border border-[#173F32] bg-white flex items-start gap-3">
-                      <Building2 className="w-4 h-4 text-[#173F32] shrink-0 mt-0.5" />
-                      <div>
-                        <p className="text-sm font-semibold text-[#141914]">
-                          Export Proforma Invoice / Wire Transfer (Payment Pending)
-                        </p>
-                        <p className="text-xs text-[#4A5248] mt-1">
-                          Your international order will be recorded with payment status Pending until MK Traders issues your confirmed export freight quote and proforma invoice.
-                        </p>
-                      </div>
+                    <div className="space-y-2.5">
+                      {/* International Online Payment (Razorpay International Cards / PayPal — capability-gated) */}
+                      {internationalOnlineConfigured && (
+                        <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-[#DED6C6] bg-[#FAF8F3] cursor-pointer has-[:checked]:border-[#173F32] has-[:checked]:bg-white">
+                          <div className="flex items-start gap-3">
+                            <input
+                              type="radio"
+                              name="payment-method"
+                              checked={
+                                selectedPaymentMethod === 'international_card' ||
+                                selectedPaymentMethod === 'paypal'
+                              }
+                              onChange={() =>
+                                setSelectedPaymentMethod(
+                                  intlCaps?.cardsViaRazorpay ? 'international_card' : 'paypal',
+                                )
+                              }
+                              className="mt-1 accent-[#173F32]"
+                            />
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <CreditCard className="w-4 h-4 text-[#173F32]" />
+                                <span className="text-sm font-semibold text-[#141914]">
+                                  International Online Checkout (
+                                  {[
+                                    intlCaps?.cardsViaRazorpay ? 'International Cards' : null,
+                                    intlCaps?.paypal ? 'PayPal' : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' / ')}
+                                  )
+                                </span>
+                                <span className="px-2 py-0.5 rounded bg-[#EFF7F1] border border-[#C6E2CE] text-[#173F32] text-[10.5px] font-bold">
+                                  {region.currency}
+                                </span>
+                              </div>
+                              <p className="text-xs text-[#4A5248] mt-1">
+                                Pay securely in {region.currency} with 3D Secure 2 (3DS2) verification. Server locks your final currency and amount on the next screen.
+                              </p>
+                            </div>
+                          </div>
+                        </label>
+                      )}
+
+                      {/* Export Proforma Invoice / SWIFT Wire Transfer (Always available for international buyers) */}
+                      <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-[#DED6C6] bg-[#FAF8F3] cursor-pointer has-[:checked]:border-[#173F32] has-[:checked]:bg-white">
+                        <div className="flex items-start gap-3">
+                          <input
+                            type="radio"
+                            name="payment-method"
+                            checked={selectedPaymentMethod === 'bank_transfer'}
+                            onChange={() => setSelectedPaymentMethod('bank_transfer')}
+                            className="mt-1 accent-[#173F32]"
+                          />
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Building2 className="w-4 h-4 text-[#173F32]" />
+                              <span className="text-sm font-semibold text-[#141914]">
+                                Export Proforma Invoice / SWIFT Wire Transfer
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-[#FAF4E8] border border-[#E5D4B3] text-[#7A591C] text-[10.5px] font-bold">
+                                Manual Verification
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#4A5248] mt-1">
+                              Your international order is logged with payment status Pending until MK Traders issues your confirmed export freight quote and verifies SWIFT wire settlement.
+                            </p>
+                          </div>
+                        </div>
+                      </label>
+
+                      <p className="text-[11px] text-[#4A5248] px-1 leading-relaxed">
+                        Cash on Delivery, UPI, and Indian Net Banking are only available for domestic India orders. Destination customs duties, import VAT/GST, and card-issuer FX charges are borne by the buyer unless stated on a confirmed proforma invoice.
+                      </p>
                     </div>
                   )}
                 </div>
@@ -1488,8 +1790,30 @@ export function CheckoutPage() {
 
               <div className="pt-3 border-t border-[#DED6C6] flex justify-between items-baseline">
                 <dt className="font-bold text-[#141914]">Total Payable</dt>
-                <dd className="text-xl sm:text-2xl font-bold text-[#141914] tabular-nums">
-                  {quoteLoading ? 'Verifying...' : formatPrice(displayTotalINR)}
+                <dd className="text-right">
+                  <span className="block text-xl sm:text-2xl font-bold text-[#141914] tabular-nums">
+                    {quoteLoading
+                      ? 'Verifying...'
+                      : !isIndia &&
+                        quote?.pricing.presentmentCurrency &&
+                        quote.pricing.presentmentCurrency !== 'INR' &&
+                        typeof quote.pricing.presentmentTotalSubunits === 'number'
+                      ? formatCurrencyMinorUnits(
+                          quote.pricing.presentmentTotalSubunits,
+                          quote.pricing.presentmentCurrency,
+                        )
+                      : formatPrice(displayTotalINR)}
+                  </span>
+                  {!isIndia &&
+                    quote?.pricing.presentmentCurrency &&
+                    quote.pricing.presentmentCurrency !== 'INR' && (
+                      <span className="block text-[11px] text-[#4A5248] mt-0.5">
+                        Base INR {displayTotalINR.toLocaleString('en-IN')} ·{' '}
+                        {quote.pricing.isIndicative
+                          ? 'Indicative rate (locked at payment)'
+                          : `Server FX (${quote.pricing.fxRateSource || 'live'})`}
+                      </span>
+                    )}
                 </dd>
               </div>
             </dl>
@@ -1499,7 +1823,7 @@ export function CheckoutPage() {
               <span>
                 {quoteLoading
                   ? 'Recalculating authoritative order totals on server...'
-                  : 'All prices, taxes, and stock are verified on the server before order confirmation.'}
+                  : 'All prices, taxes, FX conversions, and stock are verified on the server before order confirmation.'}
               </span>
             </div>
           </aside>

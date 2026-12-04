@@ -3,10 +3,18 @@ import {
   areBankTransferDetailsConfigured,
   isDemoPromosEnabled,
 } from '../../src/config/business';
+import {
+  convertInrMajorToCurrencyMinor,
+  formatCurrencyMinorUnits,
+  isSupportedCurrency,
+  majorToMinorUnits,
+  type SupportedCurrencyCode,
+} from '../../src/config/currency';
 import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
 import type { Product, ProductVariant } from '../../src/types/store';
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
 import { assertProductionPersistence, isProductionEnv } from '../lib/env';
+import { resolveFxRateForCurrency } from '../lib/fxRates';
 import {
   buildPaginationMeta,
   isValidEmail,
@@ -16,6 +24,7 @@ import {
   parseJsonBody,
   parsePaginationParams,
 } from '../lib/http';
+import { refundPayPalCapture } from '../lib/paymentProviders';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
   inspectSupabaseError,
@@ -579,10 +588,7 @@ export async function validateAndPriceOrderItems(
         ? item.selectedColor.trim().slice(0, 40)
         : undefined;
 
-    const rawAttrs =
-      item.attributesSnapshot && typeof item.attributesSnapshot === 'object'
-        ? (item.attributesSnapshot as Record<string, unknown>)
-        : {};
+    // Build attributesSnapshot strictly from server-authoritative catalog & variant data (never spread untrusted client attributes)
     const productCategoryAttrs =
       (catalogProduct as unknown as { categoryAttributes?: Record<string, unknown> })
         .categoryAttributes || {};
@@ -591,7 +597,6 @@ export async function validateAndPriceOrderItems(
     const attributesSnapshot: Record<string, unknown> = {
       ...productCategoryAttrs,
       ...variantAttrs,
-      ...rawAttrs,
       categorySlug: catalogProduct.category,
       weightOrSize: catalogVariant.weightOrSize || undefined,
       sellingUnit: catalogVariant.sellingUnit,
@@ -1568,6 +1573,27 @@ export async function handleOrderRoutes(
       return jsonError(priced.message, priced.status, priced.code);
     }
 
+    const requestedCurrencyRaw = body.currency;
+    let presentmentCurrency: SupportedCurrencyCode = 'INR';
+    if (requestedCurrencyRaw !== undefined && requestedCurrencyRaw !== null && requestedCurrencyRaw !== '') {
+      if (typeof requestedCurrencyRaw !== 'string' || !isSupportedCurrency(requestedCurrencyRaw)) {
+        return jsonError(
+          `Unsupported quote currency "${String(requestedCurrencyRaw)}".`,
+          400,
+          'UNSUPPORTED_CURRENCY',
+        );
+      }
+      presentmentCurrency = requestedCurrencyRaw.trim().toUpperCase() as SupportedCurrencyCode;
+    }
+
+    const fxLookup = await resolveFxRateForCurrency(env, presentmentCurrency, { isIndicative: true });
+    const presentmentTotalSubunits = fxLookup.ok
+      ? presentmentCurrency === 'INR'
+        ? majorToMinorUnits(priced.totalINR, 'INR')
+        : convertInrMajorToCurrencyMinor(priced.totalINR, presentmentCurrency, fxLookup.quote.rate)
+      : majorToMinorUnits(priced.totalINR, 'INR');
+    const effectivePresentmentCurrency: SupportedCurrencyCode = fxLookup.ok ? presentmentCurrency : 'INR';
+
     const gatewayConfig = detectGatewayConfig(env);
     const codEnabled = isCodEnabled(env);
     const codMaxOrderINR = BUSINESS_CONFIG.paymentSettings.codMaxOrderINR;
@@ -1590,6 +1616,7 @@ export async function handleOrderRoutes(
       ok: true,
       items: priced.items,
       pricing: {
+        catalogCurrency: 'INR',
         subtotalINR: priced.subtotalINR,
         volumeSavingsINR: priced.volumeSavingsINR,
         discountINR: priced.discountINR,
@@ -1600,16 +1627,30 @@ export async function handleOrderRoutes(
         taxRatePercent: priced.taxRatePercent,
         taxINR: priced.taxINR,
         totalINR: priced.totalINR,
+        presentmentCurrency: effectivePresentmentCurrency,
+        presentmentTotalSubunits,
+        formattedPayableAmount: formatCurrencyMinorUnits(
+          presentmentTotalSubunits,
+          effectivePresentmentCurrency,
+        ),
+        fxRate: fxLookup.ok ? fxLookup.quote.rate : 1,
+        fxRateSource: fxLookup.ok ? fxLookup.quote.source : 'catalog-base',
+        fxRateTimestamp: fxLookup.ok ? fxLookup.quote.timestamp : new Date().toISOString(),
+        isIndicative: effectivePresentmentCurrency !== 'INR',
+        fxUnavailableReason: fxLookup.ok ? null : fxLookup.error,
       },
       paymentAvailability: {
+        isDomesticIndia: isIndia,
         codEnabled,
         codAvailableForOrder,
         codUnavailableReason,
         codMaxOrderINR,
         onlinePaymentsConfigured: gatewayConfig.onlinePaymentsConfigured,
+        internationalOnlinePaymentsConfigured: gatewayConfig.internationalOnlinePaymentsConfigured,
         activeOnlineProvider: gatewayConfig.onlinePaymentsConfigured
           ? gatewayConfig.activeProvider
           : null,
+        capabilities: gatewayConfig.capabilities,
       },
     });
   }
@@ -1835,10 +1876,40 @@ export async function handleOrderRoutes(
     const guestAccessTokenHash = await sha256Hex(guestAccessToken);
     const now = new Date().toISOString();
 
-    const currency =
-      typeof body.currency === 'string' && ['INR', 'USD', 'GBP', 'EUR', 'AED'].includes(body.currency)
-        ? body.currency
-        : 'INR';
+    const rawReqCurrency =
+      typeof body.currency === 'string' ? body.currency.trim().toUpperCase() : 'INR';
+    const presentmentCurrency: SupportedCurrencyCode = isIndia
+      ? 'INR'
+      : isSupportedCurrency(rawReqCurrency)
+      ? rawReqCurrency
+      : 'INR';
+    const baseAmountSubunits = majorToMinorUnits(priced.totalINR, 'INR');
+    let presentmentAmountSubunits = baseAmountSubunits;
+    let fxRateUsed = 1;
+    let fxRateSource = 'base-inr';
+    let fxRateTimestamp = now;
+
+    if (presentmentCurrency !== 'INR') {
+      const fx = await resolveFxRateForCurrency(env, presentmentCurrency);
+      if (fx.ok) {
+        fxRateUsed = fx.quote.rate;
+        fxRateSource = fx.quote.source;
+        fxRateTimestamp = fx.quote.timestamp;
+        presentmentAmountSubunits = convertInrMajorToCurrencyMinor(
+          priced.totalINR,
+          presentmentCurrency,
+          fx.quote.rate,
+        );
+      } else {
+        return jsonError(fx.error, 503, fx.code);
+      }
+    }
+
+    const currency = presentmentCurrency;
+    const billingAddress =
+      body.billingAddress && typeof body.billingAddress === 'object'
+        ? (body.billingAddress as Record<string, unknown>)
+        : null;
     const orderNotes =
       typeof body.orderNotes === 'string' ? body.orderNotes.trim().slice(0, 600) : '';
     const verifiedUserId = verifiedCustomer ? verifiedCustomer.id : null;
@@ -1858,6 +1929,19 @@ export async function handleOrderRoutes(
       paymentMethod: requestedMethod,
       paymentLabel,
       currency,
+      paymentCurrency: presentmentCurrency,
+      presentmentCurrency,
+      presentmentAmountSubunits,
+      providerCurrency: presentmentCurrency,
+      providerAmountSubunits: presentmentAmountSubunits,
+      baseAmountINR: priced.totalINR,
+      baseAmountSubunits,
+      fxRateUsed,
+      fxRateSource,
+      fxRateTimestamp,
+      settlementCurrency: 'INR',
+      disputeStatus: 'none',
+      billingAddress,
       items: priced.items,
       customer,
       shippingMethod: priced.shippingMethod,
@@ -1915,12 +1999,15 @@ export async function handleOrderRoutes(
       orderNumber: persisted.orderNumber || orderNumber,
       provider: paymentProvider,
       gatewayOrderId: persisted.orderNumber || orderNumber,
-      amountSubunits: Math.round(priced.totalINR * 100),
-      currency,
+      amountSubunits: presentmentAmountSubunits,
+      currency: presentmentCurrency,
       status: 'pending',
       rawMeta: {
         paymentMethod: requestedMethod,
         isIndia,
+        baseAmountINR: priced.totalINR,
+        fxRateUsed,
+        fxRateSource,
       },
     });
 
@@ -2484,6 +2571,10 @@ export async function handleOrderRoutes(
 
     const parsed = await parseJsonBody<{
       amountINR?: unknown;
+      amountSubunits?: unknown;
+      currency?: unknown;
+      idempotencyKey?: unknown;
+      executeGatewayRefund?: unknown;
       reason?: unknown;
       returnApproved?: unknown;
       returnCondition?: unknown;
@@ -2503,24 +2594,118 @@ export async function handleOrderRoutes(
     const alreadyRefundedINR = Math.max(0, Number(existing.refundedINR) || 0);
     const remainingRefundableINR = Math.max(0, orderTotal - alreadyRefundedINR);
 
-    if (remainingRefundableINR <= 0) {
+    const rawOrderCurrency = String(
+      existing.providerCurrency || existing.paymentCurrency || existing.currency || 'INR',
+    )
+      .trim()
+      .toUpperCase();
+    const orderCurrency: SupportedCurrencyCode = isSupportedCurrency(rawOrderCurrency)
+      ? rawOrderCurrency
+      : 'INR';
+    const orderTotalSubunits =
+      typeof existing.providerAmountSubunits === 'number' &&
+      Number.isFinite(existing.providerAmountSubunits) &&
+      existing.providerAmountSubunits > 0
+        ? Math.round(existing.providerAmountSubunits)
+        : Math.round(orderTotal * 100);
+    const alreadyRefundedSubunits =
+      orderTotal > 0
+        ? Math.min(orderTotalSubunits, Math.round((alreadyRefundedINR / orderTotal) * orderTotalSubunits))
+        : 0;
+    const remainingRefundableSubunits = Math.max(0, orderTotalSubunits - alreadyRefundedSubunits);
+
+    // Optional explicit currency check (prevents refunding in wrong currency!)
+    if (typeof parsed.data.currency === 'string' && parsed.data.currency.trim()) {
+      const requestedCurrency = parsed.data.currency.trim().toUpperCase();
+      if (requestedCurrency !== orderCurrency) {
+        return jsonError(
+          `Refund currency "${requestedCurrency}" does not match order payment currency "${orderCurrency}".`,
+          400,
+          'REFUND_CURRENCY_MISMATCH',
+        );
+      }
+    }
+
+    // Refund Idempotency-Key check (prevents duplicate gateway refunds on retries)
+    const refundIdempotencyKey =
+      request.headers.get('idempotency-key')?.trim() ||
+      (typeof parsed.data.idempotencyKey === 'string' ? parsed.data.idempotencyKey.trim() : '');
+    if (refundIdempotencyKey) {
+      const localDup = runtimeState.orderRefunds.find(
+        (r) => r.orderNumber === orderNumber && r.idempotencyKey === refundIdempotencyKey,
+      );
+      if (localDup) {
+        return jsonResponse({
+          ok: true,
+          idempotentReplay: true,
+          refund: localDup,
+          paymentStatus: existing.paymentStatus,
+          refundedINR: existing.refundedINR,
+        });
+      }
+      if (isSupabaseConfigured(env)) {
+        const dupRes = await supabaseAdminFetch(
+          env,
+          `order_refunds?order_number=eq.${encodeURIComponent(orderNumber)}&idempotency_key=eq.${encodeURIComponent(refundIdempotencyKey)}&select=*&limit=1`,
+          { method: 'GET' },
+        );
+        if (dupRes && dupRes.ok) {
+          const rows = (await dupRes.json()) as Record<string, unknown>[];
+          if (rows[0]) {
+            return jsonResponse({
+              ok: true,
+              idempotentReplay: true,
+              refund: rows[0],
+              paymentStatus: existing.paymentStatus,
+              refundedINR: existing.refundedINR,
+            });
+          }
+        }
+      }
+    }
+
+    if (remainingRefundableINR <= 0 || remainingRefundableSubunits <= 0) {
       return jsonError('No remaining refundable balance on this order.', 409, 'ALREADY_REFUNDED');
     }
 
-    const requestedAmount =
-      parsed.data.amountINR !== undefined && parsed.data.amountINR !== null
-        ? Number(parsed.data.amountINR)
-        : remainingRefundableINR;
-    if (
-      !Number.isFinite(requestedAmount) ||
-      requestedAmount <= 0 ||
-      requestedAmount > remainingRefundableINR
-    ) {
-      return jsonError(
-        `Refund amount must be between ₹1 and ₹${remainingRefundableINR.toLocaleString('en-IN')}.`,
-        400,
-        'INVALID_REFUND_AMOUNT',
-      );
+    // Determine exact refund subunits in the order's payment currency AND proportional INR equivalent
+    let refundSubunits: number;
+    let requestedAmountINR: number;
+    if (parsed.data.amountSubunits !== undefined && parsed.data.amountSubunits !== null) {
+      const parsedSubunits = Math.round(Number(parsed.data.amountSubunits));
+      if (!Number.isFinite(parsedSubunits) || parsedSubunits <= 0 || parsedSubunits > remainingRefundableSubunits) {
+        return jsonError(
+          `Refund amount must be between 1 minor unit and ${formatCurrencyMinorUnits(remainingRefundableSubunits, orderCurrency)}.`,
+          400,
+          'INVALID_REFUND_AMOUNT',
+        );
+      }
+      refundSubunits = parsedSubunits;
+      requestedAmountINR =
+        refundSubunits >= remainingRefundableSubunits
+          ? remainingRefundableINR
+          : Math.max(1, Math.round((refundSubunits / orderTotalSubunits) * orderTotal));
+    } else {
+      const requestedAmount =
+        parsed.data.amountINR !== undefined && parsed.data.amountINR !== null
+          ? Number(parsed.data.amountINR)
+          : remainingRefundableINR;
+      if (
+        !Number.isFinite(requestedAmount) ||
+        requestedAmount <= 0 ||
+        requestedAmount > remainingRefundableINR
+      ) {
+        return jsonError(
+          `Refund amount must be between ₹1 and ₹${remainingRefundableINR.toLocaleString('en-IN')}.`,
+          400,
+          'INVALID_REFUND_AMOUNT',
+        );
+      }
+      requestedAmountINR = requestedAmount;
+      refundSubunits =
+        requestedAmountINR >= remainingRefundableINR
+          ? remainingRefundableSubunits
+          : Math.max(1, Math.round((requestedAmountINR / orderTotal) * orderTotalSubunits));
     }
 
     const reason =
@@ -2534,7 +2719,6 @@ export async function handleOrderRoutes(
     const provider = String(existing.paymentProvider || existing.paymentMethod || 'cod').toLowerCase();
     const gatewayPaymentId = String(existing.gatewayPaymentId || existing.transactionRef || '').trim();
     const gatewayOrderId = String(existing.gatewayOrderId || orderNumber).trim();
-    const amountSubunits = Math.round(requestedAmount * 100);
     let gatewayRefundId: string | null = null;
 
     if (provider === 'razorpay') {
@@ -2563,8 +2747,9 @@ export async function handleOrderRoutes(
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            amount: amountSubunits,
-            notes: { order_number: orderNumber, reason },
+            amount: refundSubunits,
+            notes: { order_number: orderNumber, reason, currency: orderCurrency },
+            ...(refundIdempotencyKey ? { receipt: refundIdempotencyKey.slice(0, 40) } : {}),
           }),
         },
       );
@@ -2580,6 +2765,26 @@ export async function handleOrderRoutes(
         );
       }
       gatewayRefundId = data.id;
+    } else if (provider === 'paypal') {
+      if (!gatewayPaymentId) {
+        return jsonError(
+          'No verified PayPal capture ID is linked to this order.',
+          400,
+          'MISSING_PAYMENT_ID',
+        );
+      }
+      const ppRefund = await refundPayPalCapture({
+        env,
+        captureId: gatewayPaymentId,
+        currency: orderCurrency,
+        amountSubunits: refundSubunits,
+        noteToPayer: reason,
+        idempotencyKey: refundIdempotencyKey || `mkt-pp-rfnd-${orderNumber}-${Date.now()}`,
+      });
+      if (!ppRefund.ok) {
+        return jsonError(ppRefund.error, 502, 'PAYPAL_REFUND_FAILED');
+      }
+      gatewayRefundId = ppRefund.refundId;
     } else if (provider === 'stripe') {
       const stripeSecret = env.STRIPE_SECRET_KEY?.trim();
       if (!stripeSecret) {
@@ -2598,15 +2803,17 @@ export async function handleOrderRoutes(
       }
       const form = new URLSearchParams({
         payment_intent: gatewayPaymentId,
-        amount: String(amountSubunits),
+        amount: String(refundSubunits),
         'metadata[order_number]': orderNumber,
         'metadata[reason]': reason,
+        'metadata[currency]': orderCurrency,
       });
       const res = await fetch('https://api.stripe.com/v1/refunds', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${stripeSecret}`,
           'Content-Type': 'application/x-www-form-urlencoded',
+          ...(refundIdempotencyKey ? { 'Idempotency-Key': refundIdempotencyKey } : {}),
         },
         body: form.toString(),
       });
@@ -2636,7 +2843,7 @@ export async function handleOrderRoutes(
         env.CASHFREE_ENV === 'production'
           ? 'https://api.cashfree.com/pg/orders'
           : 'https://sandbox.cashfree.com/pg/orders';
-      const refundId = `ref_${orderNumber}_${Date.now()}`.slice(0, 40);
+      const refundId = (refundIdempotencyKey || `ref_${orderNumber}_${Date.now()}`).slice(0, 40);
       const res = await fetch(`${cfBase}/${encodeURIComponent(gatewayOrderId)}/refunds`, {
         method: 'POST',
         headers: {
@@ -2646,7 +2853,7 @@ export async function handleOrderRoutes(
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          refund_amount: requestedAmount,
+          refund_amount: requestedAmountINR,
           refund_id: refundId,
           refund_note: reason,
         }),
@@ -2673,8 +2880,10 @@ export async function handleOrderRoutes(
     }
 
     const now = new Date().toISOString();
-    const cumulativeRefundedINR = Math.min(orderTotal, alreadyRefundedINR + requestedAmount);
-    const isFullRefund = cumulativeRefundedINR >= orderTotal;
+    const cumulativeRefundedINR = Math.min(orderTotal, alreadyRefundedINR + requestedAmountINR);
+    const cumulativeRefundedSubunits = Math.min(orderTotalSubunits, alreadyRefundedSubunits + refundSubunits);
+    const isFullRefund =
+      cumulativeRefundedSubunits >= orderTotalSubunits || cumulativeRefundedINR >= orderTotal;
     const nextPaymentStatus: PaymentStatusValue = isFullRefund ? 'refunded' : 'partially_refunded';
 
     const refundRecord: OrderRefundRecord = {
@@ -2682,7 +2891,10 @@ export async function handleOrderRoutes(
       orderNumber,
       provider,
       gatewayRefundId,
-      amountINR: requestedAmount,
+      amountINR: requestedAmountINR,
+      refundCurrency: orderCurrency,
+      refundAmountSubunits: refundSubunits,
+      idempotencyKey: refundIdempotencyKey || null,
       reason,
       status: 'processed',
       actorUserId: guard.actor.id,
@@ -2701,7 +2913,10 @@ export async function handleOrderRoutes(
           order_number: orderNumber,
           provider,
           gateway_refund_id: gatewayRefundId,
-          amount_inr: requestedAmount,
+          amount_inr: requestedAmountINR,
+          refund_currency: orderCurrency,
+          refund_amount_subunits: refundSubunits,
+          ...(refundIdempotencyKey ? { idempotency_key: refundIdempotencyKey } : {}),
           reason,
           status: 'processed',
           ...(isUuid ? { actor_user_id: guard.actor.id } : {}),
@@ -2729,21 +2944,23 @@ export async function handleOrderRoutes(
       );
     }
 
-    // Update payment ledger with partial / full refund state
+    // Update payment ledger with currency-consistent partial / full refund state
     await upsertPaymentLedger(env, {
       orderId: typeof existing.id === 'string' ? existing.id : null,
       orderNumber,
       provider,
       gatewayOrderId,
       gatewayPaymentId: gatewayPaymentId || null,
-      amountSubunits: Math.round(orderTotal * 100),
-      currency: String(existing.currency || 'INR'),
+      amountSubunits: orderTotalSubunits,
+      currency: orderCurrency,
       status: isFullRefund ? 'fully_refunded' : 'partially_refunded',
-      refundedAmountSubunits: Math.round(cumulativeRefundedINR * 100),
+      refundedAmountSubunits: cumulativeRefundedSubunits,
       refundStatus: isFullRefund ? 'fully_refunded' : 'partially_refunded',
       rawMeta: {
         lastRefundId: gatewayRefundId,
-        lastRefundAmountINR: requestedAmount,
+        lastRefundAmountINR: requestedAmountINR,
+        lastRefundSubunits: refundSubunits,
+        refundCurrency: orderCurrency,
         reason,
       },
     });
@@ -2770,9 +2987,11 @@ export async function handleOrderRoutes(
     await recordOrderEvent(env, {
       orderNumber,
       eventType: isFullRefund ? 'order_refunded' : 'order_partially_refunded',
-      title: `${isFullRefund ? 'Full refund' : 'Partial refund'} processed (₹${requestedAmount.toLocaleString('en-IN')}) via ${provider.toUpperCase()}`,
+      title: `${isFullRefund ? 'Full refund' : 'Partial refund'} processed (${formatCurrencyMinorUnits(refundSubunits, orderCurrency)}) via ${provider.toUpperCase()}`,
       details: {
-        amountINR: requestedAmount,
+        amountINR: requestedAmountINR,
+        amountSubunits: refundSubunits,
+        currency: orderCurrency,
         cumulativeRefundedINR,
         provider,
         gatewayRefundId,
@@ -2792,7 +3011,9 @@ export async function handleOrderRoutes(
       changes: {
         provider,
         gatewayRefundId,
-        amountINR: requestedAmount,
+        amountINR: requestedAmountINR,
+        amountSubunits: refundSubunits,
+        currency: orderCurrency,
         cumulativeRefundedINR,
         reason,
         restocked,
@@ -2805,7 +3026,7 @@ export async function handleOrderRoutes(
       await sendOrderNotification(env, 'refund_update', recipient, {
         orderNumber,
         customerName: String(customerObj.fullName || 'Customer'),
-        totalINR: requestedAmount,
+        totalINR: requestedAmountINR,
       });
     }
 
@@ -3223,6 +3444,401 @@ export async function handleOrderRoutes(
       logs: logs.slice(offset, offset + limit),
       pagination: buildPaginationMeta(page, limit, logs.length),
       source: 'worker-memory',
+    });
+  }
+
+  // =========================================================================
+  // 9. INTERNATIONAL SWIFT / BANK TRANSFER PROOF-OF-PAYMENT UPLOAD
+  //    (Protected by Order Guest Token OR Customer JWT — NEVER auto-marks paid!)
+  // =========================================================================
+  const proofUploadMatch = pathname.match(/^\/api\/orders\/([^/]+)\/payment-proof$/);
+  if (proofUploadMatch && request.method === 'POST') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const orderNumber = decodeURIComponent(proofUploadMatch[1]).trim();
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'payment_proof_upload',
+      limit: 10,
+      windowSeconds: 300,
+      identifier: orderNumber,
+      identifierLimit: 5,
+    });
+    if (rateLimited) return rateLimited;
+
+    const order = await findOrderByNumber(env, orderNumber);
+    if (!order) {
+      return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    }
+    if (String(order.paymentMethod || '') !== 'bank_transfer') {
+      return jsonError(
+        'Payment proof upload is only accepted for bank transfer / SWIFT orders.',
+        400,
+        'PROOF_NOT_APPLICABLE',
+      );
+    }
+
+    const contentTypeHeader = (request.headers.get('content-type') || '').toLowerCase();
+    let accessToken = (
+      request.headers.get('x-order-access-token') ||
+      request.headers.get('x-guest-order-token') ||
+      ''
+    ).trim();
+    let fileBytes: Uint8Array | null = null;
+    let fileName = 'payment-proof';
+    let wireReference = '';
+
+    if (contentTypeHeader.includes('multipart/form-data')) {
+      const form = await request.formData();
+      if (!accessToken) {
+        const tokenField = form.get('accessToken');
+        if (typeof tokenField === 'string') accessToken = tokenField.trim();
+      }
+      const refField = form.get('wireReference');
+      if (typeof refField === 'string') wireReference = refField.trim().slice(0, 64);
+      const file = form.get('file');
+      if (file instanceof File) {
+        fileName = file.name.slice(0, 120) || 'payment-proof';
+        fileBytes = new Uint8Array(await file.arrayBuffer());
+      }
+    } else {
+      return jsonError(
+        'Payment proof must be uploaded as multipart/form-data with a "file" field.',
+        400,
+        'INVALID_CONTENT_TYPE',
+      );
+    }
+
+    // Verify ownership (guest token OR authenticated order owner OR admin)
+    let authorized = false;
+    if (accessToken && typeof order.guestAccessTokenHash === 'string') {
+      const providedHash = await sha256Hex(accessToken);
+      if (timingSafeEqualString(providedHash, order.guestAccessTokenHash)) {
+        authorized = true;
+      }
+    }
+    if (!authorized && request.headers.get('authorization')?.startsWith('Bearer ')) {
+      const supaUser = await verifySupabaseCustomerJwt(request, env);
+      if (supaUser && order.userId && String(order.userId) === supaUser.id) {
+        authorized = true;
+      } else {
+        const adminGuard = await requireAdmin(request, env, 'payments:manage');
+        if (adminGuard.authorized) authorized = true;
+      }
+    }
+
+    if (!authorized) {
+      return jsonError(
+        'Valid order access token or account sign-in is required to upload payment proof.',
+        403,
+        'ORDER_ACCESS_FORBIDDEN',
+      );
+    }
+
+    if (!fileBytes || fileBytes.byteLength === 0) {
+      return jsonError('A proof-of-payment document (PDF, JPEG, PNG, or WebP) is required.', 400, 'FILE_REQUIRED');
+    }
+    if (fileBytes.byteLength > 5 * 1024 * 1024) {
+      return jsonError('Payment proof file must be 5 MB or smaller.', 413, 'FILE_TOO_LARGE');
+    }
+
+    // Magic-byte verification (never trust client MIME type or filename alone)
+    let detectedMime: string | null = null;
+    let ext = 'bin';
+    if (
+      fileBytes.byteLength >= 4 &&
+      fileBytes[0] === 0x25 &&
+      fileBytes[1] === 0x50 &&
+      fileBytes[2] === 0x44 &&
+      fileBytes[3] === 0x46
+    ) {
+      detectedMime = 'application/pdf';
+      ext = 'pdf';
+    } else if (
+      fileBytes.byteLength >= 3 &&
+      fileBytes[0] === 0xff &&
+      fileBytes[1] === 0xd8 &&
+      fileBytes[2] === 0xff
+    ) {
+      detectedMime = 'image/jpeg';
+      ext = 'jpg';
+    } else if (
+      fileBytes.byteLength >= 8 &&
+      fileBytes[0] === 0x89 &&
+      fileBytes[1] === 0x50 &&
+      fileBytes[2] === 0x4e &&
+      fileBytes[3] === 0x47
+    ) {
+      detectedMime = 'image/png';
+      ext = 'png';
+    } else if (
+      fileBytes.byteLength >= 12 &&
+      fileBytes[0] === 0x52 &&
+      fileBytes[1] === 0x49 &&
+      fileBytes[2] === 0x46 &&
+      fileBytes[3] === 0x46 &&
+      fileBytes[8] === 0x57 &&
+      fileBytes[9] === 0x45 &&
+      fileBytes[10] === 0x42 &&
+      fileBytes[11] === 0x50
+    ) {
+      detectedMime = 'image/webp';
+      ext = 'webp';
+    }
+
+    if (!detectedMime) {
+      return jsonError(
+        'Unsupported file format. Upload a valid PDF, JPEG, PNG, or WebP receipt.',
+        400,
+        'INVALID_FILE_SIGNATURE',
+      );
+    }
+
+    const safeOrderSlug = orderNumber.replace(/[^A-Za-z0-9_-]/g, '');
+    const proofKey = `payment-proofs/${safeOrderSlug}/${Date.now()}-${randomHex(6)}.${ext}`;
+    const nowIso = new Date().toISOString();
+
+    if (env.MEDIA_BUCKET) {
+      await env.MEDIA_BUCKET.put(proofKey, fileBytes, {
+        httpMetadata: {
+          contentType: detectedMime,
+          cacheControl: 'private, no-store',
+        },
+        customMetadata: {
+          orderNumber,
+          originalName: fileName.replace(/[^A-Za-z0-9._-]/g, '_'),
+          uploadedAt: nowIso,
+        },
+      });
+    } else {
+      runtimeState.paymentProofs.set(proofKey, {
+        data: fileBytes,
+        contentType: detectedMime,
+        filename: fileName,
+        uploadedAt: nowIso,
+      });
+    }
+
+    // CRITICAL: Uploading proof NEVER marks an order as paid — admin verification is mandatory
+    const updatedOrder: Record<string, unknown> = {
+      ...order,
+      paymentStatus: order.paymentStatus === 'paid' ? 'paid' : 'pending',
+      paymentProofKey: proofKey,
+      paymentProofUploadedAt: nowIso,
+      ...(wireReference ? { transactionRef: wireReference } : {}),
+      updatedAt: nowIso,
+    };
+    const updRes = await updateAuthoritativeOrder(env, updatedOrder);
+    if (!updRes.ok) {
+      return jsonError(updRes.error || 'Failed to record payment proof.', 503, 'ORDER_UPDATE_FAILED');
+    }
+
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'payment_proof_uploaded',
+      title: 'Customer uploaded bank transfer / SWIFT payment proof (verification pending)',
+      details: { proofKey, contentType: detectedMime, wireReference: wireReference || null },
+      actorRole: 'customer',
+    });
+
+    return jsonResponse({
+      ok: true,
+      orderNumber,
+      proofKey,
+      paymentStatus: updatedOrder.paymentStatus,
+      paymentProofUploadedAt: nowIso,
+      message:
+        'Payment proof received. Our accounts team will verify your SWIFT / bank remittance before confirming shipment.',
+    });
+  }
+
+  // =========================================================================
+  // 10. ADMIN DOWNLOAD PRIVATE PAYMENT PROOF (`payments:read`)
+  // =========================================================================
+  const adminProofMatch = pathname.match(/^\/api\/admin\/orders\/([^/]+)\/payment-proof$/);
+  if (adminProofMatch && request.method === 'GET') {
+    const guard = await requireAdmin(request, env, 'payments:read');
+    if (!guard.authorized) return guard.response;
+
+    const orderNumber = decodeURIComponent(adminProofMatch[1]).trim();
+    const order = await findOrderByNumber(env, orderNumber);
+    const proofKey = typeof order?.paymentProofKey === 'string' ? order.paymentProofKey : '';
+    if (!order || !proofKey || !proofKey.startsWith('payment-proofs/')) {
+      return jsonError('No payment proof uploaded for this order.', 404, 'PROOF_NOT_FOUND');
+    }
+
+    if (env.MEDIA_BUCKET) {
+      const obj = await env.MEDIA_BUCKET.get(proofKey);
+      if (!obj || !obj.body) {
+        return jsonError('Payment proof object not found in storage.', 404, 'PROOF_NOT_FOUND');
+      }
+      const headers = new Headers();
+      obj.writeHttpMetadata(headers);
+      headers.set('Cache-Control', 'private, no-store');
+      headers.set('X-Content-Type-Options', 'nosniff');
+      return new Response(obj.body, { status: 200, headers });
+    }
+
+    const localObj = runtimeState.paymentProofs.get(proofKey);
+    if (!localObj) {
+      return jsonError('Payment proof object not found.', 404, 'PROOF_NOT_FOUND');
+    }
+    return new Response(new Uint8Array(localObj.data), {
+      status: 200,
+      headers: {
+        'Content-Type': localObj.contentType,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  // =========================================================================
+  // 11. ADMIN MANUAL VERIFICATION FOR BANK TRANSFER / SWIFT (`payments:manage`)
+  // =========================================================================
+  const verifyBankMatch = pathname.match(/^\/api\/admin\/orders\/([^/]+)\/verify-bank-transfer$/);
+  if (verifyBankMatch && request.method === 'POST') {
+    const guard = await requireAdmin(request, env, 'payments:manage');
+    if (!guard.authorized) return guard.response;
+
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const orderNumber = decodeURIComponent(verifyBankMatch[1]).trim();
+    const parsed = await parseJsonBody<{
+      wireReference?: unknown;
+      receivedAmountSubunits?: unknown;
+      receivedCurrency?: unknown;
+      notes?: unknown;
+    }>(request, 16_384);
+    if (!parsed.ok) return parsed.response;
+
+    const existing = await findOrderByNumber(env, orderNumber);
+    if (!existing) {
+      return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    }
+    if (String(existing.paymentMethod || '') !== 'bank_transfer') {
+      return jsonError(
+        'Manual bank verification applies only to bank transfer / SWIFT orders.',
+        400,
+        'NOT_BANK_TRANSFER',
+      );
+    }
+    if (existing.paymentStatus === 'paid') {
+      return jsonError('This order is already marked as paid.', 409, 'ALREADY_PAID');
+    }
+
+    const wireRef =
+      typeof parsed.data.wireReference === 'string' && parsed.data.wireReference.trim().length >= 4
+        ? parsed.data.wireReference.trim().slice(0, 80)
+        : '';
+    if (!wireRef) {
+      return jsonError(
+        'Bank / SWIFT UTR or remittance reference (min 4 characters) is required.',
+        400,
+        'WIRE_REFERENCE_REQUIRED',
+      );
+    }
+
+    const expectedCurrency = String(
+      existing.providerCurrency || existing.paymentCurrency || existing.currency || 'INR',
+    ).toUpperCase();
+    const receivedCurrency =
+      typeof parsed.data.receivedCurrency === 'string' && parsed.data.receivedCurrency.trim()
+        ? parsed.data.receivedCurrency.trim().toUpperCase()
+        : expectedCurrency;
+    if (receivedCurrency !== expectedCurrency) {
+      return jsonError(
+        `Received currency "${receivedCurrency}" does not match expected order currency "${expectedCurrency}".`,
+        400,
+        'CURRENCY_MISMATCH',
+      );
+    }
+
+    const expectedSubunits =
+      typeof existing.providerAmountSubunits === 'number' && existing.providerAmountSubunits > 0
+        ? Math.round(existing.providerAmountSubunits)
+        : Math.round((Number(existing.totalINR) || 0) * 100);
+    const receivedSubunits =
+      parsed.data.receivedAmountSubunits !== undefined && parsed.data.receivedAmountSubunits !== null
+        ? Math.round(Number(parsed.data.receivedAmountSubunits))
+        : expectedSubunits;
+    if (!Number.isFinite(receivedSubunits) || receivedSubunits < expectedSubunits) {
+      return jsonError(
+        'Received bank transfer amount is less than the expected order total.',
+        400,
+        'INSUFFICIENT_REMITTANCE_AMOUNT',
+      );
+    }
+
+    const notes =
+      typeof parsed.data.notes === 'string' ? parsed.data.notes.trim().slice(0, 300) : '';
+    const nowIso = new Date().toISOString();
+
+    const updatedOrder: Record<string, unknown> = {
+      ...existing,
+      status: 'confirmed_live',
+      paymentStatus: 'paid',
+      fulfillmentStatus:
+        existing.fulfillmentStatus === 'pending' ? 'confirmed' : existing.fulfillmentStatus,
+      gatewayPaymentId: wireRef,
+      transactionRef: wireRef,
+      paymentVerifiedBy: guard.actor.id,
+      paymentVerifiedAt: nowIso,
+      paymentLabel: `Bank Transfer / SWIFT Verified (${wireRef})`,
+      updatedAt: nowIso,
+    };
+
+    const updRes = await updateAuthoritativeOrder(env, updatedOrder);
+    if (!updRes.ok) {
+      return jsonError(updRes.error || 'Failed to confirm bank transfer order.', 503, 'ORDER_UPDATE_FAILED');
+    }
+
+    await upsertPaymentLedger(env, {
+      orderId: typeof existing.id === 'string' ? existing.id : null,
+      orderNumber,
+      provider: 'bank_transfer',
+      gatewayOrderId: String(existing.gatewayOrderId || orderNumber),
+      gatewayPaymentId: wireRef,
+      amountSubunits: receivedSubunits,
+      currency: expectedCurrency,
+      status: 'captured',
+      rawMeta: {
+        verifiedBy: guard.actor.id,
+        reconciliationStatus: 'manual_verified',
+        notes,
+      },
+    });
+
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'bank_transfer_verified',
+      title: `Bank transfer / SWIFT payment verified (${wireRef})`,
+      details: {
+        wireReference: wireRef,
+        receivedSubunits,
+        receivedCurrency,
+        notes,
+      },
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+    });
+    await recordAuditLog(env, {
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+      action: 'bank_transfer_verified',
+      entityType: 'payment',
+      entityId: orderNumber,
+      changes: { wireReference: wireRef, receivedSubunits, receivedCurrency, notes },
+    });
+
+    return jsonResponse({
+      ok: true,
+      orderNumber,
+      paymentStatus: 'paid',
+      fulfillmentStatus: updatedOrder.fulfillmentStatus,
+      wireReference: wireRef,
+      verifiedAt: nowIso,
     });
   }
 
