@@ -202,7 +202,7 @@ export interface GatewayPrefs {
 
 export interface PendingPaymentSession {
   orderNumber: string;
-  provider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'sandbox';
+  provider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'bank_transfer' | 'sandbox';
   gatewayOrderId: string;
   amountSubunits: number;
   currency: string;

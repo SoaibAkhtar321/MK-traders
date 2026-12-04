@@ -30,6 +30,7 @@ import {
   inspectSupabaseError,
   isSupabaseConfigured,
   listPaymentsForOrder,
+  loadPersistedGatewayPrefs,
   recordAuditLog,
   recordOrderEvent,
   recordStockMovement,
@@ -1232,6 +1233,13 @@ export async function updateAuthoritativeOrder(
   const nowIso = String(order.updatedAt || new Date().toISOString());
 
   if (isSupabaseConfigured(env)) {
+    const verifiedByUuid =
+      typeof order.paymentVerifiedBy === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        order.paymentVerifiedBy,
+      )
+        ? order.paymentVerifiedBy
+        : null;
     const res = await supabaseAdminFetch(
       env,
       `orders?order_number=eq.${encodeURIComponent(orderNumber)}`,
@@ -1249,6 +1257,15 @@ export async function updateAuthoritativeOrder(
           tracking_number: order.trackingNumber ? String(order.trackingNumber) : null,
           fulfillment_notes: order.fulfillmentNotes ? String(order.fulfillmentNotes) : null,
           refunded_inr: Math.max(0, Math.round(Number(order.refundedINR) || 0)),
+          dispute_status: order.disputeStatus ? String(order.disputeStatus) : 'none',
+          payment_proof_key: order.paymentProofKey ? String(order.paymentProofKey) : null,
+          payment_proof_uploaded_at: order.paymentProofUploadedAt
+            ? String(order.paymentProofUploadedAt)
+            : null,
+          payment_verified_at: order.paymentVerifiedAt
+            ? String(order.paymentVerifiedAt)
+            : null,
+          ...(verifiedByUuid ? { payment_verified_by: verifiedByUuid } : {}),
           payload: order,
           updated_at: nowIso,
         }),
@@ -1447,6 +1464,16 @@ export function stripSensitiveOrderFields(order: Record<string, unknown>): Recor
 
 function formatTrackedOrderResponse(order: Record<string, unknown>): Record<string, unknown> {
   const customerObj = (order.customer || {}) as Record<string, unknown>;
+  const lockedCurrency = String(
+    order.providerCurrency || order.presentmentCurrency || order.paymentCurrency || order.currency || 'INR',
+  ).toUpperCase();
+  const lockedSubunits =
+    typeof order.providerAmountSubunits === 'number' && order.providerAmountSubunits > 0
+      ? Math.round(order.providerAmountSubunits)
+      : typeof order.presentmentAmountSubunits === 'number' && order.presentmentAmountSubunits > 0
+      ? Math.round(order.presentmentAmountSubunits)
+      : null;
+
   return {
     orderNumber: order.orderNumber,
     isGuestOrder: order.isGuestOrder !== false,
@@ -1454,10 +1481,32 @@ function formatTrackedOrderResponse(order: Record<string, unknown>): Record<stri
     fulfillmentStatus: order.fulfillmentStatus || 'pending',
     paymentStatus: order.paymentStatus || 'pending',
     paymentMethod: order.paymentMethod || null,
+    paymentProvider: order.paymentProvider || null,
     paymentLabel: order.paymentLabel || null,
     shippingLabel: order.shippingLabel || null,
     courierName: order.courierName || null,
     trackingNumber: order.trackingNumber || null,
+    currency: lockedCurrency,
+    presentmentCurrency: String(order.presentmentCurrency || lockedCurrency).toUpperCase(),
+    presentmentAmountSubunits: lockedSubunits,
+    providerCurrency: lockedCurrency,
+    providerAmountSubunits: lockedSubunits,
+    settlementCurrency: String(order.settlementCurrency || 'INR').toUpperCase(),
+    settlementAmountSubunits:
+      typeof order.settlementAmountSubunits === 'number'
+        ? Math.round(order.settlementAmountSubunits)
+        : Math.round((Number(order.totalINR) || 0) * 100),
+    fxRateUsed:
+      typeof order.fxRateUsed === 'number'
+        ? order.fxRateUsed
+        : typeof order.fxRate === 'number'
+        ? order.fxRate
+        : 1,
+    fxRateSource: order.fxRateSource || null,
+    fxRateTimestamp: order.fxRateTimestamp || null,
+    paymentProofKey: order.paymentProofKey || null,
+    paymentProofUploadedAt: order.paymentProofUploadedAt || null,
+    disputeStatus: order.disputeStatus || 'none',
     items: Array.isArray(order.items) ? order.items : [],
     subtotalINR: Number(order.subtotalINR) || 0,
     discountINR: Number(order.discountINR) || 0,
@@ -1499,7 +1548,7 @@ export async function findOrderByNumber(
   if (isSupabaseConfigured(env)) {
     const supaRes = await supabaseAdminFetch(
       env,
-      `orders?order_number=eq.${encodeURIComponent(orderNumber)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,gateway_order_id,gateway_payment_id,transaction_ref,courier_name,tracking_number,fulfillment_notes,guest_access_token_hash,created_at,updated_at,payload&limit=1`,
+      `orders?order_number=eq.${encodeURIComponent(orderNumber)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,currency,payment_currency,provider_currency,provider_amount_subunits,settlement_currency,settlement_amount_subunits,fx_rate,fx_rate_source,fx_rate_timestamp,payment_proof_key,payment_proof_uploaded_at,payment_verified_at,dispute_status,gateway_order_id,gateway_payment_id,transaction_ref,courier_name,tracking_number,fulfillment_notes,guest_access_token_hash,created_at,updated_at,payload&limit=1`,
       { method: 'GET' },
     );
     if (supaRes && supaRes.ok) {
@@ -1520,6 +1569,27 @@ export async function findOrderByNumber(
         fulfillmentStatus: row.fulfillment_status || payload.fulfillmentStatus,
         refundedINR: Number(row.refunded_inr ?? payload.refundedINR ?? 0),
         totalINR: Number(row.total_inr ?? payload.totalINR ?? 0),
+        currency: row.currency || payload.currency || 'INR',
+        paymentCurrency: row.payment_currency || payload.paymentCurrency || row.currency || 'INR',
+        providerCurrency: row.provider_currency || payload.providerCurrency || row.currency || 'INR',
+        providerAmountSubunits:
+          typeof row.provider_amount_subunits === 'number'
+            ? row.provider_amount_subunits
+            : payload.providerAmountSubunits,
+        settlementCurrency: row.settlement_currency || payload.settlementCurrency || 'INR',
+        settlementAmountSubunits:
+          typeof row.settlement_amount_subunits === 'number'
+            ? row.settlement_amount_subunits
+            : payload.settlementAmountSubunits,
+        fxRate: typeof row.fx_rate === 'number' ? row.fx_rate : Number(payload.fxRate ?? 1),
+        fxRateUsed: typeof row.fx_rate === 'number' ? row.fx_rate : Number(payload.fxRateUsed ?? payload.fxRate ?? 1),
+        fxRateSource: row.fx_rate_source || payload.fxRateSource,
+        fxRateTimestamp: row.fx_rate_timestamp || payload.fxRateTimestamp,
+        paymentProofKey: row.payment_proof_key ?? payload.paymentProofKey ?? null,
+        paymentProofUploadedAt:
+          row.payment_proof_uploaded_at ?? payload.paymentProofUploadedAt ?? null,
+        paymentVerifiedAt: row.payment_verified_at ?? payload.paymentVerifiedAt ?? null,
+        disputeStatus: row.dispute_status || payload.disputeStatus || 'none',
         gatewayOrderId: row.gateway_order_id ?? payload.gatewayOrderId,
         gatewayPaymentId: row.gateway_payment_id ?? payload.gatewayPaymentId,
         transactionRef: row.transaction_ref ?? payload.transactionRef,
@@ -1594,6 +1664,7 @@ export async function handleOrderRoutes(
       : majorToMinorUnits(priced.totalINR, 'INR');
     const effectivePresentmentCurrency: SupportedCurrencyCode = fxLookup.ok ? presentmentCurrency : 'INR';
 
+    await loadPersistedGatewayPrefs(env);
     const gatewayConfig = detectGatewayConfig(env);
     const codEnabled = isCodEnabled(env);
     const codMaxOrderINR = BUSINESS_CONFIG.paymentSettings.codMaxOrderINR;
@@ -2044,6 +2115,8 @@ export async function handleOrderRoutes(
         orderNumber: persisted.orderNumber || orderNumber,
         customerName: customer.fullName,
         totalINR: priced.totalINR,
+        presentmentCurrency,
+        presentmentAmountSubunits,
         trackingUrl,
       });
     }
@@ -2377,6 +2450,7 @@ export async function handleOrderRoutes(
     let events = runtimeState.orderEvents.filter((e) => e.orderNumber === orderNumber);
     let notes = runtimeState.orderNotes.filter((n) => n.orderNumber === orderNumber);
     let refunds = runtimeState.orderRefunds.filter((r) => r.orderNumber === orderNumber);
+    let disputes = runtimeState.paymentDisputes.filter((d) => d.orderNumber === orderNumber);
     const payments = await listPaymentsForOrder(
       env,
       orderNumber,
@@ -2384,7 +2458,7 @@ export async function handleOrderRoutes(
     );
 
     if (isSupabaseConfigured(env)) {
-      const [evRes, noteRes, refRes] = await Promise.all([
+      const [evRes, noteRes, refRes, dispRes] = await Promise.all([
         supabaseAdminFetch(
           env,
           `order_events?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=created_at.desc&limit=100`,
@@ -2398,6 +2472,11 @@ export async function handleOrderRoutes(
         supabaseAdminFetch(
           env,
           `order_refunds?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=created_at.desc&limit=50`,
+          { method: 'GET' },
+        ),
+        supabaseAdminFetch(
+          env,
+          `payment_disputes?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=created_at.desc&limit=50`,
           { method: 'GET' },
         ),
       ]);
@@ -2434,10 +2513,34 @@ export async function handleOrderRoutes(
           provider: String(r.provider),
           gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
           amountINR: Number(r.amount_inr) || 0,
+          refundCurrency: r.refund_currency ? String(r.refund_currency) : 'INR',
+          refundAmountSubunits:
+            typeof r.refund_amount_subunits === 'number'
+              ? r.refund_amount_subunits
+              : Math.round((Number(r.amount_inr) || 0) * 100),
           reason: String(r.reason || ''),
           status: (r.status as OrderRefundRecord['status']) || 'processed',
           actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
           createdAt: String(r.created_at),
+        }));
+      }
+      if (dispRes && dispRes.ok) {
+        const rows = (await dispRes.json()) as Record<string, unknown>[];
+        disputes = rows.map((r) => ({
+          id: String(r.id),
+          orderId: r.order_id ? String(r.order_id) : null,
+          orderNumber: String(r.order_number || orderNumber),
+          provider: String(r.provider || ''),
+          providerDisputeId: String(r.provider_dispute_id || ''),
+          gatewayPaymentId: r.gateway_payment_id ? String(r.gateway_payment_id) : null,
+          amountSubunits: Number(r.amount_subunits) || 0,
+          currency: String(r.currency || 'INR'),
+          reasonCode: r.reason_code ? String(r.reason_code) : null,
+          status: (r.status as 'open' | 'under_review' | 'won' | 'lost' | 'closed') || 'open',
+          evidenceDueAt: r.evidence_due_at ? String(r.evidence_due_at) : null,
+          rawMeta: (r.raw_meta || {}) as Record<string, unknown>,
+          createdAt: String(r.created_at || ''),
+          updatedAt: String(r.updated_at || ''),
         }));
       }
     }
@@ -2448,6 +2551,7 @@ export async function handleOrderRoutes(
       events,
       notes,
       refunds,
+      disputes,
       payments,
     });
   }
@@ -3027,6 +3131,8 @@ export async function handleOrderRoutes(
         orderNumber,
         customerName: String(customerObj.fullName || 'Customer'),
         totalINR: requestedAmountINR,
+        presentmentCurrency: orderCurrency,
+        presentmentAmountSubunits: refundSubunits,
       });
     }
 
@@ -3275,14 +3381,21 @@ export async function handleOrderRoutes(
       (String(updated.paymentProvider || '') === 'cod' ||
         String(updated.paymentProvider || '') === 'bank_transfer')
     ) {
+      const lockedSubunits =
+        typeof updated.providerAmountSubunits === 'number' && updated.providerAmountSubunits > 0
+          ? Math.round(updated.providerAmountSubunits)
+          : Math.round((Number(updated.totalINR) || 0) * 100);
+      const lockedCurrency = String(
+        updated.providerCurrency || updated.paymentCurrency || updated.currency || 'INR',
+      ).toUpperCase();
       await upsertPaymentLedger(env, {
         orderId: typeof existing.id === 'string' ? existing.id : null,
         orderNumber,
         provider: String(updated.paymentProvider || updated.paymentMethod || 'cod'),
         gatewayOrderId: orderNumber,
         gatewayPaymentId: `${String(updated.paymentProvider || 'manual')}_${orderNumber}`,
-        amountSubunits: Math.round((Number(updated.totalINR) || 0) * 100),
-        currency: String(updated.currency || 'INR'),
+        amountSubunits: lockedSubunits,
+        currency: lockedCurrency,
         status: 'captured',
         rawMeta: { markedPaidBy: guard.actor.id },
       });
@@ -3344,12 +3457,24 @@ export async function handleOrderRoutes(
     const customerName = String(customerObj.fullName || 'Customer');
     let notificationSent = false;
 
+    const orderPresentmentCurrency = String(
+      updated.providerCurrency || updated.presentmentCurrency || updated.paymentCurrency || updated.currency || 'INR',
+    ).toUpperCase();
+    const orderPresentmentSubunits =
+      typeof updated.providerAmountSubunits === 'number' && updated.providerAmountSubunits > 0
+        ? Math.round(updated.providerAmountSubunits)
+        : typeof updated.presentmentAmountSubunits === 'number' && updated.presentmentAmountSubunits > 0
+        ? Math.round(updated.presentmentAmountSubunits)
+        : undefined;
+
     if (recipient) {
       if (updated.fulfillmentStatus === 'shipped' && prevFulfillment !== 'shipped') {
         const res = await sendOrderNotification(env, 'order_shipped', recipient, {
           orderNumber,
           customerName,
           totalINR: Number(updated.totalINR) || 0,
+          presentmentCurrency: orderPresentmentCurrency,
+          presentmentAmountSubunits: orderPresentmentSubunits,
           courierName: String(updated.courierName || ''),
           trackingNumber: String(updated.trackingNumber || ''),
         });
@@ -3359,6 +3484,8 @@ export async function handleOrderRoutes(
           orderNumber,
           customerName,
           totalINR: Number(updated.totalINR) || 0,
+          presentmentCurrency: orderPresentmentCurrency,
+          presentmentAmountSubunits: orderPresentmentSubunits,
         });
         notificationSent = res.sent;
       } else if (becameCancelled) {
@@ -3366,6 +3493,8 @@ export async function handleOrderRoutes(
           orderNumber,
           customerName,
           totalINR: Number(updated.totalINR) || 0,
+          presentmentCurrency: orderPresentmentCurrency,
+          presentmentAmountSubunits: orderPresentmentSubunits,
         });
         notificationSent = res.sent;
       } else if (becameRefunded) {
@@ -3373,6 +3502,8 @@ export async function handleOrderRoutes(
           orderNumber,
           customerName,
           totalINR: Number(updated.totalINR) || 0,
+          presentmentCurrency: orderPresentmentCurrency,
+          presentmentAmountSubunits: orderPresentmentSubunits,
         });
         notificationSent = res.sent;
       }

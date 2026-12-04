@@ -16,6 +16,7 @@ import {
   TrendingUp,
   Users,
 } from 'lucide-react';
+import { formatCurrencyMinorUnits, normalizeCurrencyCode } from '../../config/currency';
 import { useStore } from '../../context/StoreContext';
 import { downloadAdminCsvExport, fetchAdminAnalytics } from '../../services/paymentGateway';
 import type { AdminAnalyticsPayload } from '../../types/store';
@@ -542,6 +543,38 @@ export function AdminAnalyticsTab({ adminToken, onJumpToInventory }: AdminAnalyt
                     </span>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {data?.byCurrency && data.byCurrency.length > 0 && (
+              <div className="pt-2 border-t border-[#EFEAE0] space-y-1.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#454D43]">
+                  Verified Revenue by Currency (Refund-Netted)
+                </p>
+                {data.byCurrency.map((row) => {
+                  const curr = normalizeCurrencyCode(row.currency, 'INR');
+                  return (
+                    <div key={row.currency} className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-[#141914]">
+                        {curr}{' '}
+                        <span className="font-normal text-[#454D43]">
+                          ({row.orders_count} {row.orders_count === 1 ? 'order' : 'orders'})
+                        </span>
+                      </span>
+                      <span className="tabular-nums text-[#2E352D]">
+                        <strong className="text-[#173F32]">
+                          {formatCurrencyMinorUnits(Number(row.gross_subunits) || 0, curr)}
+                        </strong>
+                        {curr !== 'INR' && (
+                          <span className="text-[#454D43]">
+                            {' '}
+                            ({formatPrice(Number(row.revenue_inr) || 0)})
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

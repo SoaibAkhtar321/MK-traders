@@ -28,6 +28,8 @@ import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { consumeOrderConfirmationHandoff, storeTrackingHandoff } from '../lib/handoff';
+import { formatLockedOrderTotal } from '../config/currency';
+import { uploadBankTransferProof } from '../services/paymentGateway';
 import type { DemoOrderRecord } from '../types/store';
 
 function formatStatusLabel(value?: string): string {
@@ -41,8 +43,12 @@ export function OrderConfirmationPage() {
   const router = useRouter();
   const [handoffOrder, setHandoffOrder] = useState<DemoOrderRecord | null>(null);
   const { lastOrder, businessSettings } = useStore();
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, accessToken } = useAuth();
   const [copiedField, setCopiedField] = useState<'order' | 'token' | null>(null);
+  const [proofFile, setProofFile] = useState<File | null>(null);
+  const [proofWireRef, setProofWireRef] = useState('');
+  const [proofUploading, setProofUploading] = useState(false);
+  const [proofFeedback, setProofFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
     const received = consumeOrderConfirmationHandoff();
@@ -406,13 +412,83 @@ export function OrderConfirmationPage() {
                   </div>
                 )}
                 <div className="pt-3 border-t border-[#DED6C6] flex justify-between items-baseline">
-                  <dt className="font-bold text-[#141914]">Total ({order.currency})</dt>
-                  <dd className="text-2xl font-bold text-[#141914] tabular-nums">
-                    {fmt(order.totalINR)}
+                  <dt className="font-bold text-[#141914]">
+                    Total ({order.providerCurrency || order.currency})
+                  </dt>
+                  <dd className="text-right">
+                    <span className="block text-2xl font-bold text-[#141914] tabular-nums">
+                      {formatLockedOrderTotal(order)}
+                    </span>
+                    {(order.providerCurrency || order.currency) !== 'INR' && (
+                      <span className="block text-[11px] text-[#4A5248] mt-0.5">
+                        Base INR {Number(order.totalINR || 0).toLocaleString('en-IN')}
+                        {order.fxRate ? ` · Locked FX ${order.fxRate}` : ''}
+                      </span>
+                    )}
                   </dd>
                 </div>
               </dl>
             </div>
+
+            {order.paymentMethod === 'bank_transfer' && order.paymentStatus === 'pending' && (
+              <div className="p-4 sm:p-5 rounded-xl bg-[#FAF4E8] border border-[#E5D4B3] space-y-3 print:hidden">
+                <div>
+                  <h2 className="text-sm font-bold text-[#141914]">
+                    Upload Bank Transfer / SWIFT Payment Proof
+                  </h2>
+                  <p className="text-xs text-[#4A5248] mt-0.5">
+                    Attach your UTR / MT103 wire receipt (JPG, PNG, WebP, or PDF up to 5 MB). Payment remains Pending until MK Traders verifies settlement.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    value={proofWireRef}
+                    onChange={(e) => setProofWireRef(e.target.value)}
+                    placeholder="UTR / SWIFT reference number (optional)"
+                    className="h-10 px-3 rounded-lg bg-white border border-[#D4CBB8] text-xs text-[#141914]"
+                  />
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    onChange={(e) => setProofFile(e.target.files?.[0] || null)}
+                    className="h-10 px-2 py-1.5 rounded-lg bg-white border border-[#D4CBB8] text-xs text-[#141914]"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={!proofFile || proofUploading}
+                    onClick={async () => {
+                      if (!proofFile) return;
+                      setProofUploading(true);
+                      setProofFeedback(null);
+                      const res = await uploadBankTransferProof(
+                        order.orderNumber,
+                        proofFile,
+                        { accessToken, guestAccessToken: order.guestAccessToken || null },
+                        proofWireRef,
+                      );
+                      setProofUploading(false);
+                      if (!res.ok) {
+                        setProofFeedback({ ok: false, text: res.error });
+                      } else {
+                        setProofFeedback({ ok: true, text: res.message });
+                        setProofFile(null);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24] disabled:opacity-50 cursor-pointer"
+                  >
+                    {proofUploading ? 'Uploading Receipt...' : 'Submit Transfer Proof'}
+                  </button>
+                  {proofFeedback && (
+                    <span className={`text-xs font-medium ${proofFeedback.ok ? 'text-[#173F32]' : 'text-[#8F2420]'}`}>
+                      {proofFeedback.text}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* MK Traders Support Contact Box */}
             <div className="p-4 sm:p-5 rounded-xl bg-[#FAF8F3] border border-[#DED6C6] space-y-3">

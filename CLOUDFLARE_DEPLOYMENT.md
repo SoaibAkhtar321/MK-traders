@@ -26,6 +26,7 @@ MK Traders isolates **development**, **staging**, and **production** so default 
 - **Entry Point**: `"main": "worker/open-next-entry.ts"` (re-exports OpenNext Durable Objects, delegates `fetch()` to `.open-next/worker.js` and `scheduled()` to `worker/index.ts`).
 - **Self-Reference Service Binding**: `WORKER_SELF_REFERENCE` matches each environment's own Worker name (`mk-traders-dev`, `mk-traders-staging`, `mk-traders`).
 - **Compatibility Flags**: `["nodejs_compat", "global_fetch_strictly_public"]`.
+- **Production Domain Prerequisite**: `env.production` sets `"workers_dev": false` so it is never exposed on an unverified `*.workers.dev` URL. Before serving live traffic, attach your verified custom domain in Cloudflare Dashboard (**Workers & Pages → `mk-traders` → Settings → Domains & Routes**) or add `"routes"` targeting your active Cloudflare Zone in `wrangler.jsonc`.
 
 ## 3. Provision Isolated Cloudflare R2 Buckets
 

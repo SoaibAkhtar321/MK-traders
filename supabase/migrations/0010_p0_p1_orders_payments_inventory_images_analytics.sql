@@ -18,7 +18,10 @@
 
 alter table public.orders
   add column if not exists request_hash text,
-  add column if not exists refunded_inr integer not null default 0 check (refunded_inr >= 0);
+  add column if not exists refunded_inr integer not null default 0 check (refunded_inr >= 0),
+  add column if not exists gateway_order_id text,
+  add column if not exists gateway_payment_id text,
+  add column if not exists transaction_ref text;
 
 alter table public.idempotent_orders
   add column if not exists request_hash text;
@@ -1418,7 +1421,7 @@ begin
   end if;
 
   -- 2. Atomic row-locked inventory deduction for COD / bank_transfer orders inside same transaction
-  if v_mode = 'deduct' then
+  if v_mode in ('deduct', 'deduct_now') then
     perform public.release_expired_stock_reservations();
 
     for v_item in
@@ -1576,7 +1579,7 @@ begin
     coalesce(nullif(trim(p_customer_phone), ''), 'N/A'),
     p_company_name,
     p_gstin,
-    coalesce(nullif(trim(p_delivery_address), ''), 'Address on file'),
+    to_jsonb(coalesce(nullif(trim(p_delivery_address), ''), 'Address on file')),
     p_delivery_instructions,
     coalesce(nullif(trim(p_payment_method), ''), 'cod'),
     p_payment_provider,
@@ -1626,30 +1629,32 @@ begin
       order_id,
       product_id,
       variant_id,
-      sku,
-      product_name,
-      variant_label,
-      selling_unit,
+      sku_snapshot,
+      product_name_snapshot,
+      variant_label_snapshot,
+      selling_unit_snapshot,
       selected_size,
       selected_color,
+      unit_price_inr_snapshot,
       quantity,
-      unit_price_inr,
-      line_total_inr,
+      line_total_inr_snapshot,
+      sku,
       attributes_snapshot
     )
     values (
       v_order_id,
       coalesce(v_elem->>'productId', v_elem->>'product_id', 'unknown'),
       coalesce(v_elem->>'variantId', v_elem->>'variant_id', 'default'),
-      nullif(coalesce(v_elem->>'sku', ''), ''),
+      coalesce(nullif(coalesce(v_elem->>'sku', ''), ''), coalesce(v_elem->>'variantId', v_elem->>'variant_id', 'SKU')),
       coalesce(v_elem->>'productName', v_elem->>'product_name', 'Product'),
       coalesce(v_elem->>'variantLabel', v_elem->>'variant_label', 'Standard'),
       coalesce(v_elem->>'sellingUnit', v_elem->>'selling_unit', 'per piece'),
       nullif(coalesce(v_elem->>'selectedSize', v_elem->>'selected_size', ''), ''),
       nullif(coalesce(v_elem->>'selectedColor', v_elem->>'selected_color', ''), ''),
-      v_qty,
       v_unit_price,
+      v_qty,
       v_line_total,
+      nullif(coalesce(v_elem->>'sku', ''), ''),
       coalesce(v_elem->'attributesSnapshot', v_elem->'attributes_snapshot', '{}'::jsonb)
     );
   end loop;

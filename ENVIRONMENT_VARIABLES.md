@@ -28,14 +28,23 @@
 | `APP_ENV` | `development` (`production` under `env.production`) | Runtime environment mode; enables fail-closed persistence, AAL2 MFA enforcement, and strict pricing checks when `production` |
 | `APP_URL` | — | Canonical public site URL (used in CORS allowlist, email links, and safe auth redirects) |
 | `R2_PUBLIC_BASE_URL` | — | Public R2 custom domain; falls back to `/api/media/*` if unset |
-| `PAYMENT_PROVIDER` | `auto` (`razorpay` in `env.production`) | Preferred payment provider (`auto`, `razorpay`, `stripe`, `cashfree`) |
+| `PAYMENT_PROVIDER` | `auto` (`razorpay` in `env.production`) | Preferred payment provider (`auto`, `razorpay`, `paypal`, `stripe`, `cashfree`) |
 | `ENABLE_COD` | `true` | Enables or disables Cash on Delivery |
 | `ENABLE_DEMO_PROMOS` | `false` in production | Must be explicitly `'true'` to allow demo promo codes in production |
 | `CASHFREE_ENV` | `sandbox` (`production` in `env.production`) | Cashfree API environment (`sandbox` or `production`) |
+| `PAYPAL_ENV` | `sandbox` (`live` in `env.production`) | PayPal Orders v2 API environment (`sandbox` or `live`) |
+| `RAZORPAY_INTERNATIONAL_ENABLED` | `false` | Enables multi-currency international cards via Razorpay when merchant-activated |
+| `RAZORPAY_SUPPORTED_CURRENCIES` | `INR,USD,EUR,GBP,AED,SGD` | Comma-separated ISO currency allowlist for Razorpay checkout |
+| `RAZORPAY_ENABLED_NETWORKS` | `Visa,Mastercard,RuPay` | Card networks displayed in checkout & payment page |
+| `PAYPAL_SUPPORTED_CURRENCIES` | `USD,EUR,GBP,SGD,AUD,CAD` | Comma-separated foreign export currencies supported by PayPal |
+| `STRIPE_INDIA_ELIGIBLE` | `false` | Safety gate keeping Stripe inactive unless Indian merchant eligibility is verified |
+| `APPLE_PAY_ENABLED` / `GOOGLE_PAY_ENABLED` | `false` | Enables accelerated wallet badges only after domain & gateway wallet verification |
+| `FX_RATE_MAX_AGE_SECONDS` | `3600` | Maximum cache age for server-authoritative FX rates |
 | `REQUIRE_ADMIN_MFA` | `true` in production | Enforces Supabase TOTP AAL2 MFA for admin routes in production |
 | `SUPABASE_URL` | — | Supabase project URL for Worker-side REST/Auth/RPC calls |
 | `SUPABASE_ANON_KEY` | — | Public Supabase anon key for JWT verification |
 | `RAZORPAY_KEY_ID` | — | Public Razorpay Key ID exposed via `/api/payments/config` |
+| `PAYPAL_CLIENT_ID` | — | Public/server PayPal REST App Client ID |
 | `STRIPE_PUBLISHABLE_KEY` | — | Optional public Stripe publishable key |
 | `EMAIL_FROM` | — | Verified Resend sender address (e.g., `orders@mktraders.in`) |
 
@@ -50,6 +59,9 @@
 | `TURNSTILE_SECRET_KEY` | Production Anti-Spam | Server-side Cloudflare Turnstile token verification |
 | `RAZORPAY_KEY_SECRET` | Razorpay Live Payments (Primary) | Order creation, HMAC-SHA256 payment verification, and live refunds |
 | `RAZORPAY_WEBHOOK_SECRET` | Razorpay Webhooks | HMAC-SHA256 webhook signature verification |
+| `PAYPAL_CLIENT_SECRET` | PayPal International Payments | PayPal OAuth2 client credentials for order creation, capture, and refunds |
+| `PAYPAL_WEBHOOK_ID` | PayPal Webhooks | PayPal Webhook ID used to verify `paypal-transmission-sig` |
+| `FX_RATE_API_URL` / `FX_RATES_JSON` | Foreign Currency Checkout | Server-authoritative FX feed URL or JSON rate table (required in staging/prod for non-INR orders) |
 | `STRIPE_SECRET_KEY` | Optional Stripe Backend | PaymentIntent creation, verification, and refunds |
 | `STRIPE_WEBHOOK_SECRET` | Optional Stripe Webhooks | `stripe-signature` verification |
 | `CASHFREE_CLIENT_ID` | Optional Cashfree Backend | Cashfree API authentication |

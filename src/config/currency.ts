@@ -355,6 +355,31 @@ export function formatCurrencyMajor(
 }
 
 /**
+ * Formats an order's authoritative locked currency and minor units when stored on the order,
+ * avoiding live FX re-conversion of historical orders. Falls back to base INR total otherwise.
+ */
+export function formatLockedOrderTotal(order: {
+  totalINR: number;
+  currency?: string | null;
+  providerCurrency?: string | null;
+  providerAmountSubunits?: number | null;
+}): string {
+  const lockedCurr = normalizeCurrencyCode(
+    order.providerCurrency || order.currency || 'INR',
+    'INR',
+  );
+  if (
+    lockedCurr !== 'INR' &&
+    typeof order.providerAmountSubunits === 'number' &&
+    Number.isFinite(order.providerAmountSubunits) &&
+    order.providerAmountSubunits > 0
+  ) {
+    return formatCurrencyMinorUnits(Math.round(order.providerAmountSubunits), lockedCurr);
+  }
+  return formatCurrencyMajor(Number(order.totalINR) || 0, 'INR');
+}
+
+/**
  * Suggests a display currency for a selected shipping country.
  * Strictly a non-binding suggestion — the customer always controls the final currency.
  */

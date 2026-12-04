@@ -998,23 +998,125 @@ export async function getPendingPaymentSession(
       const rows = (await res.json()) as Record<string, unknown>[];
       const row = rows[0];
       if (!row) return null;
+      const draft = (row.draft_order || {}) as Record<string, unknown>;
+      const fallbackCurrency = String(row.currency || 'INR');
       return {
         gatewayOrderId: String(row.gateway_order_id),
         orderNumber: String(row.order_number),
         provider: String(row.provider) as PendingPaymentSession['provider'],
         amountSubunits: Number(row.amount_subunits) || 0,
-        currency: String(row.currency || 'INR'),
+        currency: fallbackCurrency,
+        providerCurrency:
+          typeof draft.providerCurrency === 'string'
+            ? draft.providerCurrency
+            : mem?.providerCurrency || fallbackCurrency,
+        catalogCurrency:
+          typeof draft.catalogCurrency === 'string'
+            ? draft.catalogCurrency
+            : mem?.catalogCurrency || 'INR',
+        settlementCurrency:
+          typeof draft.settlementCurrency === 'string'
+            ? draft.settlementCurrency
+            : mem?.settlementCurrency || 'INR',
+        fxRate: typeof draft.fxRate === 'number' ? draft.fxRate : mem?.fxRate,
+        fxRateSource:
+          typeof draft.fxRateSource === 'string' ? draft.fxRateSource : mem?.fxRateSource,
+        fxRateTimestamp:
+          typeof draft.fxRateTimestamp === 'string'
+            ? draft.fxRateTimestamp
+            : mem?.fxRateTimestamp,
         method: String(row.method) as PendingPaymentSession['method'],
         createdAt: new Date(String(row.created_at || Date.now())).getTime(),
         guestAccessTokenHash: String(row.guest_access_token_hash || ''),
         guestAccessToken: mem?.guestAccessToken,
-        draftOrder: (row.draft_order || {}) as Record<string, unknown>,
+        draftOrder: draft,
       };
     }
     return null;
   }
 
   return mem;
+}
+
+export async function loadPersistedGatewayPrefs(env: Env): Promise<GatewayPrefs> {
+  if (isSupabaseConfigured(env)) {
+    try {
+      const res = await supabaseAdminFetch(
+        env,
+        'business_settings?id=eq.default&select=gateway_prefs&limit=1',
+        { method: 'GET' },
+      );
+      if (res && res.ok) {
+        const rows = (await res.json()) as Array<{ gateway_prefs?: Record<string, unknown> }>;
+        const gp = rows[0]?.gateway_prefs;
+        if (gp && typeof gp === 'object') {
+          if (
+            typeof gp.preferredProvider === 'string' &&
+            ['auto', 'razorpay', 'paypal', 'stripe', 'cashfree'].includes(gp.preferredProvider)
+          ) {
+            runtimeState.gatewayPrefs.preferredProvider =
+              gp.preferredProvider as GatewayPrefs['preferredProvider'];
+          }
+          if (gp.enabledMethods && typeof gp.enabledMethods === 'object') {
+            const em = gp.enabledMethods as Record<string, unknown>;
+            for (const key of Object.keys(runtimeState.gatewayPrefs.enabledMethods) as Array<
+              keyof GatewayPrefs['enabledMethods']
+            >) {
+              if (typeof em[key] === 'boolean') {
+                runtimeState.gatewayPrefs.enabledMethods[key] = em[key] as boolean;
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall back cleanly to runtimeState.gatewayPrefs if DB read fails transiently
+    }
+  }
+  return runtimeState.gatewayPrefs;
+}
+
+export async function savePersistedGatewayPrefs(
+  env: Env,
+  prefs: GatewayPrefs,
+): Promise<{ ok: boolean; error?: string }> {
+  if (isSupabaseConfigured(env)) {
+    const nowIso = new Date().toISOString();
+    const patchRes = await supabaseAdminFetch(env, 'business_settings?id=eq.default', {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify({
+        gateway_prefs: prefs,
+        updated_at: nowIso,
+      }),
+    });
+    if (patchRes && patchRes.ok) {
+      const rows = (await patchRes.json().catch(() => [])) as unknown[];
+      if (rows.length > 0) {
+        return { ok: true };
+      }
+    }
+
+    const upsertRes = await supabaseAdminFetch(env, 'business_settings', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        id: 'default',
+        gateway_prefs: prefs,
+        updated_at: nowIso,
+      }),
+    });
+    if (!upsertRes || !upsertRes.ok) {
+      const inspected = await inspectSupabaseError(
+        'save_gateway_prefs',
+        upsertRes,
+        'Failed to persist payment gateway settings to database.',
+      );
+      return { ok: false, error: inspected.safeMessage };
+    }
+  }
+
+  return { ok: true };
 }
 
 export async function deletePendingPaymentSession(

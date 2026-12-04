@@ -28,6 +28,7 @@ import { ProductCard } from '../components/ProductCard';
 import { SeoHead } from '../components/SeoHead';
 import { INDIAN_STATES } from '../config/business';
 import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
+import { formatLockedOrderTotal } from '../config/currency';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeTrackingHandoff } from '../lib/handoff';
@@ -1020,8 +1021,8 @@ export function AccountPage() {
                                   </div>
                                 )}
                                 <div className="flex justify-between font-bold text-[#141914] pt-1 border-t border-[#EFEAE0]">
-                                  <span>Total</span>
-                                  <span className="tabular-nums">{formatPrice(order.totalINR)}</span>
+                                  <span>Total ({order.providerCurrency || order.currency || 'INR'})</span>
+                                  <span className="tabular-nums">{formatLockedOrderTotal(order)}</span>
                                 </div>
                               </div>
                             </div>
@@ -1063,7 +1064,7 @@ export function AccountPage() {
                                 Track Status
                               </button>
                               <span className="font-bold text-sm text-[#173F32] tabular-nums">
-                                Total: {formatPrice(order.totalINR)}
+                                Total: {formatLockedOrderTotal(order)}
                               </span>
                             </div>
                           </div>

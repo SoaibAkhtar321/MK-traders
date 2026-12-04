@@ -13,14 +13,19 @@ import {
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
+import { formatCurrencyMinorUnits, normalizeCurrencyCode } from '../../config/currency';
 import { useStore } from '../../context/StoreContext';
 import {
+  fetchAdminDisputes,
   fetchAdminPaymentChecklist,
+  fetchAdminPaymentsLedger,
   patchAdminGatewaySettings,
   triggerAdminPaymentReconcile,
 } from '../../services/paymentGateway';
 import {
+  PaymentDisputeRecord,
   PaymentGatewayPublicConfig,
+  PaymentLedgerRecord,
   PaymentMethodId,
   PaymentReconcileResult,
   PaymentSetupChecklist,
@@ -40,7 +45,8 @@ const METHOD_LABELS: { id: PaymentMethodId; label: string; desc: string }[] = [
   { id: 'card', label: 'Domestic Debit / Credit Cards', desc: 'Visa, Mastercard, and RuPay domestic cards (requires live gateway)' },
   { id: 'netbanking', label: 'Indian Net Banking', desc: 'Retail and corporate bank portals (requires live gateway)' },
   { id: 'international_card', label: 'International Multi-Currency Cards', desc: 'Global Visa / Mastercard / Amex checkout (requires live gateway)' },
-  { id: 'bank_transfer', label: 'Direct Bank Transfer (NEFT / RTGS / SWIFT)', desc: 'Manual UTR verification for bulk & export orders' },
+  { id: 'paypal', label: 'PayPal (International Foreign Currencies)', desc: 'PayPal Orders v2 hosted checkout for international non-INR buyers' },
+  { id: 'bank_transfer', label: 'Direct Bank Transfer (NEFT / RTGS / SWIFT)', desc: 'Manual UTR / SWIFT verification for bulk & export orders' },
 ];
 
 export function AdminPaymentsTab({
@@ -55,12 +61,20 @@ export function AdminPaymentsTab({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [origin, setOrigin] = useState('');
   const [checklist, setChecklist] = useState<PaymentSetupChecklist | null>(null);
+  const [ledgerRows, setLedgerRows] = useState<PaymentLedgerRecord[]>([]);
+  const [disputeRows, setDisputeRows] = useState<PaymentDisputeRecord[]>([]);
   const [reconciling, setReconciling] = useState(false);
   const [lastReconcile, setLastReconcile] = useState<PaymentReconcileResult | null>(null);
 
   const loadChecklist = useCallback(async () => {
-    const res = await fetchAdminPaymentChecklist(adminToken);
-    if (res) setChecklist(res);
+    const [chkRes, ledgerRes, disputesRes] = await Promise.all([
+      fetchAdminPaymentChecklist(adminToken),
+      fetchAdminPaymentsLedger(adminToken, { limit: 20 }),
+      fetchAdminDisputes(adminToken, { limit: 20 }),
+    ]);
+    if (chkRes) setChecklist(chkRes);
+    if (ledgerRes) setLedgerRows(ledgerRes.payments);
+    if (disputesRes) setDisputeRows(disputesRes.disputes);
   }, [adminToken]);
 
   useEffect(() => {
@@ -74,24 +88,28 @@ export function AdminPaymentsTab({
       [methodId]: !gatewayConfig.enabledMethods[methodId],
     };
     setSaving(true);
-    const updated = await patchAdminGatewaySettings(adminToken, { enabledMethods: nextMethods });
+    const res = await patchAdminGatewaySettings(adminToken, { enabledMethods: nextMethods });
     setSaving(false);
-    if (updated) {
-      onGatewayChange(updated);
-      showToast('Checkout payment methods updated.');
+    if (!res.ok) {
+      showToast(res.error);
+      return;
     }
+    onGatewayChange(res.config);
+    showToast('Checkout payment methods updated.');
   };
 
   const handlePreferredProvider = async (
-    preferredProvider: 'auto' | 'razorpay' | 'stripe' | 'cashfree',
+    preferredProvider: 'auto' | 'razorpay' | 'paypal' | 'stripe' | 'cashfree',
   ) => {
     setSaving(true);
-    const updated = await patchAdminGatewaySettings(adminToken, { preferredProvider });
+    const res = await patchAdminGatewaySettings(adminToken, { preferredProvider });
     setSaving(false);
-    if (updated) {
-      onGatewayChange(updated);
-      showToast(`Preferred payment provider set to ${preferredProvider.toUpperCase()}.`);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
     }
+    onGatewayChange(res.config);
+    showToast(`Preferred payment provider set to ${preferredProvider.toUpperCase()}.`);
   };
 
   const handleCopy = (label: string, text: string) => {
@@ -134,6 +152,18 @@ export function AdminPaymentsTab({
       webhookUrl: `${origin}${gatewayConfig.webhookPaths.razorpay}`,
     },
     {
+      id: 'paypal' as const,
+      name: 'PayPal',
+      region: 'International Foreign Currency Checkout (Non-INR)',
+      configured: Boolean(gatewayConfig.providers.paypal?.configured),
+      webhookConfigured: Boolean(gatewayConfig.providers.paypal?.webhookConfigured),
+      publicInfo: gatewayConfig.providers.paypal?.clientId
+        ? `Client ID: ${gatewayConfig.providers.paypal.clientId.slice(0, 14)}... (${gatewayConfig.providers.paypal.env})`
+        : 'Not connected yet',
+      envVars: ['PAYPAL_CLIENT_ID', 'PAYPAL_CLIENT_SECRET', 'PAYPAL_WEBHOOK_ID', 'PAYPAL_ENV'],
+      webhookUrl: `${origin}${gatewayConfig.webhookPaths.paypal || '/api/payments/webhook/paypal'}`,
+    },
+    {
       id: 'stripe' as const,
       name: 'Stripe',
       region: 'Global Multi-Currency Cards & International Buyers',
@@ -174,9 +204,14 @@ export function AdminPaymentsTab({
         { group: 'Razorpay', label: 'RAZORPAY_KEY_ID', ok: checklist.checks.razorpayKeyId },
         { group: 'Razorpay', label: 'RAZORPAY_KEY_SECRET', ok: checklist.checks.razorpayKeySecret },
         { group: 'Razorpay', label: 'RAZORPAY_WEBHOOK_SECRET', ok: checklist.checks.razorpayWebhookSecret },
+        { group: 'Razorpay', label: 'RAZORPAY_INTERNATIONAL_ENABLED', ok: Boolean(checklist.checks.razorpayInternationalEnabled) },
+        { group: 'PayPal', label: 'PAYPAL_CLIENT_ID', ok: Boolean(checklist.checks.paypalClientId) },
+        { group: 'PayPal', label: 'PAYPAL_CLIENT_SECRET', ok: Boolean(checklist.checks.paypalClientSecret) },
+        { group: 'PayPal', label: 'PAYPAL_WEBHOOK_ID', ok: Boolean(checklist.checks.paypalWebhookId) },
         { group: 'Stripe', label: 'STRIPE_PUBLISHABLE_KEY', ok: checklist.checks.stripePublishableKey },
         { group: 'Stripe', label: 'STRIPE_SECRET_KEY', ok: checklist.checks.stripeSecretKey },
         { group: 'Stripe', label: 'STRIPE_WEBHOOK_SECRET', ok: checklist.checks.stripeWebhookSecret },
+        { group: 'Stripe', label: 'STRIPE_INDIA_ELIGIBLE', ok: Boolean(checklist.checks.stripeIndiaEligible) },
         { group: 'Cashfree', label: 'CASHFREE_CLIENT_ID', ok: checklist.checks.cashfreeClientId },
         { group: 'Cashfree', label: 'CASHFREE_CLIENT_SECRET', ok: checklist.checks.cashfreeClientSecret },
         { group: 'Cashfree', label: 'CASHFREE_WEBHOOK_SECRET', ok: checklist.checks.cashfreeWebhookSecret },
@@ -329,7 +364,7 @@ export function AdminPaymentsTab({
       </div>
 
       {/* Supported Providers Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {providerCards.map((p) => (
           <div
             key={p.id}
@@ -421,7 +456,7 @@ export function AdminPaymentsTab({
             Choose which configured gateway takes priority when multiple provider keys are added to server environment variables.
           </p>
           <div className="grid grid-cols-2 gap-2">
-            {(['auto', 'razorpay', 'stripe', 'cashfree'] as const).map((prov) => {
+            {(['auto', 'razorpay', 'paypal', 'stripe', 'cashfree'] as const).map((prov) => {
               const active = gatewayConfig.preferredProvider === prov;
               return (
                 <button
@@ -482,6 +517,109 @@ export function AdminPaymentsTab({
               );
             })}
           </div>
+        </div>
+      </div>
+
+      {/* Gateway Payment Ledger & Disputes Monitor */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <div className="lg:col-span-7 bg-white rounded-xl border border-[#DFD7C8] overflow-hidden">
+          <div className="px-5 py-4 border-b border-[#EFEAE0] flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-[#141914]">Recent Payment Ledger</h3>
+              <p className="text-[11px] text-[#2E352D]">
+                Gateway attempts, currency minor units, refunds, and reconciliation status
+              </p>
+            </div>
+            <span className="text-[11px] font-bold text-[#173F32]">
+              {ledgerRows.length} recent
+            </span>
+          </div>
+          {ledgerRows.length === 0 ? (
+            <div className="p-6 text-xs text-[#2E352D] text-center">
+              No payment ledger entries recorded yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-[#FAF8F4] border-b border-[#EFEAE0] text-[#141914]">
+                  <tr>
+                    <th className="py-2 px-3 font-bold">Order</th>
+                    <th className="py-2 px-3 font-bold">Provider</th>
+                    <th className="py-2 px-3 font-bold text-right">Amount</th>
+                    <th className="py-2 px-3 font-bold">Status</th>
+                    <th className="py-2 px-3 font-bold">Refund</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#EFEAE0]">
+                  {ledgerRows.map((row) => {
+                    const curr = normalizeCurrencyCode(row.providerCurrency || row.currency, 'INR');
+                    return (
+                      <tr key={row.id} className="hover:bg-[#FAF8F4]/70">
+                        <td className="py-2 px-3 font-mono font-semibold text-[#173F32]">
+                          {row.orderNumber}
+                        </td>
+                        <td className="py-2 px-3 uppercase font-semibold text-[#141914]">
+                          {row.provider}
+                        </td>
+                        <td className="py-2 px-3 text-right font-bold tabular-nums text-[#141914]">
+                          {formatCurrencyMinorUnits(row.amountSubunits, curr)}
+                        </td>
+                        <td className="py-2 px-3 uppercase text-[11px] font-semibold">
+                          {row.status}
+                        </td>
+                        <td className="py-2 px-3 text-[11px] text-[#2E352D]">
+                          {row.refundedAmountSubunits > 0
+                            ? `${formatCurrencyMinorUnits(row.refundedAmountSubunits, curr)} (${row.refundStatus})`
+                            : row.refundStatus}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-5 bg-white rounded-xl border border-[#DFD7C8] overflow-hidden">
+          <div className="px-5 py-4 border-b border-[#EFEAE0] flex items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-bold text-[#141914]">Chargebacks &amp; Disputes</h3>
+              <p className="text-[11px] text-[#2E352D]">
+                Gateway disputes synchronized from provider webhooks
+              </p>
+            </div>
+            <span className="text-[11px] font-bold text-[#8F2420]">
+              {disputeRows.length} total
+            </span>
+          </div>
+          {disputeRows.length === 0 ? (
+            <div className="p-6 text-xs text-[#2E352D] text-center">
+              No payment disputes recorded.
+            </div>
+          ) : (
+            <div className="divide-y divide-[#EFEAE0]">
+              {disputeRows.map((d) => {
+                const curr = normalizeCurrencyCode(d.currency, 'INR');
+                return (
+                  <div key={d.id} className="p-3.5 text-xs space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-[#141914]">
+                        {d.orderNumber || d.providerDisputeId}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-red-50 border border-red-200 text-red-900 text-[10.5px] font-bold uppercase">
+                        {d.status.replace(/_/g, ' ')}
+                      </span>
+                    </div>
+                    <p className="text-[#2E352D] tabular-nums">
+                      {d.provider.toUpperCase()} · {formatCurrencyMinorUnits(d.amountSubunits, curr)}
+                      {d.reasonCode ? ` · ${d.reasonCode}` : ''}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -29,12 +29,15 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeOrderConfirmationHandoff } from '../lib/handoff';
+import { formatCurrencyMinorUnits } from '../config/currency';
 import {
   DEFAULT_PAYMENT_CONFIG,
   createPaymentOrder,
+  fetchAuthoritativeOrderQuote,
   fetchPaymentGatewayConfig,
   loadRazorpayCheckoutScript,
   verifyPaymentOrder,
+  type AuthoritativeOrderQuoteResponse,
 } from '../services/paymentGateway';
 import { paymentSandboxService } from '../services/storeServices';
 import {
@@ -69,11 +72,13 @@ export function PaymentPage() {
   const searchParams = useSearchParams();
   const isDirectBuyNow = searchParams?.get('mode') === 'buy-now';
   const paypalReturnFlag = searchParams?.get('paypal_return') === '1';
-  const paypalCancelFlag = searchParams?.get('paypal_cancel') === '1';
+  const paypalCancelFlag =
+    searchParams?.get('paypal_cancel') === '1' || searchParams?.get('paypal_cancelled') === '1';
   const paypalTokenParam = searchParams?.get('token') || '';
 
   const { isAuthenticated, profile, accessToken } = useAuth();
   const {
+    hasHydrated,
     businessSettings,
     reconciledCartItems,
     directCheckoutItem,
@@ -92,8 +97,9 @@ export function PaymentPage() {
   const [gatewayConfig, setGatewayConfig] = useState<PaymentGatewayPublicConfig>(
     DEFAULT_PAYMENT_CONFIG,
   );
+  const [serverQuote, setServerQuote] = useState<AuthoritativeOrderQuoteResponse | null>(null);
   const [selectedMethod, setSelectedMethod] = useState<PaymentMethodId>(
-    isIndia ? 'upi' : 'international_card',
+    checkoutDraft?.selectedPaymentMethod || (isIndia ? 'upi' : 'international_card'),
   );
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -110,6 +116,10 @@ export function PaymentPage() {
     fetchPaymentGatewayConfig().then((cfg) => {
       if (!active) return;
       setGatewayConfig(cfg);
+      if (checkoutDraft?.selectedPaymentMethod) {
+        setSelectedMethod(checkoutDraft.selectedPaymentMethod);
+        return;
+      }
       if (isIndia) {
         if (cfg.mode !== 'live' && bankTransferConfigured) {
           setSelectedMethod('bank_transfer');
@@ -130,7 +140,7 @@ export function PaymentPage() {
     return () => {
       active = false;
     };
-  }, [bankTransferConfigured, isIndia]);
+  }, [bankTransferConfigured, isIndia, checkoutDraft?.selectedPaymentMethod]);
 
   const availableTabs = useMemo(() => {
     const caps = gatewayConfig.capabilities;
@@ -220,6 +230,34 @@ export function PaymentPage() {
     router.push('/order-confirmation');
   };
 
+  useEffect(() => {
+    if (!checkoutDraft || activeItems.length === 0) {
+      setServerQuote(null);
+      return;
+    }
+    let active = true;
+    fetchAuthoritativeOrderQuote({
+      items: activeItems.map((i) => ({
+        productId: i.productId,
+        variantId: i.variantId,
+        quantity: i.quantity,
+        selectedSize: i.selectedSize,
+        selectedColor: i.selectedColor,
+      })),
+      shippingMethod: isIndia ? checkoutDraft.shippingMethod : 'international_quote',
+      countryCode: checkoutDraft.customer.countryCode || 'IN',
+      currency: isIndia ? 'INR' : region.currency,
+      promoCode,
+    }).then((res) => {
+      if (active && res.ok) {
+        setServerQuote(res.data);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [checkoutDraft, activeItems, isIndia, region.currency, promoCode]);
+
   // Handle PayPal approval redirect return (?paypal_return=1&token=<PAYPAL_ORDER_ID>)
   useEffect(() => {
     if (paypalCancelFlag) {
@@ -253,16 +291,46 @@ export function PaymentPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paypalReturnFlag, paypalCancelFlag, paypalTokenParam]);
 
+  if (!hasHydrated) {
+    return (
+      <section className="max-w-3xl mx-auto px-4 py-20 text-center">
+        <p className="text-sm text-[#2E352D]">Restoring checkout session...</p>
+      </section>
+    );
+  }
+
   if (!checkoutDraft || activeItems.length === 0) {
-    if (paypalReturnFlag && isProcessing) {
+    if (paypalReturnFlag || paypalCancelFlag) {
       return (
-        <section className="max-w-3xl mx-auto px-4 py-20 text-center">
-          <h1 className="font-serif text-3xl font-semibold text-[#141914] mb-3">
-            Verifying Your PayPal Payment...
+        <section className="max-w-3xl mx-auto px-4 py-20 text-center space-y-4">
+          <h1 className="font-serif text-3xl font-semibold text-[#141914]">
+            {paypalCancelFlag
+              ? 'PayPal Checkout Cancelled'
+              : isProcessing
+              ? 'Verifying Your PayPal Payment...'
+              : 'PayPal Verification Notice'}
           </h1>
           <p className="text-sm text-[#2E352D]">
-            {statusMessage || 'Confirming capture with PayPal and locking your order.'}
+            {errorBanner ||
+              statusMessage ||
+              'Confirming capture with PayPal and locking your order.'}
           </p>
+          {!isProcessing && (
+            <div className="flex flex-wrap justify-center gap-3 pt-2">
+              <Link
+                href={checkoutPath}
+                className="px-6 py-3 bg-[#173F32] text-white text-xs font-semibold rounded-lg hover:bg-[#102B24]"
+              >
+                Return to Checkout
+              </Link>
+              <Link
+                href="/track-order"
+                className="px-6 py-3 border border-[#173F32] text-[#173F32] text-xs font-semibold rounded-lg hover:bg-[#ECE4D5]"
+              >
+                Track Existing Order
+              </Link>
+            </div>
+          )}
         </section>
       );
     }
@@ -316,7 +384,10 @@ export function PaymentPage() {
   const intlCaps = gatewayConfig.capabilities?.international;
   const isDomesticOnlineLive = gatewayConfig.mode === 'live';
   const isInternationalCardLive = Boolean(intlCaps?.cardsViaRazorpay);
-  const isPayPalLive = Boolean(intlCaps?.paypal);
+  const paypalSupportedForCurrency =
+    Boolean(intlCaps?.paypal) &&
+    (!intlCaps?.paypalCurrencies?.length || intlCaps.paypalCurrencies.includes(region.currency));
+  const isPayPalLive = paypalSupportedForCurrency;
 
   const isSelectedMethodAvailable = (() => {
     if (selectedMethod === 'bank_transfer') {
@@ -332,6 +403,17 @@ export function PaymentPage() {
     }
     return isIndia && isDomesticOnlineLive;
   })();
+
+  const formattedPayableDisplay =
+    !isIndia &&
+    serverQuote?.pricing.presentmentCurrency &&
+    serverQuote.pricing.presentmentCurrency !== 'INR' &&
+    typeof serverQuote.pricing.presentmentTotalSubunits === 'number'
+      ? formatCurrencyMinorUnits(
+          serverQuote.pricing.presentmentTotalSubunits,
+          serverQuote.pricing.presentmentCurrency,
+        )
+      : formatPrice(serverQuote?.pricing.totalINR ?? finalPayableINR);
 
   const isOnlineGatewayLive = isIndia
     ? isDomesticOnlineLive
@@ -868,10 +950,10 @@ export function PaymentPage() {
                       {isProcessing
                         ? statusMessage || 'Processing...'
                         : selectedMethod === 'bank_transfer'
-                        ? `Place ${isIndia ? 'Bank Transfer' : 'SWIFT Wire'} Order (${formatPrice(finalPayableINR)})`
+                        ? `Place ${isIndia ? 'Bank Transfer' : 'SWIFT Wire'} Order (${formattedPayableDisplay})`
                         : selectedMethod === 'paypal'
-                        ? `Continue to PayPal (${formatPrice(finalPayableINR)})`
-                        : `Pay ${formatPrice(finalPayableINR)} Securely`}
+                        ? `Continue to PayPal (${formattedPayableDisplay})`
+                        : `Pay ${formattedPayableDisplay} Securely`}
                     </TactileButton>
                   </div>
                 )}
@@ -914,15 +996,15 @@ export function PaymentPage() {
                 <div className="flex justify-between">
                   <dt className="text-[#2E352D]">Subtotal</dt>
                   <dd className="tabular-nums font-semibold text-[#141914]">
-                    {formatPrice(activeSubtotalINR)}
+                    {formatPrice(serverQuote?.pricing.subtotalINR ?? activeSubtotalINR)}
                   </dd>
                 </div>
 
-                {activeDiscountINR > 0 && (
+                {(serverQuote?.pricing.discountINR ?? activeDiscountINR) > 0 && (
                   <div className="flex justify-between text-[#173F32]">
                     <dt className="font-medium">Discount ({promoCode})</dt>
                     <dd className="tabular-nums font-semibold">
-                      -{formatPrice(activeDiscountINR)}
+                      -{formatPrice(serverQuote?.pricing.discountINR ?? activeDiscountINR)}
                     </dd>
                   </div>
                 )}
@@ -940,17 +1022,27 @@ export function PaymentPage() {
 
                 {isIndia && gstPercent > 0 && (
                   <div className="flex justify-between">
-                    <dt className="text-[#2E352D]">GST ({gstPercent}%)</dt>
+                    <dt className="text-[#2E352D]">GST ({serverQuote?.pricing.taxRatePercent ?? gstPercent}%)</dt>
                     <dd className="tabular-nums font-semibold text-[#141914]">
-                      {formatPrice(taxINR)}
+                      {formatPrice(serverQuote?.pricing.taxINR ?? taxINR)}
                     </dd>
                   </div>
                 )}
 
                 <div className="pt-3 border-t border-[#DED6C6] flex justify-between items-baseline">
                   <dt className="font-bold text-[#141914]">Payable Total</dt>
-                  <dd className="text-2xl font-bold text-[#141914] tabular-nums">
-                    {formatPrice(finalPayableINR)}
+                  <dd className="text-right">
+                    <span className="block text-2xl font-bold text-[#141914] tabular-nums">
+                      {formattedPayableDisplay}
+                    </span>
+                    {!isIndia &&
+                      serverQuote?.pricing.presentmentCurrency &&
+                      serverQuote.pricing.presentmentCurrency !== 'INR' && (
+                        <span className="block text-[11px] text-[#4A5248] mt-0.5">
+                          Base INR {(serverQuote.pricing.totalINR ?? finalPayableINR).toLocaleString('en-IN')} ·{' '}
+                          {serverQuote.pricing.fxRateSource || 'server-fx'}
+                        </span>
+                      )}
                   </dd>
                 </div>
               </dl>

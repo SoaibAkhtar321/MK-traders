@@ -467,6 +467,8 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     (businessSettings.announcementMessages || []).join('\n'),
   );
   const [settingsSaved, setSettingsSaved] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
 
   const handleSessionExpired = useCallback(
     (reason = 'Your admin session expired or was revoked. Please sign in again.') => {
@@ -1353,8 +1355,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     setProductImportPreview(null);
   };
 
-  const handleSaveBusinessSettings = (e: React.FormEvent) => {
+  const handleSaveBusinessSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSettingsError(null);
     const parsedAnnouncements = announcementsText
       .split('\n')
       .map((line) => line.trim())
@@ -1396,18 +1399,27 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       gstPercent: Math.min(28, Math.max(0, Number(settingsForm.gstPercent ?? 5))),
     };
 
-    updateBusinessSettings(nextSettings);
     if (adminToken) {
-      void patchAdminSettings(
+      setSettingsSaving(true);
+      const res = await patchAdminSettings(
         adminToken,
         nextSettings as unknown as Record<string, unknown>,
-      ).then((res) => {
-        if (!res.ok && res.status === 401) {
+      );
+      setSettingsSaving(false);
+      if (!res.ok) {
+        if (res.status === 401) {
           handleSessionExpired(res.error);
+          return;
         }
-      });
+        setSettingsError(res.error || 'Could not save store settings.');
+        showToast(res.error || 'Could not save store settings.');
+        return;
+      }
     }
+
+    updateBusinessSettings(nextSettings);
     setSettingsSaved(true);
+    showToast('Store settings saved.');
     setTimeout(() => setSettingsSaved(false), 2200);
   };
 
@@ -3927,11 +3939,17 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                 </div>
 
                 <div className="pt-3 border-t border-[#EFEAE0] flex flex-wrap items-center justify-between gap-3">
+                  {settingsError && (
+                    <p role="alert" className="text-xs font-semibold text-[#8F2420] w-full">
+                      {settingsError}
+                    </p>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
                       resetBusinessSettings();
                       setSettingsForm(businessSettings);
+                      setSettingsError(null);
                     }}
                     className="h-10 px-4 rounded-lg border border-[#CFC6B4] bg-white text-xs font-bold text-[#141914] inline-flex items-center gap-1.5 cursor-pointer"
                   >
@@ -3941,9 +3959,12 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
 
                   <button
                     type="submit"
-                    className="h-10 px-6 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+                    disabled={settingsSaving}
+                    className="h-10 px-6 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
                   >
-                    {settingsSaved ? (
+                    {settingsSaving ? (
+                      <span>Saving Settings...</span>
+                    ) : settingsSaved ? (
                       <>
                         <Check className="w-4 h-4 text-[#F0D89B]" />
                         <span>Settings Saved</span>

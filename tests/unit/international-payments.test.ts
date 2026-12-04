@@ -1,22 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { formatMoney, getRegionByCurrency } from '../../src/config/business';
+import { BUSINESS_CONFIG, formatMoney, getRegionByCurrency } from '../../src/config/business';
 import {
   convertInrMajorToCurrencyMinor,
   formatCurrencyMinorUnits,
+  formatLockedOrderTotal,
   formatMinorUnitsDecimal,
   majorToMinorUnits,
   minorToMajorUnits,
   validatePostalCodeForCountry,
 } from '../../src/config/currency';
+import { buildWorkerEnv } from '../../src/lib/workerBridge';
 import { hmacSha256Hex } from '../../worker/lib/crypto';
 import { clearFxRateCache, resolveFxRateForCurrency } from '../../worker/lib/fxRates';
 import { resetRuntimeState, runtimeState } from '../../worker/lib/state';
 import { computeLocalAnalytics } from '../../worker/modules/analytics';
 import { resolveSafeRedirectUrl } from '../../worker/modules/auth';
+import { buildOrderEmailTemplate } from '../../worker/modules/notifications';
 import { handleOrderRoutes, validateAndPriceOrderItems } from '../../worker/modules/orders';
-import { handlePaymentRoutes } from '../../worker/modules/payments';
+import { handlePaymentRoutes, reconcilePendingPayments } from '../../worker/modules/payments';
 import type { Env, R2BucketBinding } from '../../worker/types';
 
 function makeEnv(overrides: Partial<Env> = {}): Env {
@@ -1351,3 +1354,580 @@ describe('security hardening, mixed-currency analytics & Cloudflare deployment i
     expect(pkg.scripts['cf:deploy']).not.toContain('production');
   });
 });
+
+describe('audit remediation regressions: migrations, workerBridge, webhooks, reconciliation, bank_transfer & reporting', () => {
+  it('verifies SQL migrations 0014 and 0015 converge schema, PayPal constraint, order_refunds indexes, and refund-netted analytics', () => {
+    const root = process.cwd();
+    const sql14 = fs.readFileSync(
+      path.join(root, 'supabase/migrations/0014_international_multicurrency_payments.sql'),
+      'utf8',
+    );
+    const sql15 = fs.readFileSync(
+      path.join(root, 'supabase/migrations/0015_remediate_schema_and_analytics.sql'),
+      'utf8',
+    );
+
+    expect(sql14).toContain('ON public.order_refunds(order_number, idempotency_key)');
+    expect(sql15).toContain("CHECK (provider IN ('razorpay', 'paypal', 'stripe', 'cashfree', 'bank_transfer', 'cod', 'sandbox'))");
+    expect(sql15).toContain('ADD COLUMN IF NOT EXISTS gateway_prefs jsonb');
+    expect(sql15).toContain('CREATE OR REPLACE FUNCTION public.create_order_atomic(');
+    expect(sql15).toContain("p_inventory_mode text default 'none'");
+    expect(sql15).toContain('CREATE UNIQUE INDEX IF NOT EXISTS idx_order_refunds_idempotency_key_unique');
+    expect(sql15).toContain('ON public.order_refunds(order_number, idempotency_key)');
+    expect(sql15).toContain('refunded_subunits');
+    expect(sql15).toContain('net_subunits');
+  });
+
+  it('forwards all international, PayPal, and FX environment bindings in workerBridge', () => {
+    const env = buildWorkerEnv(
+      {
+        PAYPAL_ENV: 'live',
+        PAYPAL_CLIENT_ID: 'pp_live_id',
+        PAYPAL_CLIENT_SECRET: 'pp_live_sec',
+        PAYPAL_WEBHOOK_ID: 'WH-LIVE-1',
+        PAYPAL_SUPPORTED_CURRENCIES: 'USD,EUR,GBP',
+        RAZORPAY_INTERNATIONAL_ENABLED: 'true',
+        RAZORPAY_SUPPORTED_CURRENCIES: 'INR,USD,AED',
+        RAZORPAY_ENABLED_NETWORKS: 'visa,mastercard',
+        STRIPE_INDIA_ELIGIBLE: 'false',
+        APPLE_PAY_ENABLED: 'false',
+        GOOGLE_PAY_ENABLED: 'false',
+        FX_RATE_API_URL: 'https://fx.internal/rates',
+        FX_RATES_JSON: '{"USD":0.012}',
+        FX_RATE_MAX_AGE_SECONDS: '1800',
+      },
+      {} as NodeJS.ProcessEnv,
+    );
+
+    expect(env.PAYPAL_ENV).toBe('live');
+    expect(env.PAYPAL_CLIENT_ID).toBe('pp_live_id');
+    expect(env.PAYPAL_CLIENT_SECRET).toBe('pp_live_sec');
+    expect(env.PAYPAL_WEBHOOK_ID).toBe('WH-LIVE-1');
+    expect(env.PAYPAL_SUPPORTED_CURRENCIES).toBe('USD,EUR,GBP');
+    expect(env.RAZORPAY_INTERNATIONAL_ENABLED).toBe('true');
+    expect(env.RAZORPAY_SUPPORTED_CURRENCIES).toBe('INR,USD,AED');
+    expect(env.RAZORPAY_ENABLED_NETWORKS).toBe('visa,mastercard');
+    expect(env.STRIPE_INDIA_ELIGIBLE).toBe('false');
+    expect(env.APPLE_PAY_ENABLED).toBe('false');
+    expect(env.GOOGLE_PAY_ENABLED).toBe('false');
+    expect(env.FX_RATE_API_URL).toBe('https://fx.internal/rates');
+    expect(env.FX_RATES_JSON).toBe('{"USD":0.012}');
+    expect(env.FX_RATE_MAX_AGE_SECONDS).toBe('1800');
+  });
+
+  it('handles multi-currency Razorpay & PayPal refund webhooks cleanly without INR/subunit drift or duplicate over-counting', async () => {
+    const env = makeEnv({
+      RAZORPAY_WEBHOOK_SECRET: 'rzp_wh_refund',
+      PAYPAL_CLIENT_ID: 'pp_cid',
+      PAYPAL_CLIENT_SECRET: 'pp_sec',
+      PAYPAL_WEBHOOK_ID: 'WH-PP-REFUND',
+    });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith('/v1/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'pp_tok', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/v1/notifications/verify-webhook-signature')) {
+        return new Response(JSON.stringify({ verification_status: 'SUCCESS' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const now = new Date().toISOString();
+    runtimeState.orders.push({
+      orderNumber: 'MKT-2026-RZPUSD',
+      createdAt: now,
+      updatedAt: now,
+      customer: US_CUSTOMER,
+      items: [],
+      subtotalINR: 10000,
+      discountINR: 0,
+      shippingINR: 0,
+      taxINR: 0,
+      totalINR: 10000,
+      refundedINR: 0,
+      currency: 'USD',
+      presentmentCurrency: 'USD',
+      presentmentAmountSubunits: 12000,
+      providerCurrency: 'USD',
+      providerAmountSubunits: 12000,
+      fxRateUsed: 0.012,
+      paymentProvider: 'razorpay',
+      gatewayOrderId: 'order_rzp_ref_usd',
+      gatewayPaymentId: 'pay_rzp_ref_usd',
+      paymentStatus: 'paid',
+      fulfillmentStatus: 'processing',
+      isGuestOrder: true,
+      orderNotes: '',
+    });
+
+    // Partial USD refund ($30.00 = 3000 cents = 25% of $120.00 => 2500 INR)
+    const rzpPartial = JSON.stringify({
+      id: 'evt_rzp_rf_1',
+      event: 'refund.processed',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_rzp_ref_usd',
+            order_id: 'order_rzp_ref_usd',
+            amount: 12000,
+            currency: 'USD',
+          },
+        },
+        refund: {
+          entity: {
+            id: 'rfnd_usd_partial_1',
+            payment_id: 'pay_rzp_ref_usd',
+            amount: 3000,
+            currency: 'USD',
+            status: 'processed',
+          },
+        },
+      },
+    });
+    const sig1 = await hmacSha256Hex(env.RAZORPAY_WEBHOOK_SECRET!, rzpPartial);
+    const res1 = await handlePaymentRoutes(
+      new Request('https://mktraders.in/api/payments/webhook/razorpay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-razorpay-signature': sig1 },
+        body: rzpPartial,
+      }),
+      env,
+      '/api/payments/webhook/razorpay',
+    );
+    expect(res1?.status).toBe(200);
+
+    const updatedRzp = runtimeState.orders.find((o) => o.orderNumber === 'MKT-2026-RZPUSD');
+    expect(updatedRzp?.paymentStatus).toBe('partially_refunded');
+    expect(updatedRzp?.refundedSubunits).toBe(3000);
+    expect(updatedRzp?.refundedINR).toBe(2500);
+
+    // Same refund_id via refund.created event must NOT double count
+    const rzpDupRefund = JSON.stringify({
+      id: 'evt_rzp_rf_dup_created',
+      event: 'refund.created',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_rzp_ref_usd',
+            order_id: 'order_rzp_ref_usd',
+            amount: 12000,
+            currency: 'USD',
+          },
+        },
+        refund: {
+          entity: {
+            id: 'rfnd_usd_partial_1',
+            payment_id: 'pay_rzp_ref_usd',
+            amount: 3000,
+            currency: 'USD',
+            status: 'processed',
+          },
+        },
+      },
+    });
+    const sigDup = await hmacSha256Hex(env.RAZORPAY_WEBHOOK_SECRET!, rzpDupRefund);
+    await handlePaymentRoutes(
+      new Request('https://mktraders.in/api/payments/webhook/razorpay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-razorpay-signature': sigDup },
+        body: rzpDupRefund,
+      }),
+      env,
+      '/api/payments/webhook/razorpay',
+    );
+    expect(updatedRzp?.refundedSubunits).toBe(3000);
+
+    // Second USD order refunded via PayPal PAYMENT.CAPTURE.REFUNDED
+    runtimeState.orders.push({
+      orderNumber: 'MKT-2026-PPUSD',
+      createdAt: now,
+      updatedAt: now,
+      customer: US_CUSTOMER,
+      items: [],
+      subtotalINR: 10000,
+      discountINR: 0,
+      shippingINR: 0,
+      taxINR: 0,
+      totalINR: 10000,
+      refundedINR: 0,
+      currency: 'USD',
+      presentmentCurrency: 'USD',
+      presentmentAmountSubunits: 12000,
+      providerCurrency: 'USD',
+      providerAmountSubunits: 12000,
+      fxRateUsed: 0.012,
+      paymentProvider: 'paypal',
+      gatewayOrderId: 'PAYPAL-ORD-REF',
+      gatewayPaymentId: 'PP-CAP-REF',
+      paymentStatus: 'paid',
+      fulfillmentStatus: 'processing',
+      isGuestOrder: true,
+      orderNotes: '',
+    });
+
+    const ppRefundBody = JSON.stringify({
+      id: 'WH-PP-RF-1',
+      event_type: 'PAYMENT.CAPTURE.REFUNDED',
+      resource: {
+        id: 'PP-REF-001',
+        amount: { currency_code: 'USD', value: '60.00' },
+        supplementary_data: { related_ids: { order_id: 'PAYPAL-ORD-REF', capture_id: 'PP-CAP-REF' } },
+      },
+    });
+    const ppRes = await handlePaymentRoutes(
+      new Request('https://mktraders.in/api/payments/webhook/paypal', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'paypal-auth-algo': 'SHA256withRSA',
+          'paypal-cert-url': 'https://api.sandbox.paypal.com/cert.pem',
+          'paypal-transmission-id': 'tx-rf-1',
+          'paypal-transmission-sig': 'valid',
+          'paypal-transmission-time': now,
+        },
+        body: ppRefundBody,
+      }),
+      env,
+      '/api/payments/webhook/paypal',
+    );
+    expect(ppRes?.status).toBe(200);
+    const updatedPp = runtimeState.orders.find((o) => o.orderNumber === 'MKT-2026-PPUSD');
+    expect(updatedPp?.paymentStatus).toBe('partially_refunded');
+    expect(updatedPp?.refundedSubunits).toBe(6000);
+    expect(updatedPp?.refundedINR).toBe(5000);
+  });
+
+  it('reconciles stale pending PayPal orders (confirms completed captures and marks VOIDED abandoned)', async () => {
+    const env = makeEnv({
+      PAYPAL_ENV: 'sandbox',
+      PAYPAL_CLIENT_ID: 'pp_rec_id',
+      PAYPAL_CLIENT_SECRET: 'pp_rec_sec',
+    });
+
+    const staleCreatedAt = new Date(Date.now() - 90 * 60 * 1000).toISOString();
+    runtimeState.orders.push(
+      {
+        orderNumber: 'MKT-PP-STALE-PAID',
+        createdAt: staleCreatedAt,
+        updatedAt: staleCreatedAt,
+        customer: US_CUSTOMER,
+        items: [],
+        subtotalINR: 5000,
+        discountINR: 0,
+        shippingINR: 0,
+        taxINR: 0,
+        totalINR: 5000,
+        currency: 'USD',
+        providerCurrency: 'USD',
+        providerAmountSubunits: 6000,
+        paymentProvider: 'paypal',
+        gatewayOrderId: 'PP-STALE-OK',
+        paymentStatus: 'pending',
+        fulfillmentStatus: 'pending',
+        isGuestOrder: true,
+        orderNotes: '',
+      },
+      {
+        orderNumber: 'MKT-PP-STALE-VOID',
+        createdAt: staleCreatedAt,
+        updatedAt: staleCreatedAt,
+        customer: US_CUSTOMER,
+        items: [],
+        subtotalINR: 5000,
+        discountINR: 0,
+        shippingINR: 0,
+        taxINR: 0,
+        totalINR: 5000,
+        currency: 'USD',
+        providerCurrency: 'USD',
+        providerAmountSubunits: 6000,
+        paymentProvider: 'paypal',
+        gatewayOrderId: 'PP-STALE-VOID',
+        paymentStatus: 'pending',
+        fulfillmentStatus: 'pending',
+        isGuestOrder: true,
+        orderNotes: '',
+      },
+    );
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith('/v1/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'pp_tok', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.endsWith('/v2/checkout/orders/PP-STALE-OK')) {
+        return new Response(
+          JSON.stringify({
+            id: 'PP-STALE-OK',
+            status: 'COMPLETED',
+            purchase_units: [{ payments: { captures: [{ id: 'CAP-STALE-1', status: 'COMPLETED' }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/v2/checkout/orders/PP-STALE-VOID')) {
+        return new Response(JSON.stringify({ id: 'PP-STALE-VOID', status: 'VOIDED' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const summary = await reconcilePendingPayments(env);
+    expect(summary.checkedCount).toBe(2);
+    expect(summary.confirmedPaidCount).toBe(1);
+    expect(summary.markedAbandonedCount).toBe(1);
+
+    const paidOrder = runtimeState.orders.find((o) => o.orderNumber === 'MKT-PP-STALE-PAID');
+    const voidOrder = runtimeState.orders.find((o) => o.orderNumber === 'MKT-PP-STALE-VOID');
+    expect(paidOrder?.paymentStatus).toBe('paid');
+    expect(paidOrder?.gatewayPaymentId).toBe('CAP-STALE-1');
+    expect(voidOrder?.paymentStatus).toBe('failed');
+    expect(voidOrder?.fulfillmentStatus).toBe('cancelled');
+  });
+
+  it('validates bank_transfer create-order + verify stock deduction and fails closed when bank details are placeholders', async () => {
+    const env = makeEnv({ FX_RATES_JSON: JSON.stringify({ USD: 0.012 }) });
+
+    const swiftCustomer = { ...US_CUSTOMER, email: 'swift-buyer@example.org' };
+
+    // 1. Fail closed with 503 BANK_TRANSFER_UNAVAILABLE when bankTransferPlaceholders contain placeholder tokens
+    const failRes = await handlePaymentRoutes(
+      new Request('https://mktraders.in/api/payments/create-order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '198.51.100.77' },
+        body: JSON.stringify({
+          items: SAMPLE_ITEMS,
+          customer: swiftCustomer,
+          currency: 'USD',
+          shippingMethod: 'international_quote',
+          paymentMethod: 'bank_transfer',
+        }),
+      }),
+      env,
+      '/api/payments/create-order',
+    );
+    expect(failRes?.status).toBe(503);
+    expect(((await failRes?.json()) as { code?: string }).code).toBe('BANK_TRANSFER_UNAVAILABLE');
+
+    // 2. When bank details are configured, create-order + verify deducts stock while staying paymentStatus: 'pending'
+    const origBank = { ...BUSINESS_CONFIG.bankTransferPlaceholders };
+    BUSINESS_CONFIG.bankTransferPlaceholders.bankName = 'HDFC Bank Trade Branch';
+    BUSINESS_CONFIG.bankTransferPlaceholders.accountNumber = '50200012345678';
+    BUSINESS_CONFIG.bankTransferPlaceholders.ifscCode = 'HDFC0000123';
+    try {
+      const createRes = await handlePaymentRoutes(
+        new Request('https://mktraders.in/api/payments/create-order', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '198.51.100.78' },
+          body: JSON.stringify({
+            items: SAMPLE_ITEMS,
+            customer: swiftCustomer,
+            currency: 'USD',
+            shippingMethod: 'international_quote',
+            paymentMethod: 'bank_transfer',
+          }),
+        }),
+        env,
+        '/api/payments/create-order',
+      );
+      expect(createRes?.status).toBe(200);
+      const created = (await createRes?.json()) as {
+        provider: string;
+        gatewayOrderId: string;
+        orderNumber: string;
+      };
+      expect(created.provider).toBe('bank_transfer');
+
+      const verifyRes = await handlePaymentRoutes(
+        new Request('https://mktraders.in/api/payments/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            gatewayOrderId: created.gatewayOrderId,
+            wireReference: 'WIRE-MT103-777',
+          }),
+        }),
+        env,
+        '/api/payments/verify',
+      );
+      expect(verifyRes?.status).toBe(200);
+      const verified = (await verifyRes?.json()) as {
+        verified: boolean;
+        order: { paymentStatus: string; paymentProvider: string };
+      };
+      expect(verified.verified).toBe(true);
+      expect(verified.order.paymentStatus).toBe('pending');
+      expect(verified.order.paymentProvider).toBe('bank_transfer');
+    } finally {
+      Object.assign(BUSINESS_CONFIG.bankTransferPlaceholders, origBank);
+    }
+  });
+
+  it('persists admin gateway settings including paypal preferredProvider into Supabase business_settings.gateway_prefs', async () => {
+    const env = makeEnv({
+      SUPABASE_URL: 'https://test.supabase.co',
+      SUPABASE_ANON_KEY: 'anon-key',
+      SUPABASE_SERVICE_ROLE_KEY: 'srv-key',
+      REQUIRE_ADMIN_MFA: 'false',
+      PAYPAL_CLIENT_ID: 'pp_client',
+      PAYPAL_CLIENT_SECRET: 'pp_secret',
+    });
+
+    const headerB64 = btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+    const payloadB64 = btoa(
+      JSON.stringify({ sub: 'admin-gw-1', aal: 'aal2', exp: Math.floor(Date.now() / 1000) + 3600 }),
+    );
+    const adminToken = `${headerB64}.${payloadB64}.sig`;
+
+    let storedGatewayPrefs: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith('/auth/v1/user')) {
+        return new Response(JSON.stringify({ id: 'admin-gw-1', email: 'admin@mktraders.in' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/user_roles')) {
+        return new Response(JSON.stringify([{ role: 'super_admin' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/revoked_admin_sessions')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/business_settings')) {
+        if (init?.method === 'PATCH') {
+          const patch = JSON.parse(String(init.body || '{}')) as { gateway_prefs?: Record<string, unknown> };
+          storedGatewayPrefs = patch.gateway_prefs || null;
+          return new Response(JSON.stringify([{ id: 'default', gateway_prefs: storedGatewayPrefs }]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(storedGatewayPrefs ? [{ gateway_prefs: storedGatewayPrefs }] : []), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const patchRes = await handlePaymentRoutes(
+      new Request('https://mktraders.in/api/admin/gateway-settings', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          preferredProvider: 'paypal',
+          enabledMethods: { paypal: true, cod: false },
+        }),
+      }),
+      env,
+      '/api/admin/gateway-settings',
+    );
+    expect(patchRes?.status).toBe(200);
+    expect(storedGatewayPrefs).not.toBeNull();
+    expect((storedGatewayPrefs as { preferredProvider: string }).preferredProvider).toBe('paypal');
+
+    // Simulate cold isolate reset; GET /api/payments/config must reload persisted gateway_prefs
+    resetRuntimeState();
+    const cfgRes = await handlePaymentRoutes(
+      new Request('https://mktraders.in/api/payments/config'),
+      env,
+      '/api/payments/config',
+    );
+    expect(cfgRes?.status).toBe(200);
+    const cfgBody = (await cfgRes?.json()) as {
+      preferredProvider: string;
+      enabledMethods: { paypal: boolean; cod: boolean };
+    };
+    expect(cfgBody.preferredProvider).toBe('paypal');
+    expect(cfgBody.enabledMethods.paypal).toBe(true);
+    expect(cfgBody.enabledMethods.cod).toBe(false);
+  });
+
+  it('deducts partial refunds from byCurrency analytics, formats multi-currency emails, and formats locked historical order totals', () => {
+    const now = new Date().toISOString();
+    runtimeState.orders.push({
+      orderNumber: 'MKT-USD-NET-1',
+      createdAt: now,
+      updatedAt: now,
+      customer: US_CUSTOMER,
+      items: [],
+      subtotalINR: 10000,
+      discountINR: 0,
+      shippingINR: 0,
+      taxINR: 0,
+      totalINR: 10000,
+      refundedINR: 2500,
+      currency: 'USD',
+      presentmentCurrency: 'USD',
+      presentmentAmountSubunits: 12000,
+      providerCurrency: 'USD',
+      providerAmountSubunits: 12000,
+      refundedAmountSubunits: 3000,
+      paymentStatus: 'partially_refunded',
+      fulfillmentStatus: 'processing',
+      isGuestOrder: true,
+      orderNotes: '',
+    });
+
+    const analytics = computeLocalAnalytics(
+      new Date(Date.now() - 86400_000),
+      new Date(Date.now() + 3600_000),
+      'day',
+    );
+    const usdRow = analytics.byCurrency?.find((r) => r.currency === 'USD');
+    expect(usdRow?.refunded_subunits).toBe(3000);
+    expect(usdRow?.gross_subunits).toBe(9000);
+    expect(usdRow?.revenue_inr).toBe(7500);
+
+    const email = buildOrderEmailTemplate('payment_confirmed', {
+      orderNumber: 'MKT-USD-NET-1',
+      customerName: 'Alice Mercer',
+      totalINR: 10000,
+      presentmentCurrency: 'USD',
+      presentmentAmountSubunits: 12000,
+    });
+    expect(email.text).toContain('USD 120.00');
+    expect(email.text).toContain('10,000');
+
+    expect(
+      formatLockedOrderTotal({
+        totalINR: 10000,
+        currency: 'JPY',
+        providerCurrency: 'JPY',
+        providerAmountSubunits: 18200,
+      }),
+    ).toBe('JPY 18,200');
+    expect(getRegionByCurrency('AUD').currency).toBe('AUD');
+    expect(getRegionByCurrency('CAD').currency).toBe('CAD');
+    expect(getRegionByCurrency('JPY').currency).toBe('JPY');
+    expect(getRegionByCurrency('KWD').currency).toBe('KWD');
+    expect(getRegionByCurrency('GBP').rateFromINR).toBe(0.0095);
+  });
+});
+

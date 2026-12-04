@@ -20,17 +20,28 @@ import {
   X,
 } from 'lucide-react';
 import { BUSINESS_CONFIG } from '../../config/business';
+import {
+  formatCurrencyMinorUnits,
+  formatLockedOrderTotal,
+  getCurrencySpec,
+  majorToMinorUnits,
+  minorToMajorUnits,
+  normalizeCurrencyCode,
+} from '../../config/currency';
 import { formatAttributesSnapshotEntries } from '../../config/categoryAttributes';
 import { useStore } from '../../context/StoreContext';
 import {
   addAdminOrderNote,
+  approveAdminOrderReturnRestock,
   bulkUpdateAdminOrderStatus,
   createManualShipment,
   downloadAdminCsvExport,
   fetchAdminOrderDetails,
+  fetchAdminOrderProofBlob,
   fetchAdminShippingStatus,
   patchAdminOrderFulfillment,
   processAdminOrderRefund,
+  verifyAdminBankTransfer,
 } from '../../services/paymentGateway';
 import {
   DemoOrderRecord,
@@ -38,6 +49,7 @@ import {
   OrderInternalNote,
   OrderRefundRecord,
   OrderTimelineEvent,
+  PaymentDisputeRecord,
   PaymentStatus,
   ShippingProviderStatus,
 } from '../../types/store';
@@ -54,6 +66,8 @@ const FULFILLMENT_OPTIONS: { value: FulfillmentStatus; label: string }[] = [
   { value: 'packed', label: 'Packed' },
   { value: 'shipped', label: 'Shipped' },
   { value: 'delivered', label: 'Delivered' },
+  { value: 'failed_delivery', label: 'Failed Delivery' },
+  { value: 'returned', label: 'Returned' },
   { value: 'cancelled', label: 'Cancelled' },
 ];
 
@@ -61,6 +75,7 @@ const PAYMENT_STATUS_OPTIONS: { value: PaymentStatus; label: string }[] = [
   { value: 'paid', label: 'Paid (Verified)' },
   { value: 'sandbox_paid', label: 'Paid (Sandbox)' },
   { value: 'pending', label: 'Payment Pending' },
+  { value: 'partially_refunded', label: 'Partially Refunded' },
   { value: 'failed', label: 'Failed' },
   { value: 'abandoned', label: 'Abandoned' },
   { value: 'refunded', label: 'Refunded' },
@@ -76,6 +91,10 @@ function getStatusBadgeClasses(status: FulfillmentStatus): string {
       return 'bg-[#5B451B] text-white';
     case 'confirmed':
       return 'bg-[#2C5A46] text-white';
+    case 'failed_delivery':
+      return 'bg-[#9E4B16] text-white';
+    case 'returned':
+      return 'bg-[#4B3D6B] text-white';
     case 'cancelled':
       return 'bg-[#8F2420] text-white';
     default:
@@ -100,6 +119,7 @@ interface OrderDetailsBundle {
   events: OrderTimelineEvent[];
   notes: OrderInternalNote[];
   refunds: OrderRefundRecord[];
+  disputes: PaymentDisputeRecord[];
 }
 
 export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrdersTabProps) {
@@ -127,7 +147,27 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
   const [refundAmountByOrder, setRefundAmountByOrder] = useState<Record<string, string>>({});
   const [refundReasonByOrder, setRefundReasonByOrder] = useState<Record<string, string>>({});
   const [refundRestockByOrder, setRefundRestockByOrder] = useState<Record<string, boolean>>({});
+  const [refundReturnApprovedByOrder, setRefundReturnApprovedByOrder] = useState<Record<string, boolean>>({});
+  const [refundReturnConditionByOrder, setRefundReturnConditionByOrder] = useState<
+    Record<string, 'restockable' | 'damaged'>
+  >({});
   const [refundSubmittingOrder, setRefundSubmittingOrder] = useState<string | null>(null);
+
+  // Return inspection & restock state
+  const [restockConditionByOrder, setRestockConditionByOrder] = useState<
+    Record<string, 'restockable' | 'damaged'>
+  >({});
+  const [restockReasonByOrder, setRestockReasonByOrder] = useState<Record<string, string>>({});
+  const [restockSubmittingOrder, setRestockSubmittingOrder] = useState<string | null>(null);
+
+  // Bank transfer verification & proof preview state
+  const [verifyWireRefByOrder, setVerifyWireRefByOrder] = useState<Record<string, string>>({});
+  const [verifyNotesByOrder, setVerifyNotesByOrder] = useState<Record<string, string>>({});
+  const [verifyingBankOrder, setVerifyingBankOrder] = useState<string | null>(null);
+  const [proofPreviewByOrder, setProofPreviewByOrder] = useState<
+    Record<string, { blobUrl: string; contentType: string } | null>
+  >({});
+  const [proofLoadingOrder, setProofLoadingOrder] = useState<string | null>(null);
 
   // Printable GST Invoice / Packing Slip modal (in-app, no window.open)
   const [printModal, setPrintModal] = useState<{
@@ -145,6 +185,41 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
     };
   }, [adminToken]);
 
+  const computeRefundSummary = (order: DemoOrderRecord, refundsList?: OrderRefundRecord[]) => {
+    const orderCurr = normalizeCurrencyCode(
+      order.providerCurrency || order.currency || 'INR',
+      'INR',
+    );
+    const chargedSubunits =
+      orderCurr !== 'INR' &&
+      typeof order.providerAmountSubunits === 'number' &&
+      order.providerAmountSubunits > 0
+        ? Math.round(order.providerAmountSubunits)
+        : majorToMinorUnits(Math.max(0, Number(order.totalINR) || 0), 'INR');
+
+    const processedRefunds = (refundsList || []).filter((r) => r.status === 'processed');
+    const refundedSubunits =
+      processedRefunds.length > 0
+        ? processedRefunds.reduce((sum, r) => {
+            if (typeof r.refundAmountSubunits === 'number' && r.refundAmountSubunits > 0) {
+              return sum + Math.round(r.refundAmountSubunits);
+            }
+            if (orderCurr === 'INR') {
+              return sum + majorToMinorUnits(Math.max(0, Number(r.amountINR) || 0), 'INR');
+            }
+            return sum;
+          }, 0)
+        : typeof order.refundedSubunits === 'number' && order.refundedSubunits > 0
+        ? Math.round(order.refundedSubunits)
+        : orderCurr === 'INR'
+        ? majorToMinorUnits(Math.max(0, Number(order.refundedINR) || 0), 'INR')
+        : 0;
+
+    const remainingSubunits = Math.max(0, chargedSubunits - refundedSubunits);
+    const remainingMajor = minorToMajorUnits(remainingSubunits, orderCurr);
+    return { orderCurr, chargedSubunits, refundedSubunits, remainingSubunits, remainingMajor };
+  };
+
   const loadOrderDetails = async (orderNumber: string) => {
     setDetailsByOrder((prev) => ({
       ...prev,
@@ -153,6 +228,7 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         events: prev[orderNumber]?.events || [],
         notes: prev[orderNumber]?.notes || [],
         refunds: prev[orderNumber]?.refunds || [],
+        disputes: prev[orderNumber]?.disputes || [],
       },
     }));
     const res = await fetchAdminOrderDetails(adminToken, orderNumber);
@@ -163,8 +239,16 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         events: res.ok ? res.events : prev[orderNumber]?.events || [],
         notes: res.ok ? res.notes : prev[orderNumber]?.notes || [],
         refunds: res.ok ? res.refunds : prev[orderNumber]?.refunds || [],
+        disputes: res.ok ? res.disputes : prev[orderNumber]?.disputes || [],
       },
     }));
+    if (res.ok) {
+      const summary = computeRefundSummary(res.order, res.refunds);
+      setRefundAmountByOrder((prev) => ({
+        ...prev,
+        [orderNumber]: String(summary.remainingMajor),
+      }));
+    }
   };
 
   // Per-order editable draft state
@@ -203,10 +287,11 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         fulfillmentNotes: order.fulfillmentNotes || '',
       },
     }));
+    const initialSummary = computeRefundSummary(order, detailsByOrder[order.orderNumber]?.refunds);
     setRefundAmountByOrder((prev) =>
       prev[order.orderNumber] !== undefined
         ? prev
-        : { ...prev, [order.orderNumber]: String(order.totalINR) },
+        : { ...prev, [order.orderNumber]: String(initialSummary.remainingMajor) },
     );
     setRefundRestockByOrder((prev) =>
       prev[order.orderNumber] !== undefined ? prev : { ...prev, [order.orderNumber]: true },
@@ -256,16 +341,23 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
 
     setSavingOrder(order.orderNumber);
     const res = await patchAdminOrderFulfillment(adminToken, order.orderNumber, payload);
-    updateOrderFulfillment(order.orderNumber, payload);
-    setDrafts((prev) => ({ ...prev, [order.orderNumber]: payload }));
     setSavingOrder(null);
 
-    if (res.ok) {
-      showToast(`Order #${order.orderNumber} updated to "${payload.fulfillmentStatus}".`);
-      void loadOrderDetails(order.orderNumber);
-    } else {
-      showToast(`Order #${order.orderNumber} updated locally to "${payload.fulfillmentStatus}".`);
+    if (!res.ok) {
+      showToast(res.error || `Could not update order #${order.orderNumber}.`);
+      return;
     }
+
+    updateOrderFulfillment(order.orderNumber, {
+      fulfillmentStatus: res.order.fulfillmentStatus || payload.fulfillmentStatus,
+      paymentStatus: res.order.paymentStatus || payload.paymentStatus,
+      courierName: res.order.courierName ?? payload.courierName,
+      trackingNumber: res.order.trackingNumber ?? payload.trackingNumber,
+      fulfillmentNotes: res.order.fulfillmentNotes ?? payload.fulfillmentNotes,
+    });
+    setDrafts((prev) => ({ ...prev, [order.orderNumber]: payload }));
+    showToast(`Order #${order.orderNumber} updated to "${res.order.fulfillmentStatus || payload.fulfillmentStatus}".`);
+    void loadOrderDetails(order.orderNumber);
   };
 
   const handleDispatchShipment = async (order: DemoOrderRecord) => {
@@ -287,6 +379,11 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
     });
     setDispatchingOrder(null);
 
+    if (!res.ok) {
+      showToast(res.error || 'Could not dispatch shipment.');
+      return;
+    }
+
     const nextPatch = {
       fulfillmentStatus: 'shipped' as FulfillmentStatus,
       courierName,
@@ -301,13 +398,8 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         ...nextPatch,
       },
     }));
-
-    if (res.ok) {
-      showToast(`Shipment dispatched via ${courierName} (${trackingNumber}).`);
-      void loadOrderDetails(order.orderNumber);
-    } else {
-      showToast(`Shipment recorded locally via ${courierName} (${trackingNumber}).`);
-    }
+    showToast(`Shipment dispatched via ${courierName} (${trackingNumber}).`);
+    void loadOrderDetails(order.orderNumber);
   };
 
   const handleAddInternalNote = async (orderNumber: string) => {
@@ -331,19 +423,34 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         events: prev[orderNumber]?.events || [],
         notes: [res.note, ...(prev[orderNumber]?.notes || [])],
         refunds: prev[orderNumber]?.refunds || [],
+        disputes: prev[orderNumber]?.disputes || [],
       },
     }));
     showToast('Internal order note saved.');
   };
 
   const handleIssueRefund = async (order: DemoOrderRecord) => {
+    const summary = computeRefundSummary(order, detailsByOrder[order.orderNumber]?.refunds);
     const rawAmount = (refundAmountByOrder[order.orderNumber] || '').trim();
-    const parsedAmount = rawAmount ? Number(rawAmount) : order.totalINR;
+    const parsedAmount = rawAmount ? Number(rawAmount) : summary.remainingMajor;
     const reason = (refundReasonByOrder[order.orderNumber] || '').trim();
     const restock = refundRestockByOrder[order.orderNumber] ?? true;
+    const returnApproved = refundReturnApprovedByOrder[order.orderNumber] ?? false;
+    const returnCondition = refundReturnConditionByOrder[order.orderNumber] || 'restockable';
 
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > order.totalINR) {
-      showToast(`Enter a valid refund amount between 1 and ${order.totalINR}.`);
+    if (summary.remainingSubunits <= 0) {
+      showToast('No refundable balance remaining on this order.');
+      return;
+    }
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      showToast(`Enter a valid refund amount in ${summary.orderCurr}.`);
+      return;
+    }
+    const requestedSubunits = majorToMinorUnits(parsedAmount, summary.orderCurr);
+    if (requestedSubunits <= 0 || requestedSubunits > summary.remainingSubunits) {
+      showToast(
+        `Enter a valid refund amount up to ${formatCurrencyMinorUnits(summary.remainingSubunits, summary.orderCurr)}.`,
+      );
       return;
     }
     if (reason.length < 4) {
@@ -353,9 +460,12 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
 
     setRefundSubmittingOrder(order.orderNumber);
     const res = await processAdminOrderRefund(adminToken, order.orderNumber, {
-      amountINR: parsedAmount,
+      amountSubunits: requestedSubunits,
+      currency: summary.orderCurr,
       reason,
       restock,
+      returnApproved: restock ? returnApproved : undefined,
+      returnCondition: restock && returnApproved ? returnCondition : undefined,
     });
     setRefundSubmittingOrder(null);
 
@@ -365,11 +475,91 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
     }
 
     updateOrderFulfillment(order.orderNumber, {
-      paymentStatus: 'refunded',
-      fulfillmentStatus: res.order.fulfillmentStatus || 'cancelled',
+      paymentStatus: res.order.paymentStatus,
+      fulfillmentStatus: res.order.fulfillmentStatus,
+      refundedINR: res.order.refundedINR,
+      returnRestockProcessed: res.order.returnRestockProcessed,
+      returnCondition: res.order.returnCondition,
     });
     setRefundReasonByOrder((prev) => ({ ...prev, [order.orderNumber]: '' }));
-    showToast(`Refund processed for #${order.orderNumber} (${formatPrice(parsedAmount)}).`);
+    const nextRemainingMajor = minorToMajorUnits(
+      Math.max(0, summary.remainingSubunits - requestedSubunits),
+      summary.orderCurr,
+    );
+    setRefundAmountByOrder((prev) => ({
+      ...prev,
+      [order.orderNumber]: String(nextRemainingMajor),
+    }));
+    showToast(
+      `Refund processed for #${order.orderNumber} (${formatCurrencyMinorUnits(requestedSubunits, summary.orderCurr)}).`,
+    );
+    void loadOrderDetails(order.orderNumber);
+  };
+
+  const handleApproveReturnRestock = async (order: DemoOrderRecord) => {
+    const condition = restockConditionByOrder[order.orderNumber] || 'restockable';
+    const reason = (restockReasonByOrder[order.orderNumber] || '').trim() || undefined;
+    setRestockSubmittingOrder(order.orderNumber);
+    const res = await approveAdminOrderReturnRestock(adminToken, order.orderNumber, {
+      condition,
+      reason,
+    });
+    setRestockSubmittingOrder(null);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    updateOrderFulfillment(order.orderNumber, {
+      fulfillmentStatus: 'returned',
+      returnRestockProcessed: true,
+      returnCondition: condition,
+    });
+    showToast(
+      condition === 'restockable'
+        ? `Order #${order.orderNumber} inspected & restocked.`
+        : `Order #${order.orderNumber} marked damaged (not restocked).`,
+    );
+    void loadOrderDetails(order.orderNumber);
+  };
+
+  const handleLoadOrderProof = async (orderNumber: string) => {
+    setProofLoadingOrder(orderNumber);
+    const res = await fetchAdminOrderProofBlob(adminToken, orderNumber);
+    setProofLoadingOrder(null);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    setProofPreviewByOrder((prev) => ({
+      ...prev,
+      [orderNumber]: { blobUrl: res.blobUrl, contentType: res.contentType },
+    }));
+  };
+
+  const handleVerifyBankTransfer = async (order: DemoOrderRecord) => {
+    const wireReference = (verifyWireRefByOrder[order.orderNumber] || '').trim();
+    if (wireReference.length < 4) {
+      showToast('Enter a Bank / SWIFT UTR reference (at least 4 characters).');
+      return;
+    }
+    const notes = (verifyNotesByOrder[order.orderNumber] || '').trim() || undefined;
+    setVerifyingBankOrder(order.orderNumber);
+    const res = await verifyAdminBankTransfer(adminToken, order.orderNumber, {
+      wireReference,
+      notes,
+    });
+    setVerifyingBankOrder(null);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    updateOrderFulfillment(order.orderNumber, {
+      paymentStatus: 'paid',
+      fulfillmentStatus: res.order.fulfillmentStatus || 'confirmed',
+    });
+    setVerifyWireRefByOrder((prev) => ({ ...prev, [order.orderNumber]: '' }));
+    setVerifyNotesByOrder((prev) => ({ ...prev, [order.orderNumber]: '' }));
+    showToast(`Bank transfer verified for #${order.orderNumber}.`);
     void loadOrderDetails(order.orderNumber);
   };
 
@@ -392,6 +582,8 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
       packed: 0,
       shipped: 0,
       delivered: 0,
+      failed_delivery: 0,
+      returned: 0,
       cancelled: 0,
     };
     for (const o of orderHistory) {
@@ -511,7 +703,17 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
-              ['all', 'pending', 'confirmed', 'packed', 'shipped', 'delivered', 'cancelled'] as const
+              [
+                'all',
+                'pending',
+                'confirmed',
+                'packed',
+                'shipped',
+                'delivered',
+                'failed_delivery',
+                'returned',
+                'cancelled',
+              ] as const
             ).map((st) => {
               const active = statusFilter === st;
               return (
@@ -525,7 +727,7 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                       : 'bg-[#F8F6F1] border border-[#DDD4C4] text-[#141914] hover:border-[#173F32]'
                   }`}
                 >
-                  {st} ({counts[st] || 0})
+                  {st.replace(/_/g, ' ')} ({counts[st] || 0})
                 </button>
               );
             })}
@@ -647,6 +849,8 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                             ? 'Paid (Live)'
                             : order.paymentStatus === 'sandbox_paid'
                             ? 'Paid (Sandbox)'
+                            : order.paymentStatus === 'partially_refunded'
+                            ? 'Partially Refunded'
                             : order.paymentStatus === 'refunded'
                             ? 'Refunded'
                             : order.paymentStatus === 'failed'
@@ -655,6 +859,11 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                             ? 'Payment Abandoned'
                             : 'Payment Pending'}
                         </span>
+                        {order.disputeStatus && order.disputeStatus !== 'none' && (
+                          <span className="px-2 py-0.5 rounded bg-red-100 border border-red-300 text-red-900 text-[10.5px] font-bold uppercase">
+                            Dispute: {order.disputeStatus.replace(/_/g, ' ')}
+                          </span>
+                        )}
                         <span
                           className={`px-2 py-0.5 rounded text-[11px] font-bold ${
                             order.isGuestOrder === false || order.userId
@@ -682,8 +891,13 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                   <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                     <div className="text-left lg:text-right mr-1">
                       <p className="text-base font-bold text-[#141914] tabular-nums">
-                        {formatPrice(order.totalINR)}
+                        {formatLockedOrderTotal(order)}
                       </p>
+                      {(order.providerCurrency || order.currency) !== 'INR' && (
+                        <p className="text-[10.5px] text-[#454D43] tabular-nums">
+                          Base ₹{Number(order.totalINR || 0).toLocaleString('en-IN')}
+                        </p>
+                      )}
                       {order.trackingNumber && (
                         <p className="text-[11px] font-semibold text-[#173F32] tabular-nums">
                           {order.courierName ? `${order.courierName}: ` : 'AWB: '}
@@ -1063,108 +1277,342 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                         </div>
                       </div>
 
-                      {/* Gateway Refunds */}
+                      {/* Gateway Refunds (Multi-Currency & Partial Cap Aware) */}
                       <div className="bg-white rounded-xl border border-[#DFD7C8] p-4 space-y-3">
-                        <h4 className="font-bold text-[#141914] flex items-center gap-1.5 pb-2 border-b border-[#EFEAE0]">
-                          <RotateCcw className="w-4 h-4 text-[#8F2420]" />
-                          <span>Refunds ({order.paymentProvider || order.paymentMethod})</span>
-                        </h4>
+                        {(() => {
+                          const rfSummary = computeRefundSummary(order, details?.refunds);
+                          const currSpec = getCurrencySpec(rfSummary.orderCurr);
+                          const inputStep =
+                            currSpec.exponent === 0 ? 1 : currSpec.exponent === 3 ? 0.001 : 0.01;
+                          const restockChecked = refundRestockByOrder[order.orderNumber] ?? true;
+                          return (
+                            <>
+                              <h4 className="font-bold text-[#141914] flex items-center gap-1.5 pb-2 border-b border-[#EFEAE0]">
+                                <RotateCcw className="w-4 h-4 text-[#8F2420]" />
+                                <span>
+                                  Refunds ({order.paymentProvider || order.paymentMethod} · {rfSummary.orderCurr})
+                                </span>
+                              </h4>
 
-                        {details?.refunds && details.refunds.length > 0 && (
-                          <div className="space-y-1.5">
-                            {details.refunds.map((rf) => (
-                              <div
-                                key={rf.id}
-                                className="p-2 rounded-lg bg-[#FAF2E1]/70 border border-[#DFD7C8] space-y-0.5"
-                              >
-                                <div className="flex items-center justify-between font-bold">
-                                  <span className="text-[#141914]">
-                                    {formatPrice(rf.amountINR)} ({rf.provider})
-                                  </span>
-                                  <span className="uppercase text-[10px] text-[#173F32]">
-                                    {rf.status}
-                                  </span>
+                              {details?.refunds && details.refunds.length > 0 && (
+                                <div className="space-y-1.5">
+                                  {details.refunds.map((rf) => {
+                                    const rfCurr = normalizeCurrencyCode(
+                                      rf.refundCurrency || rfSummary.orderCurr,
+                                      'INR',
+                                    );
+                                    const rfDisplay =
+                                      typeof rf.refundAmountSubunits === 'number' &&
+                                      rf.refundAmountSubunits > 0
+                                        ? formatCurrencyMinorUnits(rf.refundAmountSubunits, rfCurr)
+                                        : formatPrice(rf.amountINR);
+                                    return (
+                                      <div
+                                        key={rf.id}
+                                        className="p-2 rounded-lg bg-[#FAF2E1]/70 border border-[#DFD7C8] space-y-0.5"
+                                      >
+                                        <div className="flex items-center justify-between font-bold">
+                                          <span className="text-[#141914]">
+                                            {rfDisplay} ({rf.provider})
+                                          </span>
+                                          <span className="uppercase text-[10px] text-[#173F32]">
+                                            {rf.status}
+                                          </span>
+                                        </div>
+                                        <p className="text-[11px] text-[#2E352D]">{rf.reason}</p>
+                                        {rf.gatewayRefundId && (
+                                          <p className="text-[10.5px] font-mono text-[#454D43]">
+                                            ID: {rf.gatewayRefundId}
+                                          </p>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
                                 </div>
-                                <p className="text-[11px] text-[#2E352D]">{rf.reason}</p>
-                                {rf.gatewayRefundId && (
-                                  <p className="text-[10.5px] font-mono text-[#454D43]">
-                                    ID: {rf.gatewayRefundId}
-                                  </p>
+                              )}
+
+                              <div className="space-y-2 pt-1">
+                                <p className="text-[11px] text-[#454D43] tabular-nums">
+                                  Remaining refundable:{' '}
+                                  <strong className="text-[#141914]">
+                                    {formatCurrencyMinorUnits(rfSummary.remainingSubunits, rfSummary.orderCurr)}
+                                  </strong>
+                                </p>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <div>
+                                    <label className="block text-[11px] font-bold text-[#141914] mb-0.5">
+                                      Amount ({rfSummary.orderCurr})
+                                    </label>
+                                    <input
+                                      type="number"
+                                      step={inputStep}
+                                      min={inputStep}
+                                      max={rfSummary.remainingMajor}
+                                      value={
+                                        refundAmountByOrder[order.orderNumber] ??
+                                        String(rfSummary.remainingMajor)
+                                      }
+                                      onChange={(e) =>
+                                        setRefundAmountByOrder((prev) => ({
+                                          ...prev,
+                                          [order.orderNumber]: e.target.value,
+                                        }))
+                                      }
+                                      className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs tabular-nums font-bold text-[#141914]"
+                                    />
+                                  </div>
+                                  <div className="flex flex-col justify-end gap-1 pb-1">
+                                    <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#141914] cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={restockChecked}
+                                        onChange={(e) =>
+                                          setRefundRestockByOrder((prev) => ({
+                                            ...prev,
+                                            [order.orderNumber]: e.target.checked,
+                                          }))
+                                        }
+                                        className="accent-[#173F32] w-3.5 h-3.5"
+                                      />
+                                      <span>Restock items</span>
+                                    </label>
+                                    {restockChecked && (
+                                      <label className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[#2E352D] cursor-pointer">
+                                        <input
+                                          type="checkbox"
+                                          checked={refundReturnApprovedByOrder[order.orderNumber] ?? false}
+                                          onChange={(e) =>
+                                            setRefundReturnApprovedByOrder((prev) => ({
+                                              ...prev,
+                                              [order.orderNumber]: e.target.checked,
+                                            }))
+                                          }
+                                          className="accent-[#173F32] w-3.5 h-3.5"
+                                        />
+                                        <span>Approve return</span>
+                                      </label>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {restockChecked && refundReturnApprovedByOrder[order.orderNumber] && (
+                                  <select
+                                    value={refundReturnConditionByOrder[order.orderNumber] || 'restockable'}
+                                    onChange={(e) =>
+                                      setRefundReturnConditionByOrder((prev) => ({
+                                        ...prev,
+                                        [order.orderNumber]:
+                                          e.target.value === 'damaged' ? 'damaged' : 'restockable',
+                                      }))
+                                    }
+                                    className="w-full h-8 px-2 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-[11px] font-semibold text-[#141914]"
+                                  >
+                                    <option value="restockable">Condition: Restockable (Add to available)</option>
+                                    <option value="damaged">Condition: Damaged (Record loss only)</option>
+                                  </select>
                                 )}
+
+                                <input
+                                  type="text"
+                                  value={refundReasonByOrder[order.orderNumber] || ''}
+                                  onChange={(e) =>
+                                    setRefundReasonByOrder((prev) => ({
+                                      ...prev,
+                                      [order.orderNumber]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Refund reason (required)..."
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
+                                />
+
+                                <button
+                                  type="button"
+                                  disabled={
+                                    refundSubmittingOrder === order.orderNumber ||
+                                    order.paymentStatus === 'refunded' ||
+                                    rfSummary.remainingSubunits <= 0
+                                  }
+                                  onClick={() => handleIssueRefund(order)}
+                                  className="w-full h-9 px-3 rounded-lg bg-[#8F2420] hover:bg-[#741C19] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {refundSubmittingOrder === order.orderNumber
+                                    ? 'Processing Refund...'
+                                    : order.paymentStatus === 'refunded' || rfSummary.remainingSubunits <= 0
+                                    ? 'Fully Refunded'
+                                    : 'Issue Refund via Gateway'}
+                                </button>
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </div>
+                    </div>
+
+                    {/* Bank Transfer Proof & Verification + Return Restock + Disputes Row */}
+                    {(order.paymentMethod === 'bank_transfer' ||
+                      ['delivered', 'failed_delivery', 'returned'].includes(st) ||
+                      order.returnRestockProcessed ||
+                      (details?.disputes && details.disputes.length > 0)) && (
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                        {order.paymentMethod === 'bank_transfer' && (
+                          <div className="bg-white rounded-xl border border-[#DFD7C8] p-4 space-y-3">
+                            <h4 className="font-bold text-[#141914] pb-2 border-b border-[#EFEAE0]">
+                              Bank Transfer / SWIFT Verification
+                            </h4>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[#2E352D]">
+                                {order.paymentProofKey
+                                  ? `Proof uploaded${order.paymentProofUploadedAt ? ` (${new Date(order.paymentProofUploadedAt).toLocaleString()})` : ''}`
+                                  : 'No remittance receipt uploaded yet.'}
+                              </span>
+                              {order.paymentProofKey && (
+                                <button
+                                  type="button"
+                                  disabled={proofLoadingOrder === order.orderNumber}
+                                  onClick={() => handleLoadOrderProof(order.orderNumber)}
+                                  className="h-8 px-3 rounded-lg border border-[#173F32] text-[#173F32] hover:bg-[#EDF3EF] font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {proofLoadingOrder === order.orderNumber ? 'Loading...' : 'View Payment Proof'}
+                                </button>
+                              )}
+                            </div>
+
+                            {proofPreviewByOrder[order.orderNumber] && (
+                              <div className="p-2.5 rounded-lg bg-[#FAF8F4] border border-[#E6E0D4] space-y-2">
+                                {proofPreviewByOrder[order.orderNumber]!.contentType.startsWith('image/') ? (
+                                  <img
+                                    src={proofPreviewByOrder[order.orderNumber]!.blobUrl}
+                                    alt={`Payment proof for ${order.orderNumber}`}
+                                    className="max-h-56 rounded border border-[#DFD7C8] object-contain"
+                                  />
+                                ) : null}
+                                <a
+                                  href={proofPreviewByOrder[order.orderNumber]!.blobUrl}
+                                  download={`payment-proof-${order.orderNumber}`}
+                                  className="inline-block text-[#173F32] font-bold underline"
+                                >
+                                  Download Uploaded Proof File ({proofPreviewByOrder[order.orderNumber]!.contentType})
+                                </a>
+                              </div>
+                            )}
+
+                            {order.paymentStatus !== 'paid' && (
+                              <div className="space-y-2 pt-1">
+                                <input
+                                  type="text"
+                                  value={verifyWireRefByOrder[order.orderNumber] || ''}
+                                  onChange={(e) =>
+                                    setVerifyWireRefByOrder((prev) => ({
+                                      ...prev,
+                                      [order.orderNumber]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Confirmed Bank UTR / SWIFT MT103 Reference..."
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
+                                />
+                                <input
+                                  type="text"
+                                  value={verifyNotesByOrder[order.orderNumber] || ''}
+                                  onChange={(e) =>
+                                    setVerifyNotesByOrder((prev) => ({
+                                      ...prev,
+                                      [order.orderNumber]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Optional verification note..."
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={verifyingBankOrder === order.orderNumber}
+                                  onClick={() => handleVerifyBankTransfer(order)}
+                                  className="h-9 px-4 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {verifyingBankOrder === order.orderNumber
+                                    ? 'Verifying...'
+                                    : 'Verify Bank Remittance & Mark Paid'}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {(['delivered', 'failed_delivery', 'returned'].includes(st) ||
+                          order.returnRestockProcessed) && (
+                          <div className="bg-white rounded-xl border border-[#DFD7C8] p-4 space-y-3">
+                            <h4 className="font-bold text-[#141914] pb-2 border-b border-[#EFEAE0]">
+                              Return Inspection &amp; Stock Disposition
+                            </h4>
+                            {order.returnRestockProcessed ? (
+                              <p className="text-xs font-semibold text-[#173F32]">
+                                Return already inspected ({order.returnCondition || 'processed'}).
+                              </p>
+                            ) : (
+                              <div className="space-y-2">
+                                <select
+                                  value={restockConditionByOrder[order.orderNumber] || 'restockable'}
+                                  onChange={(e) =>
+                                    setRestockConditionByOrder((prev) => ({
+                                      ...prev,
+                                      [order.orderNumber]:
+                                        e.target.value === 'damaged' ? 'damaged' : 'restockable',
+                                    }))
+                                  }
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs font-semibold text-[#141914]"
+                                >
+                                  <option value="restockable">Restockable (Restore to available inventory)</option>
+                                  <option value="damaged">Damaged (Record damaged inventory only)</option>
+                                </select>
+                                <input
+                                  type="text"
+                                  value={restockReasonByOrder[order.orderNumber] || ''}
+                                  onChange={(e) =>
+                                    setRestockReasonByOrder((prev) => ({
+                                      ...prev,
+                                      [order.orderNumber]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Inspection remark (optional)..."
+                                  className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={restockSubmittingOrder === order.orderNumber}
+                                  onClick={() => handleApproveReturnRestock(order)}
+                                  className="h-9 px-4 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {restockSubmittingOrder === order.orderNumber
+                                    ? 'Processing...'
+                                    : 'Approve Return Inspection'}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {details?.disputes && details.disputes.length > 0 && (
+                          <div className="bg-white rounded-xl border border-red-200 p-4 space-y-2">
+                            <h4 className="font-bold text-[#8F2420] pb-1 border-b border-red-100">
+                              Payment Disputes ({details.disputes.length})
+                            </h4>
+                            {details.disputes.map((dp) => (
+                              <div key={dp.id} className="p-2 rounded bg-red-50/70 border border-red-200 text-xs">
+                                <p className="font-bold text-[#141914]">
+                                  {dp.provider.toUpperCase()} · {dp.providerDisputeId} ({dp.status.replace(/_/g, ' ')})
+                                </p>
+                                <p className="text-[#2E352D]">
+                                  {formatCurrencyMinorUnits(
+                                    dp.amountSubunits,
+                                    normalizeCurrencyCode(dp.currency, 'INR'),
+                                  )}
+                                  {dp.reasonCode ? ` · ${dp.reasonCode}` : ''}
+                                </p>
                               </div>
                             ))}
                           </div>
                         )}
-
-                        <div className="space-y-2 pt-1">
-                          <div className="grid grid-cols-2 gap-2">
-                            <div>
-                              <label className="block text-[11px] font-bold text-[#141914] mb-0.5">
-                                Amount (INR)
-                              </label>
-                              <input
-                                type="number"
-                                min={1}
-                                max={order.totalINR}
-                                value={refundAmountByOrder[order.orderNumber] ?? String(order.totalINR)}
-                                onChange={(e) =>
-                                  setRefundAmountByOrder((prev) => ({
-                                    ...prev,
-                                    [order.orderNumber]: e.target.value,
-                                  }))
-                                }
-                                className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs tabular-nums font-bold text-[#141914]"
-                              />
-                            </div>
-                            <div className="flex items-end pb-1.5">
-                              <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#141914] cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={refundRestockByOrder[order.orderNumber] ?? true}
-                                  onChange={(e) =>
-                                    setRefundRestockByOrder((prev) => ({
-                                      ...prev,
-                                      [order.orderNumber]: e.target.checked,
-                                    }))
-                                  }
-                                  className="accent-[#173F32] w-3.5 h-3.5"
-                                />
-                                <span>Restock items</span>
-                              </label>
-                            </div>
-                          </div>
-
-                          <input
-                            type="text"
-                            value={refundReasonByOrder[order.orderNumber] || ''}
-                            onChange={(e) =>
-                              setRefundReasonByOrder((prev) => ({
-                                ...prev,
-                                [order.orderNumber]: e.target.value,
-                              }))
-                            }
-                            placeholder="Refund reason (required)..."
-                            className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs text-[#141914]"
-                          />
-
-                          <button
-                            type="button"
-                            disabled={
-                              refundSubmittingOrder === order.orderNumber ||
-                              order.paymentStatus === 'refunded'
-                            }
-                            onClick={() => handleIssueRefund(order)}
-                            className="w-full h-9 px-3 rounded-lg bg-[#8F2420] hover:bg-[#741C19] text-white text-xs font-bold cursor-pointer disabled:opacity-50"
-                          >
-                            {refundSubmittingOrder === order.orderNumber
-                              ? 'Processing Refund...'
-                              : order.paymentStatus === 'refunded'
-                              ? 'Order Already Refunded'
-                              : 'Issue Refund via Gateway'}
-                          </button>
-                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1395,15 +1843,26 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                     </div>
                     <div className="flex justify-between">
                       <span className="text-[#2E352D]">
-                        GST ({businessSettings.gstPercent ?? 5}%)
+                        {printModal.order.customer.countryCode !== 'IN' && printModal.order.taxINR === 0
+                          ? 'Export Tax (0%)'
+                          : `GST (${businessSettings.gstPercent ?? 5}%)`}
                       </span>
                       <span className="tabular-nums font-semibold">
                         {formatPrice(printModal.order.taxINR)}
                       </span>
                     </div>
                     <div className="flex justify-between pt-2 border-t border-[#173F32] text-sm font-bold text-[#173F32]">
-                      <span>Grand Total</span>
-                      <span className="tabular-nums">{formatPrice(printModal.order.totalINR)}</span>
+                      <span>
+                        Grand Total ({printModal.order.providerCurrency || printModal.order.currency || 'INR'})
+                      </span>
+                      <span className="tabular-nums text-right">
+                        <span className="block">{formatLockedOrderTotal(printModal.order)}</span>
+                        {(printModal.order.providerCurrency || printModal.order.currency || 'INR') !== 'INR' && (
+                          <span className="block text-[10.5px] font-normal text-[#2E352D]">
+                            Base INR ₹{Number(printModal.order.totalINR || 0).toLocaleString('en-IN')}
+                          </span>
+                        )}
+                      </span>
                     </div>
                   </div>
                 </div>

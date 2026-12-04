@@ -173,7 +173,7 @@ export function CheckoutPage() {
     checkoutDraft?.shippingMethod || (isIndia ? 'domestic_standard' : 'international_quote'),
   );
   const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethodId>(
-    isIndia ? 'cod' : 'bank_transfer',
+    checkoutDraft?.selectedPaymentMethod || (isIndia ? 'cod' : 'bank_transfer'),
   );
   const [orderNotes, setOrderNotes] = useState(checkoutDraft?.orderNotes || '');
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -239,15 +239,21 @@ export function CheckoutPage() {
         const intlOnlineActive = Boolean(
           res.data.paymentAvailability.internationalOnlinePaymentsConfigured,
         );
-        setSelectedPaymentMethod((prev) =>
-          (prev === 'international_card' || prev === 'paypal') && intlOnlineActive
-            ? prev
-            : intlOnlineActive
-            ? res.data.paymentAvailability.capabilities?.international.cardsViaRazorpay
-              ? 'international_card'
-              : 'paypal'
-            : 'bank_transfer',
-        );
+        const intlInfo = res.data.paymentAvailability.capabilities?.international;
+        const paypalSupportsCurr =
+          Boolean(intlInfo?.paypal) &&
+          (!intlInfo?.paypalCurrencies?.length ||
+            intlInfo.paypalCurrencies.includes(region.currency));
+        const cardSupported = Boolean(intlInfo?.cardsViaRazorpay);
+        setSelectedPaymentMethod((prev) => {
+          if (prev === 'paypal' && paypalSupportsCurr) return 'paypal';
+          if (prev === 'international_card' && cardSupported) return 'international_card';
+          if (intlOnlineActive) {
+            if (cardSupported) return 'international_card';
+            if (paypalSupportsCurr) return 'paypal';
+          }
+          return 'bank_transfer';
+        });
       } else if (res.data.paymentAvailability.codAvailableForOrder) {
         setSelectedPaymentMethod((prev) =>
           prev === 'upi' || prev === 'card' || prev === 'netbanking'
@@ -540,6 +546,7 @@ export function CheckoutPage() {
         customer: normalizedCustomer,
         billingAddress: resolvedBilling,
         shippingMethod: isIndia ? shippingMethod : 'international_quote',
+        selectedPaymentMethod,
         orderNotes,
         isGuestOrder: !isAuthenticated,
       });
@@ -1509,48 +1516,77 @@ export function CheckoutPage() {
                     </div>
                   ) : (
                     <div className="space-y-2.5">
-                      {/* International Online Payment (Razorpay International Cards / PayPal — capability-gated) */}
-                      {internationalOnlineConfigured && (
+                      {/* International Card Payment (Razorpay Multi-Currency 3DS2) */}
+                      {intlCaps?.cardsViaRazorpay && (
                         <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-[#DED6C6] bg-[#FAF8F3] cursor-pointer has-[:checked]:border-[#173F32] has-[:checked]:bg-white">
                           <div className="flex items-start gap-3">
                             <input
                               type="radio"
                               name="payment-method"
-                              checked={
-                                selectedPaymentMethod === 'international_card' ||
-                                selectedPaymentMethod === 'paypal'
-                              }
-                              onChange={() =>
-                                setSelectedPaymentMethod(
-                                  intlCaps?.cardsViaRazorpay ? 'international_card' : 'paypal',
-                                )
-                              }
+                              checked={selectedPaymentMethod === 'international_card'}
+                              onChange={() => setSelectedPaymentMethod('international_card')}
                               className="mt-1 accent-[#173F32]"
                             />
                             <div>
                               <div className="flex flex-wrap items-center gap-2">
                                 <CreditCard className="w-4 h-4 text-[#173F32]" />
                                 <span className="text-sm font-semibold text-[#141914]">
-                                  International Online Checkout (
-                                  {[
-                                    intlCaps?.cardsViaRazorpay ? 'International Cards' : null,
-                                    intlCaps?.paypal ? 'PayPal' : null,
-                                  ]
-                                    .filter(Boolean)
-                                    .join(' / ')}
-                                  )
+                                  International Debit / Credit Card ({intlCaps.enabledCardNetworks?.join(' / ') || 'Visa / Mastercard'})
                                 </span>
                                 <span className="px-2 py-0.5 rounded bg-[#EFF7F1] border border-[#C6E2CE] text-[#173F32] text-[10.5px] font-bold">
                                   {region.currency}
                                 </span>
                               </div>
                               <p className="text-xs text-[#4A5248] mt-1">
-                                Pay securely in {region.currency} with 3D Secure 2 (3DS2) verification. Server locks your final currency and amount on the next screen.
+                                Pay securely in {region.currency} with 3D Secure 2 (3DS2) verification via Razorpay International. Server locks your final currency and amount on the next screen.
                               </p>
                             </div>
                           </div>
                         </label>
                       )}
+
+                      {/* PayPal International Checkout */}
+                      {intlCaps?.paypal && (() => {
+                        const paypalSupportedForCurr =
+                          !intlCaps.paypalCurrencies?.length ||
+                          intlCaps.paypalCurrencies.includes(region.currency);
+                        return (
+                          <label
+                            className={`flex items-start justify-between gap-3 p-4 rounded-xl border ${
+                              paypalSupportedForCurr
+                                ? 'border-[#DED6C6] bg-[#FAF8F3] cursor-pointer has-[:checked]:border-[#173F32] has-[:checked]:bg-white'
+                                : 'border-[#E5DDD0] bg-[#F6F3EC] opacity-75 cursor-not-allowed'
+                            }`}
+                          >
+                            <div className="flex items-start gap-3">
+                              <input
+                                type="radio"
+                                name="payment-method"
+                                disabled={!paypalSupportedForCurr}
+                                checked={selectedPaymentMethod === 'paypal' && paypalSupportedForCurr}
+                                onChange={() => setSelectedPaymentMethod('paypal')}
+                                className="mt-1 accent-[#173F32]"
+                              />
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <CreditCard className="w-4 h-4 text-[#173F32]" />
+                                  <span className="text-sm font-semibold text-[#141914]">
+                                    PayPal
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-[#EFF7F1] border border-[#C6E2CE] text-[#173F32] text-[10.5px] font-bold">
+                                    {region.currency}
+                                  </span>
+                                </div>
+                                <p className="text-xs text-[#4A5248] mt-1">
+                                  {paypalSupportedForCurr
+                                    ? `Pay via PayPal balance or linked international cards in ${region.currency}.`
+                                    : `PayPal does not process ${region.currency}. Switch your currency selector to ${intlCaps.paypalCurrencies?.join(', ') || 'USD / EUR / GBP / SGD / AUD / CAD / JPY'} or pay by International Card.`}
+                                </p>
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })()}
 
                       {/* Export Proforma Invoice / SWIFT Wire Transfer (Always available for international buyers) */}
                       <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-[#DED6C6] bg-[#FAF8F3] cursor-pointer has-[:checked]:border-[#173F32] has-[:checked]:bg-white">
@@ -1838,7 +1874,17 @@ export function CheckoutPage() {
               Step {step} of 3 · Total
             </p>
             <p className="text-base font-bold text-[#141914] tabular-nums leading-tight">
-              {quoteLoading ? 'Verifying...' : formatPrice(displayTotalINR)}
+              {quoteLoading
+                ? 'Verifying...'
+                : !isIndia &&
+                  quote?.pricing.presentmentCurrency &&
+                  quote.pricing.presentmentCurrency !== 'INR' &&
+                  typeof quote.pricing.presentmentTotalSubunits === 'number'
+                ? formatCurrencyMinorUnits(
+                    quote.pricing.presentmentTotalSubunits,
+                    quote.pricing.presentmentCurrency,
+                  )
+                : formatPrice(displayTotalINR)}
             </p>
           </div>
           {step === 1 && (

@@ -3,6 +3,11 @@ import {
   buildTelHref,
   buildWhatsAppChatUrl,
 } from '../../src/config/business';
+import {
+  formatCurrencyMinorUnits,
+  isSupportedCurrency,
+  type SupportedCurrencyCode,
+} from '../../src/config/currency';
 import { randomHex } from '../lib/crypto';
 import {
   inspectSupabaseError,
@@ -160,6 +165,8 @@ export function buildOrderEmailTemplate(
     orderNumber: string;
     customerName: string;
     totalINR: number;
+    presentmentCurrency?: string;
+    presentmentAmountSubunits?: number;
     trackingUrl?: string;
     courierName?: string;
     trackingNumber?: string;
@@ -168,7 +175,18 @@ export function buildOrderEmailTemplate(
 ): { subject: string; html: string; text: string } {
   const name = escapeHtml(data.customerName || 'Customer');
   const ord = escapeHtml(data.orderNumber);
-  const amount = `₹${Math.round(data.totalINR).toLocaleString('en-IN')}`;
+  const inrAmount = `₹${Math.round(data.totalINR).toLocaleString('en-IN')}`;
+  const normalizedCurrency =
+    typeof data.presentmentCurrency === 'string'
+      ? data.presentmentCurrency.trim().toUpperCase()
+      : 'INR';
+  const amount =
+    normalizedCurrency !== 'INR' &&
+    isSupportedCurrency(normalizedCurrency) &&
+    typeof data.presentmentAmountSubunits === 'number' &&
+    data.presentmentAmountSubunits > 0
+      ? `${formatCurrencyMinorUnits(Math.round(data.presentmentAmountSubunits), normalizedCurrency as SupportedCurrencyCode)} (${inrAmount})`
+      : inrAmount;
   const brand = escapeHtml(data.supportContact?.brandName || BUSINESS_CONFIG.brandName);
   const supportPhone = data.supportContact?.phoneNumber || BUSINESS_CONFIG.phonePlaceholder;
   const supportWa =
@@ -470,6 +488,8 @@ export async function sendOrderNotification(
     orderNumber: string;
     customerName: string;
     totalINR: number;
+    presentmentCurrency?: string;
+    presentmentAmountSubunits?: number;
     trackingUrl?: string;
     courierName?: string;
     trackingNumber?: string;

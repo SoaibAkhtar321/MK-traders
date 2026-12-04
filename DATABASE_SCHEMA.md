@@ -15,7 +15,8 @@ All relational schema definitions, atomic RPCs, and security policies live in fo
 11. `0011_showroom_location_settings.sql` — Adds `showroom_label`, `showroom_latitude`, and `showroom_longitude` to `public.business_settings`.
 12. `0012_email_outbox.sql` — Adds `public.email_outbox` (strict `service_role`-only RLS) and atomic `public.claim_due_email_outbox(p_limit)` (`FOR UPDATE SKIP LOCKED`) for reliable transactional email delivery with retries and `event_key` deduplication.
 13. `0013_analytics_ist_boundaries.sql` — Replaces `public.get_admin_analytics(p_from, p_to, p_granularity)` with strict `Asia/Kolkata` (IST) day/week/month bucketing, accurate partial/full refund net revenue accounting, and exact alignment with the Worker/UI analytics contract.
-14. `0014_international_multicurrency_payments.sql` — Forward-only international multi-currency extension: adds `base_amount_inr`, `base_amount_subunits`, `presentment_currency`, `presentment_amount_subunits`, `fx_rate_used`, `fx_rate_source`, `fx_rate_timestamp`, `settlement_currency`, `payment_provider`, `billing_address`, `bank_transfer_proof_key`, `bank_transfer_reference`, `dispute_status` on `public.orders`; multi-currency columns on `public.payments` and `public.order_refunds` (`idempotency_key` unique index); creates `public.payment_disputes` with strict `service_role`-only RLS; updates `get_admin_analytics` with mixed-currency-safe `byCurrency` breakdown.
+14. `0014_international_multicurrency_payments.sql` — Forward-only international multi-currency extension: adds `base_amount_inr`, `base_amount_subunits`, `presentment_currency`, `presentment_amount_subunits`, `fx_rate_used`, `fx_rate_source`, `fx_rate_timestamp`, `settlement_currency`, `payment_provider`, `billing_address`, `bank_transfer_proof_key`, `bank_transfer_reference`, `dispute_status` on `public.orders`; multi-currency columns on `public.payments` and `public.order_refunds` (`idempotency_key` unique index scoped per `(order_number, idempotency_key)`); creates `public.payment_disputes` with strict `service_role`-only RLS; updates `get_admin_analytics` with mixed-currency-safe `byCurrency` breakdown.
+15. `0015_remediate_schema_and_analytics.sql` — Forward-only convergence migration: ensures `orders.request_hash`, `orders.refunded_inr`, `orders.gateway_order_id`, `orders.gateway_payment_id`, `orders.transaction_ref` and their partial indexes exist; updates `payments_provider_check` to include `'paypal'`; enforces unique partial indexes on `order_refunds(order_number, idempotency_key)` and `order_refunds(provider, gateway_refund_id)`; adds `business_settings.gateway_prefs jsonb` for persisted gateway toggles; replaces 29-argument `create_order_atomic` matching exact `orders`/`order_items` columns; and replaces `get_admin_analytics` with exact `order_items` snapshot joins and refund-netted multi-currency `byCurrency` accounting (`net_subunits`, `gross_subunits`, `refunded_subunits`, `revenue_inr`).
 
 ## Monetary & Security Conventions
 
@@ -32,7 +33,7 @@ All relational schema definitions, atomic RPCs, and security policies live in fo
 
 ## Applying Migrations
 
-Apply migrations `0001` through `0014` in exact numerical order against your Supabase PostgreSQL instance (`supabase db push` or SQL Editor), then promote your first Super Admin account:
+Apply migrations `0001` through `0015` in exact numerical order against your Supabase PostgreSQL instance (`supabase db push` or SQL Editor), then promote your first Super Admin account:
 
 ```sql
 SELECT public.bootstrap_first_super_admin('<YOUR_AUTH_EMAIL>');

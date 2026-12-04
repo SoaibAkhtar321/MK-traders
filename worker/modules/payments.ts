@@ -25,6 +25,8 @@ import {
   capturePayPalOrder,
   createPayPalOrder,
   getEnabledProviderCurrenciesSummary,
+  getPayPalAccessToken,
+  getPayPalApiBase,
   resolveProviderCapabilities,
   resolveServerPaymentCurrency,
   verifyPayPalWebhookSignature,
@@ -39,11 +41,13 @@ import {
   getPendingPaymentSession,
   inspectSupabaseError,
   isSupabaseConfigured,
+  loadPersistedGatewayPrefs,
   recordAuditLog,
   recordOrderEvent,
   recordStockMovement,
   runtimeState,
   savePendingPaymentSession,
+  savePersistedGatewayPrefs,
   supabaseAdminFetch,
   upsertPaymentLedger,
   withKeyLock,
@@ -599,9 +603,9 @@ export async function reconcilePendingPayments(env: Env): Promise<{
     try {
       const res = await supabaseAdminFetch(
         env,
-        `orders?payment_status=eq.pending&payment_provider=in.(razorpay,stripe,cashfree)&created_at=lt.${encodeURIComponent(
+        `orders?payment_status=eq.pending&payment_provider=in.(razorpay,paypal,stripe,cashfree)&created_at=lt.${encodeURIComponent(
           cutoffIso,
-        )}&select=id,order_number,payment_provider,gateway_order_id,total_inr,payload,created_at&limit=50`,
+        )}&select=id,order_number,payment_provider,gateway_order_id,total_inr,currency,payment_currency,provider_currency,provider_amount_subunits,payload,created_at&limit=50`,
         { method: 'GET' },
       );
       if (res && res.ok) {
@@ -611,6 +615,10 @@ export async function reconcilePendingPayments(env: Env): Promise<{
           payment_provider: string;
           gateway_order_id?: string | null;
           total_inr?: number;
+          currency?: string | null;
+          payment_currency?: string | null;
+          provider_currency?: string | null;
+          provider_amount_subunits?: number | null;
           payload: Record<string, unknown>;
           created_at: string;
         }>;
@@ -623,6 +631,13 @@ export async function reconcilePendingPayments(env: Env): Promise<{
               paymentProvider: r.payload.paymentProvider || r.payment_provider,
               gatewayOrderId: r.gateway_order_id || r.payload.gatewayOrderId,
               totalINR: Number(r.total_inr ?? r.payload.totalINR ?? 0),
+              currency: r.currency || r.payload.currency || 'INR',
+              paymentCurrency: r.payment_currency || r.payload.paymentCurrency || r.currency || 'INR',
+              providerCurrency: r.provider_currency || r.payload.providerCurrency || r.currency || 'INR',
+              providerAmountSubunits:
+                typeof r.provider_amount_subunits === 'number'
+                  ? r.provider_amount_subunits
+                  : r.payload.providerAmountSubunits,
               createdAt: r.payload.createdAt || r.created_at,
             });
           }
@@ -638,7 +653,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
       const createdMs = Date.parse(String(o.createdAt || ''));
       if (
         String(o.paymentStatus || '') === 'pending' &&
-        (prov === 'razorpay' || prov === 'stripe' || prov === 'cashfree') &&
+        (prov === 'razorpay' || prov === 'paypal' || prov === 'stripe' || prov === 'cashfree') &&
         Number.isFinite(createdMs) &&
         createdMs < cutoffMs
       ) {
@@ -654,6 +669,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
     const provider = String(order.paymentProvider || '');
     const gatewayOrderId = String(order.gatewayOrderId || '');
     const createdMs = Date.parse(String(order.createdAt || ''));
+    const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(order);
 
     let gatewayOutcome: 'paid' | 'failed' | 'pending' = 'pending';
     let confirmedPaymentId = '';
@@ -674,6 +690,38 @@ export async function reconcilePendingPayments(env: Env): Promise<{
             confirmedPaymentId = captured.id;
           } else if (items.length > 0 && items.every((p) => p.status === 'failed')) {
             gatewayOutcome = 'failed';
+          }
+        }
+      } else if (
+        provider === 'paypal' &&
+        gatewayOrderId &&
+        env.PAYPAL_CLIENT_ID &&
+        env.PAYPAL_CLIENT_SECRET
+      ) {
+        const ppAuth = await getPayPalAccessToken(env);
+        if (ppAuth.ok) {
+          const ppRes = await fetch(
+            `${getPayPalApiBase(env)}/v2/checkout/orders/${encodeURIComponent(gatewayOrderId)}`,
+            { headers: { Authorization: `Bearer ${ppAuth.token}` } },
+          );
+          if (ppRes.ok) {
+            const ppData = (await ppRes.json()) as {
+              status?: string;
+              purchase_units?: Array<{
+                payments?: { captures?: Array<{ id?: string; status?: string }> };
+              }>;
+            };
+            const captures = ppData.purchase_units?.[0]?.payments?.captures || [];
+            const completedCap = captures.find((c) => c.status === 'COMPLETED');
+            if (ppData.status === 'COMPLETED' || completedCap?.id) {
+              gatewayOutcome = 'paid';
+              confirmedPaymentId = completedCap?.id || gatewayOrderId;
+            } else if (
+              ppData.status === 'VOIDED' ||
+              (captures.length > 0 && captures.every((c) => c.status === 'DECLINED' || c.status === 'FAILED'))
+            ) {
+              gatewayOutcome = 'failed';
+            }
           }
         }
       } else if (provider === 'stripe' && gatewayOrderId && env.STRIPE_SECRET_KEY) {
@@ -751,8 +799,8 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         provider,
         gatewayOrderId: gatewayOrderId || null,
         gatewayPaymentId: confirmedPaymentId || null,
-        amountSubunits: Math.round((Number(order.totalINR) || 0) * 100),
-        currency: String(order.currency || 'INR'),
+        amountSubunits: expectedSubunits,
+        currency: expectedCurrency,
         status: 'captured',
         rawMeta: { reconciled: true },
       });
@@ -764,7 +812,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         orderNumber,
         eventType: 'payment_reconciled_paid',
         title: `Payment reconciled & confirmed via ${provider}`,
-        details: { provider, gatewayOrderId, confirmedPaymentId },
+        details: { provider, gatewayOrderId, confirmedPaymentId, currency: expectedCurrency, amountSubunits: expectedSubunits },
         actorRole: 'system',
       });
       const customerObj = (order.customer || {}) as Record<string, unknown>;
@@ -775,6 +823,8 @@ export async function reconcilePendingPayments(env: Env): Promise<{
           orderNumber,
           customerName,
           totalINR: Number(order.totalINR || 0),
+          presentmentCurrency: expectedCurrency,
+          presentmentAmountSubunits: expectedSubunits,
           trackingUrl: buildPublicTrackingUrl(env, orderNumber),
         });
       }
@@ -800,8 +850,8 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         orderNumber,
         provider,
         gatewayOrderId: gatewayOrderId || null,
-        amountSubunits: Math.round((Number(order.totalINR) || 0) * 100),
-        currency: String(order.currency || 'INR'),
+        amountSubunits: expectedSubunits,
+        currency: expectedCurrency,
         status: gatewayOutcome === 'failed' ? 'failed' : 'cancelled',
         failureCode: gatewayOutcome === 'failed' ? 'GATEWAY_FAILED' : 'SESSION_ABANDONED',
         failureReason:
@@ -936,6 +986,7 @@ async function ensureOrderPersistedForPayment(
   env: Env,
   order: Record<string, unknown>,
   alreadyPersisted: boolean,
+  inventoryMode: 'deduct' | 'none' = 'none',
 ): Promise<{ orderId: string | null; order: Record<string, unknown> }> {
   const orderNumber = String(order.orderNumber || '');
   if (alreadyPersisted) {
@@ -970,11 +1021,14 @@ async function ensureOrderPersistedForPayment(
       deliveryInstructions:
         typeof customer.deliveryInstructions === 'string' ? customer.deliveryInstructions : undefined,
     },
-    inventoryMode: 'none',
+    inventoryMode,
   });
 
   if (!created.ok) {
-    throw new Error(created.error || `Failed to persist order ${orderNumber}`);
+    throw Object.assign(
+      new Error(created.error || `Failed to persist order ${orderNumber}`),
+      { code: created.code, statusCode: created.statusCode },
+    );
   }
 
   // If duplicate existed already in pending state, ensure latest paymentStatus/gatewayPaymentId is patched
@@ -1113,6 +1167,7 @@ export async function handlePaymentRoutes(
 ): Promise<Response | null> {
   // 1. Public safe payment gateway configuration (never returns secret keys)
   if (pathname === '/api/payments/config' && request.method === 'GET') {
+    await loadPersistedGatewayPrefs(env);
     const baseConfig = detectGatewayConfig(env);
     const fxTable = await resolveServerFxRateTable(env);
     return jsonResponse({
@@ -1131,11 +1186,16 @@ export async function handlePaymentRoutes(
     const guard = await requireAdmin(request, env, 'payments:manage');
     if (!guard.authorized) return guard.response;
 
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
     const parsed = await parseJsonBody<{
       preferredProvider?: unknown;
       enabledMethods?: unknown;
     }>(request);
     if (!parsed.ok) return parsed.response;
+
+    await loadPersistedGatewayPrefs(env);
 
     const preferred = parsed.data.preferredProvider;
     if (
@@ -1159,6 +1219,14 @@ export async function handlePaymentRoutes(
       }
     }
 
+    const persistRes = await savePersistedGatewayPrefs(env, runtimeState.gatewayPrefs);
+    if (!persistRes.ok) {
+      return jsonResponse(
+        { error: persistRes.error || 'Could not persist payment gateway preferences.' },
+        502,
+      );
+    }
+
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
       actorRole: guard.actor.role,
@@ -1178,6 +1246,7 @@ export async function handlePaymentRoutes(
   if (pathname === '/api/admin/payments/checklist' && request.method === 'GET') {
     const guard = await requireAdmin(request, env, 'payments:read');
     if (!guard.authorized) return guard.response;
+    await loadPersistedGatewayPrefs(env);
     const baseChecklist = buildPaymentSetupChecklist(env);
     const caps = resolveProviderCapabilities(env);
     return jsonResponse({
@@ -1215,6 +1284,7 @@ export async function handlePaymentRoutes(
     if (prodGuard) return prodGuard;
 
     cleanupExpiredPaymentSessions();
+    await loadPersistedGatewayPrefs(env);
     const config = detectGatewayConfig(env);
 
     const parsed = await parseJsonBody<Record<string, unknown>>(request, 131_072);
@@ -1847,7 +1917,7 @@ export async function handlePaymentRoutes(
         const refId = `bnk_ord_${randomHex(6)}`;
         const saved = await savePendingPaymentSession(env, {
           orderNumber,
-          provider: 'sandbox',
+          provider: 'bank_transfer',
           gatewayOrderId: refId,
           amountSubunits: providerAmountSubunits,
           currency: providerCurrency,
@@ -2037,6 +2107,8 @@ export async function handlePaymentRoutes(
               orderNumber: session.orderNumber,
               customerName,
               totalINR: verifiedTotalINR,
+              presentmentCurrency: session.providerCurrency || session.currency,
+              presentmentAmountSubunits: session.amountSubunits,
               trackingUrl,
             })
           : { sent: false };
@@ -2181,6 +2253,8 @@ export async function handlePaymentRoutes(
               orderNumber: session.orderNumber,
               customerName,
               totalINR: verifiedTotalINR,
+              presentmentCurrency: expectedCurrency,
+              presentmentAmountSubunits: session.amountSubunits,
               trackingUrl,
             })
           : { sent: false };
@@ -2280,6 +2354,8 @@ export async function handlePaymentRoutes(
               orderNumber: session.orderNumber,
               customerName,
               totalINR: verifiedTotalINR,
+              presentmentCurrency: session.providerCurrency || session.currency,
+              presentmentAmountSubunits: session.amountSubunits,
               trackingUrl,
             })
           : { sent: false };
@@ -2371,6 +2447,8 @@ export async function handlePaymentRoutes(
               orderNumber: session.orderNumber,
               customerName,
               totalINR: verifiedTotalINR,
+              presentmentCurrency: session.providerCurrency || session.currency,
+              presentmentAmountSubunits: session.amountSubunits,
               trackingUrl,
             })
           : { sent: false };
@@ -2391,7 +2469,7 @@ export async function handlePaymentRoutes(
     }
 
     // Bank transfer recording ONLY (never simulates paid online payments)
-    if (session.method === 'bank_transfer') {
+    if (session.provider === 'bank_transfer' || session.method === 'bank_transfer') {
       const wireRef =
         typeof body.wireReference === 'string' && body.wireReference.trim()
           ? body.wireReference.trim().slice(0, 64)
@@ -2410,7 +2488,12 @@ export async function handlePaymentRoutes(
         updatedAt: new Date().toISOString(),
       };
       try {
-        const persisted = await ensureOrderPersistedForPayment(env, finalizedOrder, false);
+        const persisted = await ensureOrderPersistedForPayment(
+          env,
+          finalizedOrder,
+          false,
+          'deduct',
+        );
         await upsertPaymentLedger(env, {
           orderId: persisted.orderId,
           orderNumber: session.orderNumber,
@@ -2418,7 +2501,7 @@ export async function handlePaymentRoutes(
           gatewayOrderId: gatewayOrderId,
           gatewayPaymentId: wireRef,
           amountSubunits: session.amountSubunits,
-          currency: session.currency,
+          currency: session.providerCurrency || session.currency,
           status: 'pending',
           rawMeta: { wireRef },
         });
@@ -2429,6 +2512,8 @@ export async function handlePaymentRoutes(
               orderNumber: session.orderNumber,
               customerName,
               totalINR: verifiedTotalINR,
+              presentmentCurrency: session.providerCurrency || session.currency,
+              presentmentAmountSubunits: session.amountSubunits,
               trackingUrl,
             })
           : { sent: false };
@@ -2444,10 +2529,12 @@ export async function handlePaymentRoutes(
           },
         });
       } catch (err) {
+        const errCode = (err as { code?: string })?.code;
+        const statusCode = (err as { statusCode?: number })?.statusCode;
         return jsonError(
           err instanceof Error ? err.message : 'Failed to persist bank transfer order.',
-          503,
-          'ORDER_PERSISTENCE_FAILED',
+          errCode === 'INSUFFICIENT_STOCK' ? 409 : statusCode || 503,
+          errCode || 'ORDER_PERSISTENCE_FAILED',
         );
       }
     }
@@ -2667,6 +2754,7 @@ export async function handlePaymentRoutes(
         } else if (eventType === 'payment.authorized' && gatewayOrderId) {
           const found = await findOrderForWebhook(env, gatewayOrderId, orderNumberHint, gatewayPaymentId);
           if (found) {
+            const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(found.order);
             await upsertPaymentLedger(env, {
               orderId: typeof found.order.id === 'string' ? found.order.id : null,
               orderNumber: String(found.order.orderNumber),
@@ -2674,8 +2762,8 @@ export async function handlePaymentRoutes(
               gatewayOrderId,
               gatewayPaymentId: gatewayPaymentId || null,
               webhookEventId: eventId,
-              amountSubunits: Number(paymentEntity?.amount || Math.round((Number(found.order.totalINR) || 0) * 100)),
-              currency: String(paymentEntity?.currency || found.order.currency || 'INR').toUpperCase(),
+              amountSubunits: Number(paymentEntity?.amount || expectedSubunits),
+              currency: String(paymentEntity?.currency || expectedCurrency).toUpperCase(),
               status: 'authorized',
               rawMeta: { eventType, eventId },
             });
@@ -2684,6 +2772,7 @@ export async function handlePaymentRoutes(
           const found = await findOrderForWebhook(env, gatewayOrderId, orderNumberHint, gatewayPaymentId);
           if (found) {
             const { order: match, persistedInDb } = found;
+            const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
             const currentPaymentStatus = String(match.paymentStatus || 'pending');
             const failureCode = String(paymentEntity?.error_code || 'PAYMENT_FAILED').slice(0, 80);
             const failureReason = String(
@@ -2698,8 +2787,8 @@ export async function handlePaymentRoutes(
               gatewayOrderId: gatewayOrderId || null,
               gatewayPaymentId: gatewayPaymentId || null,
               webhookEventId: eventId,
-              amountSubunits: Number(paymentEntity?.amount || Math.round((Number(match.totalINR) || 0) * 100)),
-              currency: String(paymentEntity?.currency || match.currency || 'INR').toUpperCase(),
+              amountSubunits: Number(paymentEntity?.amount || expectedSubunits),
+              currency: String(paymentEntity?.currency || expectedCurrency).toUpperCase(),
               status: 'failed',
               failureCode,
               failureReason,
@@ -2734,11 +2823,23 @@ export async function handlePaymentRoutes(
           const found = await findOrderForWebhook(env, gatewayOrderId, orderNumberHint, gatewayPaymentId);
           if (found && refundEntity) {
             const { order: match, persistedInDb } = found;
-            const refundId = String(refundEntity.id || '');
+            const refundId = String(refundEntity.id || eventId).trim();
             const refundSubunits = Math.max(0, Number(refundEntity.amount) || 0);
-            const refundINR = Math.round(refundSubunits / 100);
+            const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
+            const refundCurrency = String(refundEntity.currency || expectedCurrency)
+              .trim()
+              .toUpperCase();
             const orderTotalINR = Number(match.totalINR) || 0;
-            const orderTotalSubunits = Math.round(orderTotalINR * 100);
+            const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
+            const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
+            const refundINR =
+              refundCurrency === 'INR'
+                ? Math.round(refundSubunits / 100)
+                : expectedSubunits > 0 && refundSubunits >= expectedSubunits
+                ? remainingRefundableINR
+                : expectedSubunits > 0
+                ? Math.max(1, Math.round((refundSubunits / expectedSubunits) * orderTotalINR))
+                : 0;
 
             if (eventType === 'refund.failed') {
               await upsertPaymentLedger(env, {
@@ -2748,48 +2849,62 @@ export async function handlePaymentRoutes(
                 gatewayOrderId: String(match.gatewayOrderId || gatewayOrderId || ''),
                 gatewayPaymentId: gatewayPaymentId || (match.gatewayPaymentId ? String(match.gatewayPaymentId) : null),
                 webhookEventId: eventId,
-                amountSubunits: orderTotalSubunits,
-                currency: String(match.currency || 'INR'),
+                amountSubunits: expectedSubunits,
+                currency: expectedCurrency,
                 status: 'captured',
                 refundStatus: 'failed',
-                rawMeta: { eventType, refundId, eventId },
+                rawMeta: { eventType, refundId, refundCurrency, refundSubunits, eventId },
               });
             } else {
-              const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
-              const alreadyRecorded = runtimeState.orderRefunds.some(
+              let alreadyRecorded = runtimeState.orderRefunds.some(
                 (r) => r.orderNumber === String(match.orderNumber) && r.gatewayRefundId === refundId,
               );
+              if (!alreadyRecorded && isSupabaseConfigured(env) && refundId) {
+                const refCheck = await supabaseAdminFetch(
+                  env,
+                  `order_refunds?provider=eq.razorpay&gateway_refund_id=eq.${encodeURIComponent(refundId)}&select=id&limit=1`,
+                  { method: 'GET' },
+                );
+                if (refCheck && refCheck.ok) {
+                  const existingRefs = (await refCheck.json()) as unknown[];
+                  if (existingRefs.length > 0) alreadyRecorded = true;
+                }
+              }
+
+              const prevRefundedSubunits =
+                orderTotalINR > 0
+                  ? Math.min(expectedSubunits, Math.round((prevRefundedINR / orderTotalINR) * expectedSubunits))
+                  : 0;
+              const cumulativeRefundedSubunits = alreadyRecorded
+                ? prevRefundedSubunits
+                : Math.min(expectedSubunits, prevRefundedSubunits + refundSubunits);
               const nextRefundedINR = alreadyRecorded
                 ? prevRefundedINR
                 : Math.min(orderTotalINR, prevRefundedINR + refundINR);
-              const isFull = nextRefundedINR >= orderTotalINR && orderTotalINR > 0;
+              const isFull =
+                (expectedSubunits > 0 && cumulativeRefundedSubunits >= expectedSubunits) ||
+                (orderTotalINR > 0 && nextRefundedINR >= orderTotalINR);
 
-              if (!alreadyRecorded && refundINR > 0 && eventType === 'refund.processed') {
+              if (!alreadyRecorded && refundSubunits > 0 && eventType === 'refund.processed') {
                 const nowIso = new Date().toISOString();
                 if (isSupabaseConfigured(env)) {
-                  const refCheck = await supabaseAdminFetch(
-                    env,
-                    `order_refunds?gateway_refund_id=eq.${encodeURIComponent(refundId)}&select=id&limit=1`,
-                    { method: 'GET' },
-                  );
-                  const existingRefs = refCheck && refCheck.ok ? ((await refCheck.json()) as unknown[]) : [];
-                  if (existingRefs.length === 0) {
-                    const ins = await supabaseAdminFetch(env, 'order_refunds', {
-                      method: 'POST',
-                      headers: { Prefer: 'return=minimal' },
-                      body: JSON.stringify({
-                        order_number: String(match.orderNumber),
-                        provider: 'razorpay',
-                        gateway_refund_id: refundId,
-                        amount_inr: refundINR,
-                        reason: 'Razorpay refund webhook',
-                        status: 'processed',
-                        created_at: nowIso,
-                      }),
-                    });
-                    if (!ins || !ins.ok) {
-                      throw new Error('Failed to persist webhook refund record');
-                    }
+                  const ins = await supabaseAdminFetch(env, 'order_refunds', {
+                    method: 'POST',
+                    headers: { Prefer: 'return=minimal' },
+                    body: JSON.stringify({
+                      order_number: String(match.orderNumber),
+                      provider: 'razorpay',
+                      gateway_refund_id: refundId,
+                      amount_inr: refundINR,
+                      refund_currency: refundCurrency,
+                      refund_amount_subunits: refundSubunits,
+                      reason: 'Razorpay refund webhook',
+                      status: 'processed',
+                      created_at: nowIso,
+                    }),
+                  });
+                  if (!ins || !ins.ok) {
+                    throw new Error('Failed to persist webhook refund record');
                   }
                 }
                 runtimeState.orderRefunds.unshift({
@@ -2798,6 +2913,8 @@ export async function handlePaymentRoutes(
                   provider: 'razorpay',
                   gatewayRefundId: refundId,
                   amountINR: refundINR,
+                  refundCurrency,
+                  refundAmountSubunits: refundSubunits,
                   reason: 'Razorpay refund webhook',
                   status: 'processed',
                   createdAt: nowIso,
@@ -2818,17 +2935,24 @@ export async function handlePaymentRoutes(
                 gatewayOrderId: String(match.gatewayOrderId || gatewayOrderId || ''),
                 gatewayPaymentId: gatewayPaymentId || (match.gatewayPaymentId ? String(match.gatewayPaymentId) : null),
                 webhookEventId: eventId,
-                amountSubunits: orderTotalSubunits,
-                currency: String(match.currency || 'INR'),
+                amountSubunits: expectedSubunits,
+                currency: expectedCurrency,
                 status: nextPaymentLedgerStatus,
-                refundedAmountSubunits: Math.round(nextRefundedINR * 100),
+                refundedAmountSubunits: cumulativeRefundedSubunits,
                 refundStatus:
                   eventType === 'refund.created'
                     ? 'initiated'
                     : isFull
                     ? 'fully_refunded'
                     : 'partially_refunded',
-                rawMeta: { eventType, refundId, refundINR, eventId },
+                rawMeta: {
+                  eventType,
+                  refundId,
+                  refundCurrency,
+                  refundSubunits,
+                  refundINR,
+                  eventId,
+                },
               });
 
               if (eventType === 'refund.processed') {
@@ -2836,14 +2960,23 @@ export async function handlePaymentRoutes(
                   ...match,
                   paymentStatus: isFull ? 'refunded' : 'partially_refunded',
                   refundedINR: nextRefundedINR,
+                  refundedSubunits: cumulativeRefundedSubunits,
                   updatedAt: new Date().toISOString(),
                 };
                 await ensureOrderPersistedForPayment(env, updated, persistedInDb);
                 await recordOrderEvent(env, {
                   orderNumber: String(match.orderNumber),
                   eventType: 'webhook_refund_processed',
-                  title: `Razorpay ${isFull ? 'full' : 'partial'} refund processed (${formatCurrencyMinorUnits(refundSubunits, isSupportedCurrency(String(refundEntity.currency || match.providerCurrency || 'INR')) ? (String(refundEntity.currency || match.providerCurrency || 'INR').toUpperCase() as SupportedCurrencyCode) : 'INR')})`,
-                  details: { provider: 'razorpay', eventId, refundId, refundSubunits, refundINR, nextRefundedINR },
+                  title: `Razorpay ${isFull ? 'full' : 'partial'} refund processed (${formatCurrencyMinorUnits(refundSubunits, isSupportedCurrency(refundCurrency) ? (refundCurrency as SupportedCurrencyCode) : 'INR')})`,
+                  details: {
+                    provider: 'razorpay',
+                    eventId,
+                    refundId,
+                    refundCurrency,
+                    refundSubunits,
+                    refundINR,
+                    nextRefundedINR,
+                  },
                   actorRole: 'system',
                 });
               }
@@ -3398,6 +3531,7 @@ export async function handlePaymentRoutes(
             const providerMismatch = await checkWebhookProviderMismatch(env, match, 'paypal', eventId);
             if (providerMismatch) return providerMismatch;
 
+            const refundId = String(resource.id || eventId).trim();
             const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
             const refundCurrency = String(amountObj.currency_code || expectedCurrency).toUpperCase();
             const refundSubunits =
@@ -3405,10 +3539,79 @@ export async function handlePaymentRoutes(
                 ? majorToMinorUnits(Number(amountObj.value), refundCurrency)
                 : expectedSubunits;
             const orderTotalINR = Number(match.totalINR) || 0;
-            const ratio = expectedSubunits > 0 ? Math.min(1, refundSubunits / expectedSubunits) : 1;
-            const refundInrEquivalent = Math.round(orderTotalINR * ratio);
-            const nextRefundedINR = Math.min(orderTotalINR, (Number(match.refundedINR) || 0) + refundInrEquivalent);
-            const isFull = nextRefundedINR >= orderTotalINR && orderTotalINR > 0;
+            const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
+            const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
+            const refundInrEquivalent =
+              expectedSubunits > 0 && refundSubunits >= expectedSubunits
+                ? remainingRefundableINR
+                : expectedSubunits > 0
+                ? Math.max(1, Math.round((refundSubunits / expectedSubunits) * orderTotalINR))
+                : 0;
+
+            let alreadyRecorded = runtimeState.orderRefunds.some(
+              (r) => r.orderNumber === String(match.orderNumber) && r.gatewayRefundId === refundId,
+            );
+            if (!alreadyRecorded && isSupabaseConfigured(env) && refundId) {
+              const refCheck = await supabaseAdminFetch(
+                env,
+                `order_refunds?provider=eq.paypal&gateway_refund_id=eq.${encodeURIComponent(refundId)}&select=id&limit=1`,
+                { method: 'GET' },
+              );
+              if (refCheck && refCheck.ok) {
+                const existingRefs = (await refCheck.json()) as unknown[];
+                if (existingRefs.length > 0) alreadyRecorded = true;
+              }
+            }
+
+            const prevRefundedSubunits =
+              orderTotalINR > 0
+                ? Math.min(expectedSubunits, Math.round((prevRefundedINR / orderTotalINR) * expectedSubunits))
+                : 0;
+            const cumulativeRefundedSubunits = alreadyRecorded
+              ? prevRefundedSubunits
+              : Math.min(expectedSubunits, prevRefundedSubunits + refundSubunits);
+            const nextRefundedINR = alreadyRecorded
+              ? prevRefundedINR
+              : Math.min(orderTotalINR, prevRefundedINR + refundInrEquivalent);
+            const isFull =
+              (expectedSubunits > 0 && cumulativeRefundedSubunits >= expectedSubunits) ||
+              (orderTotalINR > 0 && nextRefundedINR >= orderTotalINR);
+
+            if (!alreadyRecorded && refundSubunits > 0) {
+              const nowIso = new Date().toISOString();
+              if (isSupabaseConfigured(env)) {
+                const ins = await supabaseAdminFetch(env, 'order_refunds', {
+                  method: 'POST',
+                  headers: { Prefer: 'return=minimal' },
+                  body: JSON.stringify({
+                    order_number: String(match.orderNumber),
+                    provider: 'paypal',
+                    gateway_refund_id: refundId,
+                    amount_inr: refundInrEquivalent,
+                    refund_currency: refundCurrency,
+                    refund_amount_subunits: refundSubunits,
+                    reason: 'PayPal refund webhook',
+                    status: 'processed',
+                    created_at: nowIso,
+                  }),
+                });
+                if (!ins || !ins.ok) {
+                  throw new Error('Failed to persist PayPal webhook refund record');
+                }
+              }
+              runtimeState.orderRefunds.unshift({
+                id: `rfnd_${Date.now()}_${randomHex(3)}`,
+                orderNumber: String(match.orderNumber),
+                provider: 'paypal',
+                gatewayRefundId: refundId,
+                amountINR: refundInrEquivalent,
+                refundCurrency,
+                refundAmountSubunits: refundSubunits,
+                reason: 'PayPal refund webhook',
+                status: 'processed',
+                createdAt: nowIso,
+              });
+            }
 
             await upsertPaymentLedger(env, {
               orderId: typeof match.id === 'string' ? match.id : null,
@@ -3420,9 +3623,9 @@ export async function handlePaymentRoutes(
               amountSubunits: expectedSubunits,
               currency: expectedCurrency,
               status: isFull ? 'fully_refunded' : 'partially_refunded',
-              refundedAmountSubunits: Math.min(expectedSubunits, refundSubunits),
+              refundedAmountSubunits: cumulativeRefundedSubunits,
               refundStatus: isFull ? 'fully_refunded' : 'partially_refunded',
-              rawMeta: { eventType, eventId, refundSubunits, refundCurrency },
+              rawMeta: { eventType, eventId, refundId, refundSubunits, refundCurrency },
             });
 
             await ensureOrderPersistedForPayment(
@@ -3431,6 +3634,7 @@ export async function handlePaymentRoutes(
                 ...match,
                 paymentStatus: isFull ? 'refunded' : 'partially_refunded',
                 refundedINR: nextRefundedINR,
+                refundedSubunits: cumulativeRefundedSubunits,
                 updatedAt: new Date().toISOString(),
               },
               persistedInDb,
@@ -3438,8 +3642,8 @@ export async function handlePaymentRoutes(
             await recordOrderEvent(env, {
               orderNumber: String(match.orderNumber),
               eventType: 'webhook_refund_processed',
-              title: `PayPal ${isFull ? 'full' : 'partial'} refund processed`,
-              details: { provider: 'paypal', eventId, refundSubunits, refundCurrency },
+              title: `PayPal ${isFull ? 'full' : 'partial'} refund processed (${formatCurrencyMinorUnits(refundSubunits, isSupportedCurrency(refundCurrency) ? (refundCurrency as SupportedCurrencyCode) : 'INR')})`,
+              details: { provider: 'paypal', eventId, refundId, refundSubunits, refundCurrency },
               actorRole: 'system',
             });
           }

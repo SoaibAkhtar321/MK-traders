@@ -1307,13 +1307,13 @@ export async function handleAdminRoutes(
       if (q) {
         const safeQ = q.replace(/[*(),]/g, '');
         filters.push(
-          `or=(gateway_order_id.ilike.*${encodeURIComponent(safeQ)}*,gateway_payment_id.ilike.*${encodeURIComponent(safeQ)}*)`,
+          `or=(order_number.ilike.*${encodeURIComponent(safeQ)}*,gateway_order_id.ilike.*${encodeURIComponent(safeQ)}*,gateway_payment_id.ilike.*${encodeURIComponent(safeQ)}*)`,
         );
       }
 
       const query = [
         ...filters,
-        'select=id,order_id,provider,gateway_order_id,gateway_payment_id,amount_subunits,currency,status,verified_at,created_at,updated_at',
+        'select=id,order_id,order_number,attempt_number,provider,gateway_order_id,gateway_payment_id,amount_subunits,currency,provider_currency,settlement_currency,settlement_amount_subunits,refunded_amount_subunits,refund_status,status,failure_code,failure_reason,card_network,three_ds_status,reconciliation_status,dispute_status,verified_at,captured_at,failed_at,refunded_at,created_at,updated_at',
         'order=created_at.desc',
         `limit=${limit}`,
         `offset=${offset}`,
@@ -1324,8 +1324,38 @@ export async function handleAdminRoutes(
         headers: { Prefer: 'count=exact' },
       });
       if (supaRes && supaRes.ok) {
-        const payments = (await supaRes.json()) as Record<string, unknown>[];
-        const total = parseContentRangeTotal(supaRes.headers.get('content-range'), payments.length);
+        const rows = (await supaRes.json()) as Record<string, unknown>[];
+        const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
+        const payments = rows.map((r) => ({
+          id: String(r.id || ''),
+          orderId: r.order_id ? String(r.order_id) : null,
+          orderNumber: String(r.order_number || ''),
+          attemptNumber: Number(r.attempt_number || 1),
+          provider: String(r.provider || ''),
+          gatewayOrderId: r.gateway_order_id ? String(r.gateway_order_id) : null,
+          gatewayPaymentId: r.gateway_payment_id ? String(r.gateway_payment_id) : null,
+          amountSubunits: Number(r.amount_subunits || 0),
+          currency: String(r.currency || r.provider_currency || 'INR'),
+          providerCurrency: String(r.provider_currency || r.currency || 'INR'),
+          settlementCurrency: String(r.settlement_currency || 'INR'),
+          settlementAmountSubunits:
+            typeof r.settlement_amount_subunits === 'number' ? r.settlement_amount_subunits : null,
+          refundedAmountSubunits: Number(r.refunded_amount_subunits || 0),
+          refundStatus: String(r.refund_status || 'none'),
+          status: String(r.status || 'pending'),
+          failureCode: r.failure_code ? String(r.failure_code) : null,
+          failureReason: r.failure_reason ? String(r.failure_reason) : null,
+          cardNetwork: r.card_network ? String(r.card_network) : null,
+          threeDsStatus: r.three_ds_status ? String(r.three_ds_status) : null,
+          reconciliationStatus: String(r.reconciliation_status || 'pending'),
+          disputeStatus: String(r.dispute_status || 'none'),
+          verifiedAt: r.verified_at ? String(r.verified_at) : null,
+          capturedAt: r.captured_at ? String(r.captured_at) : null,
+          failedAt: r.failed_at ? String(r.failed_at) : null,
+          refundedAt: r.refunded_at ? String(r.refunded_at) : null,
+          createdAt: r.created_at ? String(r.created_at) : null,
+          updatedAt: r.updated_at ? String(r.updated_at) : null,
+        }));
         return jsonResponse({
           payments,
           pagination: buildPaginationMeta(page, limit, total),
@@ -1334,32 +1364,151 @@ export async function handleAdminRoutes(
       }
     }
 
-    let payments = runtimeState.orders.map((order) => ({
-      orderNumber: order.orderNumber,
-      provider: order.paymentProvider || order.paymentMethod || 'cod',
-      paymentMethod: order.paymentMethod || 'cod',
-      paymentStatus: order.paymentStatus || 'pending',
-      transactionRef: order.transactionRef || null,
-      currency: order.currency || 'INR',
-      totalINR: order.totalINR || 0,
-      createdAt: order.createdAt || null,
-      updatedAt: order.updatedAt || null,
-    }));
+    let payments: Array<Record<string, unknown>> =
+      runtimeState.paymentLedger.length > 0
+        ? runtimeState.paymentLedger.map((entry) => ({
+            id: entry.id,
+            orderId: entry.orderId,
+            orderNumber: entry.orderNumber,
+            attemptNumber: entry.attemptNumber,
+            provider: entry.provider,
+            gatewayOrderId: entry.gatewayOrderId,
+            gatewayPaymentId: entry.gatewayPaymentId,
+            amountSubunits: entry.amountSubunits,
+            currency: entry.currency,
+            providerCurrency: entry.currency,
+            settlementCurrency: 'INR',
+            settlementAmountSubunits: null,
+            refundedAmountSubunits: entry.refundedAmountSubunits,
+            refundStatus: entry.refundStatus,
+            status: entry.status,
+            failureCode: entry.failureCode,
+            failureReason: entry.failureReason,
+            cardNetwork: null,
+            threeDsStatus: null,
+            reconciliationStatus: entry.status === 'captured' ? 'matched' : 'pending',
+            disputeStatus: 'none',
+            verifiedAt: entry.verifiedAt,
+            capturedAt: entry.capturedAt,
+            failedAt: entry.failedAt,
+            refundedAt: entry.refundedAt,
+            createdAt: entry.createdAt,
+            updatedAt: entry.updatedAt,
+          }))
+        : runtimeState.orders.map((order) => ({
+            id: String(order.id || order.orderNumber || ''),
+            orderId: order.id ? String(order.id) : null,
+            orderNumber: String(order.orderNumber || ''),
+            attemptNumber: 1,
+            provider: String(order.paymentProvider || order.paymentMethod || 'cod'),
+            gatewayOrderId: order.gatewayOrderId ? String(order.gatewayOrderId) : null,
+            gatewayPaymentId: order.gatewayPaymentId ? String(order.gatewayPaymentId) : null,
+            amountSubunits: Number(order.providerAmountSubunits ?? Math.round((Number(order.totalINR) || 0) * 100)),
+            currency: String(order.providerCurrency || order.currency || 'INR'),
+            providerCurrency: String(order.providerCurrency || order.currency || 'INR'),
+            settlementCurrency: String(order.settlementCurrency || 'INR'),
+            settlementAmountSubunits:
+              typeof order.settlementAmountSubunits === 'number'
+                ? order.settlementAmountSubunits
+                : Math.round((Number(order.totalINR) || 0) * 100),
+            refundedAmountSubunits: Number(order.refundedSubunits ?? order.refundedAmountSubunits ?? 0),
+            refundStatus:
+              order.paymentStatus === 'refunded'
+                ? 'fully_refunded'
+                : order.paymentStatus === 'partially_refunded'
+                ? 'partially_refunded'
+                : 'none',
+            status: String(order.paymentStatus || 'pending'),
+            failureCode: null,
+            failureReason: null,
+            cardNetwork: null,
+            threeDsStatus: null,
+            reconciliationStatus: order.paymentStatus === 'paid' ? 'matched' : 'pending',
+            disputeStatus: String(order.disputeStatus || 'none'),
+            verifiedAt: null,
+            capturedAt: null,
+            failedAt: null,
+            refundedAt: null,
+            createdAt: order.createdAt ? String(order.createdAt) : null,
+            updatedAt: order.updatedAt ? String(order.updatedAt) : null,
+          }));
 
-    if (status) payments = payments.filter((p) => String(p.paymentStatus) === status);
+    if (status) payments = payments.filter((p) => String(p.status) === status);
     if (provider) payments = payments.filter((p) => String(p.provider) === provider);
     if (q) {
       const qLower = q.toLowerCase();
       payments = payments.filter(
         (p) =>
           String(p.orderNumber || '').toLowerCase().includes(qLower) ||
-          String(p.transactionRef || '').toLowerCase().includes(qLower),
+          String(p.gatewayOrderId || '').toLowerCase().includes(qLower) ||
+          String(p.gatewayPaymentId || '').toLowerCase().includes(qLower),
       );
     }
 
     return jsonResponse({
       payments: payments.slice(offset, offset + limit),
       pagination: buildPaginationMeta(page, limit, payments.length),
+      source: 'worker-memory',
+    });
+  }
+
+  // 4b. PAYMENT DISPUTES LEDGER (`payments:read`)
+  if (pathname === '/api/admin/disputes' && request.method === 'GET') {
+    const guard = await requireAdmin(request, env, 'payments:read');
+    if (!guard.authorized) return guard.response;
+
+    const url = new URL(request.url);
+    const { page, limit, offset } = parsePaginationParams(url, 25, 100);
+    const status = (url.searchParams.get('status') || '').trim().toLowerCase();
+
+    if (isSupabaseConfigured(env)) {
+      const filters: string[] = [];
+      if (status) filters.push(`status=eq.${encodeURIComponent(status)}`);
+      const query = [
+        ...filters,
+        'select=id,order_id,order_number,provider,provider_dispute_id,gateway_payment_id,amount_subunits,currency,reason_code,status,evidence_due_at,created_at,updated_at',
+        'order=created_at.desc',
+        `limit=${limit}`,
+        `offset=${offset}`,
+      ].join('&');
+
+      const supaRes = await supabaseAdminFetch(env, `payment_disputes?${query}`, {
+        method: 'GET',
+        headers: { Prefer: 'count=exact' },
+      });
+      if (supaRes && supaRes.ok) {
+        const rows = (await supaRes.json()) as Record<string, unknown>[];
+        const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
+        const disputes = rows.map((r) => ({
+          id: String(r.id || ''),
+          orderId: r.order_id ? String(r.order_id) : null,
+          orderNumber: r.order_number ? String(r.order_number) : null,
+          provider: String(r.provider || ''),
+          providerDisputeId: String(r.provider_dispute_id || ''),
+          gatewayPaymentId: r.gateway_payment_id ? String(r.gateway_payment_id) : null,
+          amountSubunits: Number(r.amount_subunits || 0),
+          currency: String(r.currency || 'INR'),
+          reasonCode: r.reason_code ? String(r.reason_code) : null,
+          status: String(r.status || 'open'),
+          evidenceDueAt: r.evidence_due_at ? String(r.evidence_due_at) : null,
+          createdAt: String(r.created_at || ''),
+          updatedAt: String(r.updated_at || ''),
+        }));
+        return jsonResponse({
+          disputes,
+          pagination: buildPaginationMeta(page, limit, total),
+          source: 'supabase',
+        });
+      }
+    }
+
+    let disputes = runtimeState.paymentDisputes;
+    if (status) {
+      disputes = disputes.filter((d) => String(d.status).toLowerCase() === status);
+    }
+    return jsonResponse({
+      disputes: disputes.slice(offset, offset + limit),
+      pagination: buildPaginationMeta(page, limit, disputes.length),
       source: 'worker-memory',
     });
   }

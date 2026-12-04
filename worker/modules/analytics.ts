@@ -59,6 +59,7 @@ export interface AdminAnalyticsPayload {
     currency: string;
     orders_count: number;
     gross_subunits: number;
+    refunded_subunits?: number;
     revenue_inr: number;
   }>;
   lowStock: Array<{
@@ -169,7 +170,10 @@ export function computeLocalAnalytics(
   const prodMap = new Map<string, { product_name: string; revenue_inr: number; units_sold: number }>();
   const statusMap = new Map<string, { count: number; total_inr: number }>();
   const payMap = new Map<string, { orders_count: number; revenue_inr: number }>();
-  const currencyMap = new Map<string, { orders_count: number; gross_subunits: number; revenue_inr: number }>();
+  const currencyMap = new Map<
+    string,
+    { orders_count: number; gross_subunits: number; refunded_subunits: number; revenue_inr: number }
+  >();
 
   for (const order of inRange) {
     const total = Number(order.totalINR) || 0;
@@ -229,9 +233,23 @@ export function computeLocalAnalytics(
         ? order.presentmentAmountSubunits
         : null;
     const grossSubunits = rawSubunits !== null ? Math.round(rawSubunits) : Math.round(total * 100);
-    const curr = currencyMap.get(payCurrency) || { orders_count: 0, gross_subunits: 0, revenue_inr: 0 };
+    const refundRatio = total > 0 && refunded > 0 ? Math.min(1, refunded / total) : 0;
+    const refundedSubunits =
+      payment === 'refunded'
+        ? grossSubunits
+        : refundRatio > 0
+        ? Math.round(grossSubunits * refundRatio)
+        : 0;
+    const netSubunits = Math.max(0, grossSubunits - refundedSubunits);
+    const curr = currencyMap.get(payCurrency) || {
+      orders_count: 0,
+      gross_subunits: 0,
+      refunded_subunits: 0,
+      revenue_inr: 0,
+    };
     curr.orders_count += 1;
-    curr.gross_subunits += grossSubunits;
+    curr.gross_subunits += netSubunits;
+    curr.refunded_subunits += refundedSubunits;
     curr.revenue_inr += netTotal;
     currencyMap.set(payCurrency, curr);
 
@@ -335,6 +353,7 @@ export function computeLocalAnalytics(
         currency,
         orders_count: v.orders_count,
         gross_subunits: v.gross_subunits,
+        refunded_subunits: v.refunded_subunits,
         revenue_inr: Math.round(v.revenue_inr * 100) / 100,
       }))
       .sort((a, b) => b.revenue_inr - a.revenue_inr),

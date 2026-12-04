@@ -269,6 +269,7 @@ export interface CheckoutDraft {
   billingAddress?: BillingAddress | CustomerAddress | null;
   billingSameAsShipping?: boolean;
   shippingMethod: ShippingMethodId;
+  selectedPaymentMethod?: PaymentMethodId;
   orderNotes: string;
   isGuestOrder?: boolean;
 }
@@ -376,6 +377,9 @@ export interface DemoOrderRecord {
   taxINR: number;
   totalINR: number;
   refundedINR?: number;
+  refundedSubunits?: number;
+  returnRestockProcessed?: boolean;
+  returnCondition?: string;
 }
 
 export type EnquiryStatus = 'new' | 'contacted' | 'quoted' | 'closed';
@@ -583,6 +587,7 @@ export interface AdminAnalyticsPayload {
     currency: string;
     orders_count: number;
     gross_subunits: number;
+    refunded_subunits?: number;
     revenue_inr: number;
   }>;
   lowStock: Array<{
@@ -643,6 +648,22 @@ export interface OrderRefundRecord {
   status: 'pending' | 'processed' | 'failed';
   actorUserId?: string | null;
   createdAt: string;
+}
+
+export interface PaymentDisputeRecord {
+  id: string;
+  orderId?: string | null;
+  orderNumber?: string | null;
+  provider: string;
+  providerDisputeId: string;
+  gatewayPaymentId?: string | null;
+  amountSubunits: number;
+  currency: string;
+  reasonCode?: string | null;
+  status: string;
+  evidenceDueAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface PaymentSetupChecklist {

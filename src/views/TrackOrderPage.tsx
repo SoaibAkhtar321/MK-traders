@@ -19,7 +19,12 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { usePageMeta } from '../hooks/usePageMeta';
 import { consumeTrackingHandoff } from '../lib/handoff';
-import { fetchGuestOrderTracking, type TrackedOrderDetails } from '../services/paymentGateway';
+import { formatLockedOrderTotal } from '../config/currency';
+import {
+  fetchGuestOrderTracking,
+  uploadBankTransferProof,
+  type TrackedOrderDetails,
+} from '../services/paymentGateway';
 
 const FULFILLMENT_STEPS = [
   { key: 'pending', label: 'Placed' },
@@ -57,6 +62,10 @@ export function TrackOrderPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [tracked, setTracked] = useState<TrackedOrderDetails | null>(null);
+  const [proofFile, setProofFile] = useState<File | null>(null);
+  const [proofWireRef, setProofWireRef] = useState('');
+  const [proofUploading, setProofUploading] = useState(false);
+  const [proofFeedback, setProofFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const handoffConsumedRef = useRef(false);
 
   // Security hygiene: immediately strip any accidentally pasted ?token= parameter from the browser URL
@@ -391,15 +400,105 @@ export function TrackOrderPage() {
             <div className="flex items-center justify-between pt-4 border-t border-[#E8E1D3] text-sm">
               <div className="flex items-center gap-2 text-xs text-[#4A5248]">
                 <CheckCircle2 className="w-4 h-4 text-[#173F32]" />
-                <span>Server-verified total</span>
+                <span>
+                  Server-verified total
+                  {tracked.fxRate && (tracked.providerCurrency || tracked.currency) !== 'INR'
+                    ? ` · Locked FX ${tracked.fxRate}`
+                    : ''}
+                </span>
               </div>
               <div className="text-right">
-                <p className="text-xs text-[#5B6158]">Order Total</p>
-                <p className="text-lg font-bold text-[#141914] tabular-nums">
-                  {formatPrice(tracked.totalINR)}
+                <p className="text-xs text-[#5B6158]">
+                  Order Total ({tracked.providerCurrency || tracked.currency || 'INR'})
                 </p>
+                <p className="text-lg font-bold text-[#141914] tabular-nums">
+                  {formatLockedOrderTotal(tracked)}
+                </p>
+                {(tracked.providerCurrency || tracked.currency || 'INR') !== 'INR' && (
+                  <p className="text-[11px] text-[#5B6158] tabular-nums">
+                    Base INR {Number(tracked.totalINR || 0).toLocaleString('en-IN')}
+                  </p>
+                )}
               </div>
             </div>
+
+            {tracked.disputeStatus && tracked.disputeStatus !== 'none' && (
+              <div className="p-3.5 rounded-lg bg-[#FDF2F2] border border-[#F2C6C6] text-xs text-[#9E2A2B]">
+                <strong>Dispute Notice:</strong> Status is currently{' '}
+                <span className="uppercase font-bold">{tracked.disputeStatus.replace(/_/g, ' ')}</span>. Please contact MK Traders support with your order reference.
+              </div>
+            )}
+
+            {tracked.paymentMethod === 'bank_transfer' && tracked.paymentStatus === 'pending' && (
+              <div className="p-4 rounded-xl bg-[#FAF4E8] border border-[#E5D4B3] space-y-3">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-[#141914]">
+                    Bank Transfer / SWIFT Remittance Proof
+                  </h3>
+                  <p className="text-xs text-[#4A5248] mt-0.5">
+                    {tracked.paymentProofUploadedAt
+                      ? `Receipt uploaded on ${new Date(tracked.paymentProofUploadedAt).toLocaleString('en-IN')}. Verification is pending.`
+                      : 'Upload your UTR or SWIFT wire receipt (JPG, PNG, WebP, or PDF, max 5 MB) for manual accounts verification.'}
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
+                    value={proofWireRef}
+                    onChange={(e) => setProofWireRef(e.target.value)}
+                    placeholder="UTR / SWIFT reference (optional)"
+                    className="h-9 px-3 rounded-lg bg-white border border-[#D4CBB8] text-xs text-[#141914]"
+                  />
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    onChange={(e) => setProofFile(e.target.files?.[0] || null)}
+                    className="h-9 px-2 py-1 rounded-lg bg-white border border-[#D4CBB8] text-xs text-[#141914]"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={!proofFile || proofUploading}
+                    onClick={async () => {
+                      if (!proofFile) return;
+                      setProofUploading(true);
+                      setProofFeedback(null);
+                      const res = await uploadBankTransferProof(
+                        tracked.orderNumber,
+                        proofFile,
+                        { accessToken, guestAccessToken: guestToken.trim() || null },
+                        proofWireRef,
+                      );
+                      setProofUploading(false);
+                      if (!res.ok) {
+                        setProofFeedback({ ok: false, text: res.error });
+                      } else {
+                        setProofFeedback({ ok: true, text: res.message });
+                        setProofFile(null);
+                        setTracked((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                paymentProofKey: res.proofKey,
+                                paymentProofUploadedAt: new Date().toISOString(),
+                              }
+                            : prev,
+                        );
+                      }
+                    }}
+                    className="px-4 py-2 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24] disabled:opacity-50 cursor-pointer"
+                  >
+                    {proofUploading ? 'Uploading...' : 'Upload Transfer Proof'}
+                  </button>
+                  {proofFeedback && (
+                    <span className={`text-xs font-medium ${proofFeedback.ok ? 'text-[#173F32]' : 'text-[#8F2420]'}`}>
+                      {proofFeedback.text}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
 
             <div className="pt-2 flex flex-wrap gap-3 justify-between items-center text-xs text-[#5B6158]">
               <Link href="/shop" className="text-[#173F32] font-semibold hover:underline">

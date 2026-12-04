@@ -112,7 +112,7 @@ SET refund_amount_subunits = COALESCE(refund_amount_subunits, ROUND(COALESCE(amo
 WHERE refund_amount_subunits IS NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_order_refunds_idempotency_key_unique
-  ON public.order_refunds(order_id, idempotency_key)
+  ON public.order_refunds(order_number, idempotency_key)
   WHERE idempotency_key IS NOT NULL;
 
 -- -----------------------------------------------------------------------------

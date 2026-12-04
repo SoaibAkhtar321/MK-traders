@@ -12,7 +12,9 @@ import {
   OrderRefundRecord,
   OrderTimelineEvent,
   PaginationMeta,
+  PaymentDisputeRecord,
   PaymentGatewayPublicConfig,
+  PaymentLedgerRecord,
   PaymentMethodId,
   PaymentStatus,
   ShippingMethodId,
@@ -173,6 +175,16 @@ export interface TrackedOrderDetails {
   shippingINR: number | null;
   taxINR: number;
   totalINR: number;
+  currency?: CurrencyCode;
+  providerCurrency?: CurrencyCode | null;
+  providerAmountSubunits?: number | null;
+  fxRate?: number | null;
+  fxRateSource?: string | null;
+  fxRateTimestamp?: string | null;
+  paymentProofKey?: string | null;
+  paymentProofUploadedAt?: string | null;
+  paymentVerifiedAt?: string | null;
+  disputeStatus?: string | null;
   customerName?: string;
   deliveryDestination: {
     houseBuilding?: string;
@@ -628,20 +640,38 @@ export async function patchAdminEnquiry(
 export async function patchAdminGatewaySettings(
   token: string,
   patch: {
-    preferredProvider?: 'auto' | 'razorpay' | 'stripe' | 'cashfree';
+    preferredProvider?: 'auto' | 'razorpay' | 'paypal' | 'stripe' | 'cashfree';
     enabledMethods?: Partial<Record<PaymentMethodId, boolean>>;
   },
-): Promise<PaymentGatewayPublicConfig | null> {
-  const res = await fetch('/api/admin/gateway-settings', {
-    method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(patch),
-  });
-  if (!res.ok) return null;
-  return (await res.json()) as PaymentGatewayPublicConfig;
+): Promise<
+  | { ok: true; config: PaymentGatewayPublicConfig }
+  | { ok: false; status: number; error: string }
+> {
+  try {
+    const res = await fetch('/api/admin/gateway-settings', {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: data?.error || 'Could not update gateway settings.',
+      };
+    }
+    return { ok: true, config: data as PaymentGatewayPublicConfig };
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      error: 'Network error while updating gateway settings.',
+    };
+  }
 }
 
 export interface R2UploadResult {
@@ -1251,6 +1281,7 @@ export async function fetchAdminOrderDetails(
       events: OrderTimelineEvent[];
       notes: OrderInternalNote[];
       refunds: OrderRefundRecord[];
+      disputes: PaymentDisputeRecord[];
     }
   | { ok: false; error: string }
 > {
@@ -1266,6 +1297,7 @@ export async function fetchAdminOrderDetails(
       events: Array.isArray(data.events) ? (data.events as OrderTimelineEvent[]) : [],
       notes: Array.isArray(data.notes) ? (data.notes as OrderInternalNote[]) : [],
       refunds: Array.isArray(data.refunds) ? (data.refunds as OrderRefundRecord[]) : [],
+      disputes: Array.isArray(data.disputes) ? (data.disputes as PaymentDisputeRecord[]) : [],
     };
   } catch {
     return { ok: false, error: 'Network error while loading order timeline.' };
@@ -1319,7 +1351,16 @@ export async function bulkUpdateAdminOrderStatus(
 export async function processAdminOrderRefund(
   token: string,
   orderNumber: string,
-  payload: { amountINR?: number; reason: string; restock?: boolean },
+  payload: {
+    amountINR?: number;
+    amountSubunits?: number;
+    currency?: CurrencyCode;
+    reason: string;
+    restock?: boolean;
+    returnApproved?: boolean;
+    returnCondition?: 'restockable' | 'damaged';
+    idempotencyKey?: string;
+  },
 ): Promise<
   | { ok: true; refund: OrderRefundRecord; order: DemoOrderRecord }
   | { ok: false; error: string }
@@ -1342,6 +1383,152 @@ export async function processAdminOrderRefund(
     };
   } catch {
     return { ok: false, error: 'Network error while processing refund.' };
+  }
+}
+
+export async function approveAdminOrderReturnRestock(
+  token: string,
+  orderNumber: string,
+  payload: { condition: 'restockable' | 'damaged'; reason?: string },
+): Promise<{ ok: true; order: DemoOrderRecord } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderNumber)}/return-restock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Return inspection failed.' };
+    return { ok: true, order: data.order as DemoOrderRecord };
+  } catch {
+    return { ok: false, error: 'Network error while approving return inspection.' };
+  }
+}
+
+export async function verifyAdminBankTransfer(
+  token: string,
+  orderNumber: string,
+  payload: {
+    wireReference: string;
+    receivedAmountSubunits?: number;
+    receivedCurrency?: CurrencyCode;
+    notes?: string;
+  },
+): Promise<{ ok: true; order: DemoOrderRecord } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(
+      `/api/admin/orders/${encodeURIComponent(orderNumber)}/verify-bank-transfer`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return { ok: false, error: data?.error || 'Could not verify bank transfer.' };
+    return { ok: true, order: data.order as DemoOrderRecord };
+  } catch {
+    return { ok: false, error: 'Network error while verifying bank transfer.' };
+  }
+}
+
+export async function fetchAdminOrderProofBlob(
+  token: string,
+  orderNumber: string,
+): Promise<{ ok: true; blobUrl: string; contentType: string } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(
+      `/api/admin/orders/${encodeURIComponent(orderNumber)}/payment-proof`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      return { ok: false, error: data?.error || 'Could not load payment proof file.' };
+    }
+    const blob = await res.blob();
+    return {
+      ok: true,
+      blobUrl: URL.createObjectURL(blob),
+      contentType: blob.type || 'application/octet-stream',
+    };
+  } catch {
+    return { ok: false, error: 'Network error while loading payment proof.' };
+  }
+}
+
+export async function fetchAdminPaymentsLedger(
+  token: string,
+  params?: { page?: number; limit?: number; status?: string; provider?: string; q?: string },
+): Promise<{
+  payments: PaymentLedgerRecord[];
+  pagination: PaginationMeta;
+  source: string;
+} | null> {
+  try {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.status) qs.set('status', params.status);
+    if (params?.provider) qs.set('provider', params.provider);
+    if (params?.q) qs.set('q', params.q);
+    const res = await fetch(`/api/admin/payments?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return {
+      payments: Array.isArray(data?.payments) ? (data.payments as PaymentLedgerRecord[]) : [],
+      pagination: (data?.pagination || {
+        page: 1,
+        limit: 25,
+        total: 0,
+        totalPages: 1,
+      }) as PaginationMeta,
+      source: String(data?.source || 'worker-memory'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAdminDisputes(
+  token: string,
+  params?: { page?: number; limit?: number; status?: string },
+): Promise<{
+  disputes: PaymentDisputeRecord[];
+  pagination: PaginationMeta;
+  source: string;
+} | null> {
+  try {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.status) qs.set('status', params.status);
+    const res = await fetch(`/api/admin/disputes?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return {
+      disputes: Array.isArray(data?.disputes) ? (data.disputes as PaymentDisputeRecord[]) : [],
+      pagination: (data?.pagination || {
+        page: 1,
+        limit: 25,
+        total: 0,
+        totalPages: 1,
+      }) as PaginationMeta,
+      source: String(data?.source || 'worker-memory'),
+    };
+  } catch {
+    return null;
   }
 }
 

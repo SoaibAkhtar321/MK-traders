@@ -67,6 +67,7 @@ interface StoreContextValue {
   catalogLoading: boolean;
   catalogError: string | null;
   catalogSource: 'supabase' | 'dev-seed' | 'local';
+  hasHydrated: boolean;
   refreshCatalog: () => Promise<void>;
   managedCategories: ManagedCategory[];
   promoBanners: PromoBanner[];
@@ -173,6 +174,9 @@ interface StoreContextValue {
       courierName?: string;
       trackingNumber?: string;
       fulfillmentNotes?: string;
+      refundedINR?: number;
+      returnRestockProcessed?: boolean;
+      returnCondition?: string;
     },
   ) => void;
   mergeOrdersFromServer: (serverOrders: DemoOrderRecord[]) => void;
@@ -1316,6 +1320,9 @@ export function StoreProvider({
         courierName?: string;
         trackingNumber?: string;
         fulfillmentNotes?: string;
+        refundedINR?: number;
+        returnRestockProcessed?: boolean;
+        returnCondition?: string;
       },
     ) => {
       const updatedAt = new Date().toISOString();
@@ -1427,6 +1434,7 @@ export function StoreProvider({
       catalogLoading,
       catalogError,
       catalogSource,
+      hasHydrated,
       refreshCatalog,
       managedCategories,
       promoBanners,
@@ -1513,6 +1521,7 @@ export function StoreProvider({
       catalogLoading,
       catalogError,
       catalogSource,
+      hasHydrated,
       refreshCatalog,
       managedCategories,
       promoBanners,
