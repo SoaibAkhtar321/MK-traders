@@ -65,9 +65,13 @@ export function AccountPage() {
   } = useStore();
 
   const initialTab = (searchParams?.get('tab') as AccountTab) || 'profile';
+  const orderParamForRedirect = searchParams?.get('order')?.trim() || '';
   const [activeTab, setActiveTab] = useState<AccountTab>(
     ['profile', 'orders', 'addresses', 'wishlist'].includes(initialTab) ? initialTab : 'profile',
   );
+  const accountRedirectTarget = `/account?tab=${encodeURIComponent(activeTab)}${
+    orderParamForRedirect ? `&order=${encodeURIComponent(orderParamForRedirect)}` : ''
+  }`;
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
 
   // Authenticated profile edit state
@@ -358,13 +362,13 @@ export function AccountPage() {
               {!isAuthenticated ? (
                 <>
                   <Link
-                    href="/login"
+                    href={`/login?redirect=${encodeURIComponent(accountRedirectTarget)}`}
                     className="px-4 py-2 rounded-lg bg-[#C4A46A] text-[#102B24] text-xs font-bold hover:bg-[#D5B77E] transition-colors"
                   >
                     Sign In
                   </Link>
                   <Link
-                    href="/signup"
+                    href={`/signup?redirect=${encodeURIComponent(accountRedirectTarget)}`}
                     className="px-4 py-2 rounded-lg border border-[#C4A46A]/60 text-[#F6F1E7] text-xs font-semibold hover:bg-[#173F32] transition-colors"
                   >
                     Create Account
@@ -709,13 +713,13 @@ export function AccountPage() {
                         </p>
                         <div className="flex flex-wrap gap-2.5 pt-1">
                           <Link
-                            href="/login"
+                            href={`/login?redirect=${encodeURIComponent(accountRedirectTarget)}`}
                             className="px-5 py-2.5 rounded-lg bg-[#173F32] text-white text-xs font-semibold hover:bg-[#102B24]"
                           >
                             Sign In
                           </Link>
                           <Link
-                            href="/signup"
+                            href={`/signup?redirect=${encodeURIComponent(accountRedirectTarget)}`}
                             className="px-5 py-2.5 rounded-lg border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-white"
                           >
                             Create Account

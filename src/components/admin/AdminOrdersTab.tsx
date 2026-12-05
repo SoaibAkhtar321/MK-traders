@@ -41,6 +41,7 @@ import {
   fetchAdminShippingStatus,
   patchAdminOrderFulfillment,
   processAdminOrderRefund,
+  triggerAdminPaymentReconcile,
   verifyAdminBankTransfer,
 } from '../../services/paymentGateway';
 import {
@@ -48,6 +49,7 @@ import {
   FulfillmentStatus,
   OrderInternalNote,
   OrderRefundRecord,
+  OrderReturnRestockItem,
   OrderTimelineEvent,
   PaymentDisputeRecord,
   PaymentStatus,
@@ -120,6 +122,7 @@ interface OrderDetailsBundle {
   notes: OrderInternalNote[];
   refunds: OrderRefundRecord[];
   disputes: PaymentDisputeRecord[];
+  returnRestocks: OrderReturnRestockItem[];
 }
 
 export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrdersTabProps) {
@@ -158,7 +161,11 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
     Record<string, 'restockable' | 'damaged'>
   >({});
   const [restockReasonByOrder, setRestockReasonByOrder] = useState<Record<string, string>>({});
+  const [restockItemQtyByOrder, setRestockItemQtyByOrder] = useState<
+    Record<string, Record<string, { restockedQty: number; damagedQty: number }>>
+  >({});
   const [restockSubmittingOrder, setRestockSubmittingOrder] = useState<string | null>(null);
+  const [reconcilingRefundOrder, setReconcilingRefundOrder] = useState<string | null>(null);
 
   // Bank transfer verification & proof preview state
   const [verifyWireRefByOrder, setVerifyWireRefByOrder] = useState<Record<string, string>>({});
@@ -198,26 +205,42 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         : majorToMinorUnits(Math.max(0, Number(order.totalINR) || 0), 'INR');
 
     const processedRefunds = (refundsList || []).filter((r) => r.status === 'processed');
-    const refundedSubunits =
+    const inFlightRefunds = (refundsList || []).filter(
+      (r) => r.status === 'pending' || r.status === 'unknown',
+    );
+    const activeReservedRefunds = [...processedRefunds, ...inFlightRefunds];
+    const sumRefundList = (list: OrderRefundRecord[]) =>
+      list.reduce((sum, r) => {
+        if (typeof r.refundAmountSubunits === 'number' && r.refundAmountSubunits > 0) {
+          return sum + Math.round(r.refundAmountSubunits);
+        }
+        if (orderCurr === 'INR') {
+          return sum + majorToMinorUnits(Math.max(0, Number(r.amountINR) || 0), 'INR');
+        }
+        return sum;
+      }, 0);
+
+    const processedSubunits =
       processedRefunds.length > 0
-        ? processedRefunds.reduce((sum, r) => {
-            if (typeof r.refundAmountSubunits === 'number' && r.refundAmountSubunits > 0) {
-              return sum + Math.round(r.refundAmountSubunits);
-            }
-            if (orderCurr === 'INR') {
-              return sum + majorToMinorUnits(Math.max(0, Number(r.amountINR) || 0), 'INR');
-            }
-            return sum;
-          }, 0)
+        ? sumRefundList(processedRefunds)
         : typeof order.refundedSubunits === 'number' && order.refundedSubunits > 0
         ? Math.round(order.refundedSubunits)
         : orderCurr === 'INR'
         ? majorToMinorUnits(Math.max(0, Number(order.refundedINR) || 0), 'INR')
         : 0;
 
-    const remainingSubunits = Math.max(0, chargedSubunits - refundedSubunits);
+    const reservedSubunits = Math.max(processedSubunits, sumRefundList(activeReservedRefunds));
+    const remainingSubunits = Math.max(0, chargedSubunits - reservedSubunits);
     const remainingMajor = minorToMajorUnits(remainingSubunits, orderCurr);
-    return { orderCurr, chargedSubunits, refundedSubunits, remainingSubunits, remainingMajor };
+    return {
+      orderCurr,
+      chargedSubunits,
+      refundedSubunits: processedSubunits,
+      reservedSubunits,
+      inFlightCount: inFlightRefunds.length,
+      remainingSubunits,
+      remainingMajor,
+    };
   };
 
   const loadOrderDetails = async (orderNumber: string) => {
@@ -229,6 +252,7 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         notes: prev[orderNumber]?.notes || [],
         refunds: prev[orderNumber]?.refunds || [],
         disputes: prev[orderNumber]?.disputes || [],
+        returnRestocks: prev[orderNumber]?.returnRestocks || [],
       },
     }));
     const res = await fetchAdminOrderDetails(adminToken, orderNumber);
@@ -240,6 +264,7 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         notes: res.ok ? res.notes : prev[orderNumber]?.notes || [],
         refunds: res.ok ? res.refunds : prev[orderNumber]?.refunds || [],
         disputes: res.ok ? res.disputes : prev[orderNumber]?.disputes || [],
+        returnRestocks: res.ok ? res.returnRestocks : prev[orderNumber]?.returnRestocks || [],
       },
     }));
     if (res.ok) {
@@ -424,6 +449,7 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
         notes: [res.note, ...(prev[orderNumber]?.notes || [])],
         refunds: prev[orderNumber]?.refunds || [],
         disputes: prev[orderNumber]?.disputes || [],
+        returnRestocks: prev[orderNumber]?.returnRestocks || [],
       },
     }));
     showToast('Internal order note saved.');
@@ -496,28 +522,63 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
     void loadOrderDetails(order.orderNumber);
   };
 
+    const handleReconcileUnknownRefunds = async (orderNumber: string) => {
+    setReconcilingRefundOrder(orderNumber);
+    const res = await triggerAdminPaymentReconcile(adminToken);
+    setReconcilingRefundOrder(null);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    showToast(
+      `Reconciliation ran: ${res.result.reconciledRefundsCount ?? 0} refund(s) updated.`,
+    );
+    await loadOrderDetails(orderNumber);
+  };
+
   const handleApproveReturnRestock = async (order: DemoOrderRecord) => {
     const condition = restockConditionByOrder[order.orderNumber] || 'restockable';
     const reason = (restockReasonByOrder[order.orderNumber] || '').trim() || undefined;
+    const perItemMap = restockItemQtyByOrder[order.orderNumber];
+    const itemsPayload = perItemMap
+      ? Object.entries(perItemMap)
+          .map(([key, counts]) => {
+            const [productId, variantId] = key.split('::');
+            return {
+              productId,
+              variantId: variantId || undefined,
+              restockedQty: Math.max(0, Math.floor(Number(counts.restockedQty) || 0)),
+              damagedQty: Math.max(0, Math.floor(Number(counts.damagedQty) || 0)),
+            };
+          })
+          .filter((entry) => entry.restockedQty + entry.damagedQty > 0)
+      : [];
+
     setRestockSubmittingOrder(order.orderNumber);
     const res = await approveAdminOrderReturnRestock(adminToken, order.orderNumber, {
       condition,
       reason,
+      items: itemsPayload.length > 0 ? itemsPayload : undefined,
     });
     setRestockSubmittingOrder(null);
     if (!res.ok) {
       showToast(res.error);
       return;
     }
+    setRestockItemQtyByOrder((prev) => {
+      const copy = { ...prev };
+      delete copy[order.orderNumber];
+      return copy;
+    });
     updateOrderFulfillment(order.orderNumber, {
-      fulfillmentStatus: 'returned',
-      returnRestockProcessed: true,
-      returnCondition: condition,
+      fulfillmentStatus: res.order.fulfillmentStatus || 'returned',
+      returnRestockProcessed: Boolean(res.order.returnRestockProcessed),
+      returnCondition: res.order.returnCondition || condition,
     });
     showToast(
-      condition === 'restockable'
-        ? `Order #${order.orderNumber} inspected & restocked.`
-        : `Order #${order.orderNumber} marked damaged (not restocked).`,
+      res.order.returnRestockProcessed
+        ? `Return inspection completed for #${order.orderNumber}.`
+        : `Partial return quantities recorded for #${order.orderNumber}.`,
     );
     void loadOrderDetails(order.orderNumber);
   };
@@ -1306,20 +1367,33 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                                       rf.refundAmountSubunits > 0
                                         ? formatCurrencyMinorUnits(rf.refundAmountSubunits, rfCurr)
                                         : formatPrice(rf.amountINR);
+                                    const statusBadgeClass =
+                                      rf.status === 'processed'
+                                        ? 'bg-[#EFF7F1] text-[#173F32] border-[#C6E2CE]'
+                                        : rf.status === 'failed'
+                                        ? 'bg-[#FDF2F2] text-[#8F2420] border-[#F2C6C6]'
+                                        : 'bg-[#FBF5E8] text-[#8A5A12] border-[#E5D2A8]';
                                     return (
                                       <div
                                         key={rf.id}
                                         className="p-2 rounded-lg bg-[#FAF2E1]/70 border border-[#DFD7C8] space-y-0.5"
                                       >
-                                        <div className="flex items-center justify-between font-bold">
+                                        <div className="flex items-center justify-between gap-2 font-bold">
                                           <span className="text-[#141914]">
                                             {rfDisplay} ({rf.provider})
                                           </span>
-                                          <span className="uppercase text-[10px] text-[#173F32]">
+                                          <span
+                                            className={`uppercase text-[10px] px-1.5 py-0.5 rounded border ${statusBadgeClass}`}
+                                          >
                                             {rf.status}
                                           </span>
                                         </div>
                                         <p className="text-[11px] text-[#2E352D]">{rf.reason}</p>
+                                        {rf.errorMessage && rf.status !== 'processed' && (
+                                          <p className="text-[10.5px] text-[#8F2420]">
+                                            {rf.errorMessage}
+                                          </p>
+                                        )}
                                         {rf.gatewayRefundId && (
                                           <p className="text-[10.5px] font-mono text-[#454D43]">
                                             ID: {rf.gatewayRefundId}
@@ -1328,6 +1402,27 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                                       </div>
                                     );
                                   })}
+                                  {rfSummary.inFlightCount > 0 && (
+                                    <button
+                                      type="button"
+                                      disabled={reconcilingRefundOrder === order.orderNumber}
+                                      onClick={() => handleReconcileUnknownRefunds(order.orderNumber)}
+                                      className="w-full h-8 px-2.5 rounded-lg border border-[#C4A46A] bg-[#FBF5E8] hover:bg-[#F5E9CE] text-[#594318] text-[11px] font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                                    >
+                                      <RefreshCw
+                                        className={`w-3 h-3 ${
+                                          reconcilingRefundOrder === order.orderNumber
+                                            ? 'animate-spin'
+                                            : ''
+                                        }`}
+                                      />
+                                      <span>
+                                        {reconcilingRefundOrder === order.orderNumber
+                                          ? 'Checking Gateway Status...'
+                                          : 'Reconcile Pending / Unknown Refund'}
+                                      </span>
+                                    </button>
+                                  )}
                                 </div>
                               )}
 
@@ -1337,6 +1432,11 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                                   <strong className="text-[#141914]">
                                     {formatCurrencyMinorUnits(rfSummary.remainingSubunits, rfSummary.orderCurr)}
                                   </strong>
+                                  {rfSummary.inFlightCount > 0 && (
+                                    <span className="block text-[10.5px] text-[#8A5A12]">
+                                      ({rfSummary.inFlightCount} pending/unknown refund reserved until reconciled)
+                                    </span>
+                                  )}
                                 </p>
                                 <div className="grid grid-cols-2 gap-2">
                                   <div>
@@ -1543,6 +1643,31 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                             <h4 className="font-bold text-[#141914] pb-2 border-b border-[#EFEAE0]">
                               Return Inspection &amp; Stock Disposition
                             </h4>
+                            {details?.returnRestocks && details.returnRestocks.length > 0 && (
+                              <div className="space-y-1.5 text-[11px]">
+                                {details.returnRestocks.map((rr) => {
+                                  const remaining = Math.max(
+                                    0,
+                                    rr.orderedQty - rr.restockedQty - rr.damagedQty,
+                                  );
+                                  return (
+                                    <div
+                                      key={`${rr.productId}::${rr.variantId}`}
+                                      className="p-2 rounded bg-[#FAF8F4] border border-[#E6E0D4] flex flex-wrap items-center justify-between gap-2 tabular-nums"
+                                    >
+                                      <span className="font-semibold text-[#141914]">
+                                        {rr.productId}
+                                      </span>
+                                      <span className="text-[#2E352D]">
+                                        Ordered {rr.orderedQty} · Restocked {rr.restockedQty} ·
+                                        Damaged {rr.damagedQty} · Remaining {remaining}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+
                             {order.returnRestockProcessed ? (
                               <p className="text-xs font-semibold text-[#173F32]">
                                 Return already inspected ({order.returnCondition || 'processed'}).
@@ -1560,9 +1685,98 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                                   }
                                   className="w-full h-9 px-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-xs font-semibold text-[#141914]"
                                 >
-                                  <option value="restockable">Restockable (Restore to available inventory)</option>
-                                  <option value="damaged">Damaged (Record damaged inventory only)</option>
+                                  <option value="restockable">
+                                    Default Condition: Restockable (Restore to available)
+                                  </option>
+                                  <option value="damaged">
+                                    Default Condition: Damaged (Record loss only)
+                                  </option>
                                 </select>
+
+                                {/* Optional Per-Item Partial Return Inspection Quantities */}
+                                <div className="space-y-1.5 pt-1">
+                                  <p className="text-[10.5px] font-bold uppercase tracking-wider text-[#454D43]">
+                                    Optional Partial Quantities (Leave 0 to inspect all remaining)
+                                  </p>
+                                  {order.items.map((item) => {
+                                    const baseVid = item.variantId.split('__')[0] || '';
+                                    const key = `${item.productId}::${baseVid}`;
+                                    const prevRow = details?.returnRestocks?.find(
+                                      (r) =>
+                                        r.productId === item.productId &&
+                                        (r.variantId === baseVid || r.variantId === ''),
+                                    );
+                                    const remaining = prevRow
+                                      ? Math.max(
+                                          0,
+                                          prevRow.orderedQty -
+                                            prevRow.restockedQty -
+                                            prevRow.damagedQty,
+                                        )
+                                      : item.quantity;
+                                    const current = restockItemQtyByOrder[order.orderNumber]?.[
+                                      key
+                                    ] || { restockedQty: 0, damagedQty: 0 };
+                                    if (remaining <= 0) return null;
+                                    return (
+                                      <div
+                                        key={item.variantId}
+                                        className="grid grid-cols-12 gap-1.5 items-center text-[11px] bg-[#FAF8F4] p-2 rounded border border-[#E6E0D4]"
+                                      >
+                                        <span className="col-span-6 truncate font-medium text-[#141914]">
+                                          {item.productName} (max {remaining})
+                                        </span>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={remaining}
+                                          aria-label={`Restock qty for ${item.productName}`}
+                                          value={current.restockedQty}
+                                          onChange={(e) => {
+                                            const val = Math.max(0, Number(e.target.value) || 0);
+                                            setRestockItemQtyByOrder((prev) => ({
+                                              ...prev,
+                                              [order.orderNumber]: {
+                                                ...(prev[order.orderNumber] || {}),
+                                                [key]: {
+                                                  ...current,
+                                                  restockedQty: val,
+                                                },
+                                              },
+                                            }));
+                                          }}
+                                          placeholder="Restock"
+                                          className="col-span-3 h-7 px-1.5 rounded border border-[#D4CBB9] bg-white text-center tabular-nums"
+                                          title="Restockable quantity"
+                                        />
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          max={remaining}
+                                          aria-label={`Damaged qty for ${item.productName}`}
+                                          value={current.damagedQty}
+                                          onChange={(e) => {
+                                            const val = Math.max(0, Number(e.target.value) || 0);
+                                            setRestockItemQtyByOrder((prev) => ({
+                                              ...prev,
+                                              [order.orderNumber]: {
+                                                ...(prev[order.orderNumber] || {}),
+                                                [key]: {
+                                                  ...current,
+                                                  damagedQty: val,
+                                                },
+                                              },
+                                            }));
+                                          }}
+                                          placeholder="Damaged"
+                                          className="col-span-3 h-7 px-1.5 rounded border border-[#D4CBB9] bg-white text-center tabular-nums"
+                                          title="Damaged quantity"
+                                        />
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+
                                 <input
                                   type="text"
                                   value={restockReasonByOrder[order.orderNumber] || ''}

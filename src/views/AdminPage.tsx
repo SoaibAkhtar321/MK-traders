@@ -70,6 +70,7 @@ import { useStore } from '../context/StoreContext';
 import { ASSETS } from '../data/categories';
 import { extractR2ObjectKey } from '../lib/mediaUrl';
 import { authService, type TotpFactorSummary } from '../services/authService';
+import { disablePushOnCurrentDevice } from '../services/pushNotifications';
 import {
   type AdminActorSummary,
   DEFAULT_PAYMENT_CONFIG,
@@ -715,6 +716,10 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     setEditingMode('none');
     setSessionExpiredReason(null);
     if (tokenToRevoke) {
+      await disablePushOnCurrentDevice({
+        accessToken: tokenToRevoke,
+        roleScope: 'admin',
+      }).catch(() => {});
       await logoutAdminSession(tokenToRevoke);
     }
     await signOutSupabase();

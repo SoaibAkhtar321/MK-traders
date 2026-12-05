@@ -113,4 +113,5 @@ bun run cf:deploy:prod     # Explicit production deploy to mk-traders
    - Optional Stripe (only if India-eligible): `https://<your-domain>/api/payments/webhook/stripe`
    - Optional Cashfree (Domestic): `https://<your-domain>/api/payments/webhook/cashfree`
 4. Configure Supabase Auth → URL Configuration → Site URL and Redirect URLs (`APP_URL` must match production domain).
-5. Confirm Cloudflare Workers Cron Trigger (`*/15 * * * *`) is active on `mk-traders` and `mk-traders-staging` (disabled on `mk-traders-dev`).
+5. Confirm Supabase migrations `0001` through `0017` are applied in order on the target database before routing live traffic.
+6. Confirm Cloudflare Workers Cron Trigger (`*/15 * * * *`) is active on `mk-traders` and `mk-traders-staging` (disabled on `mk-traders-dev`); each run reconciles pending payments, stale/unknown refunds, unresolved webhooks, transactional email outbox, and push notification outbox retries.

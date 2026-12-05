@@ -65,6 +65,14 @@ CASHFREE_CLIENT_ID=""
 CASHFREE_CLIENT_SECRET=""
 CASHFREE_WEBHOOK_SECRET=""
 
+# Canonical application URL (used for CORS, auth redirects, and email/push links)
+APP_URL="http://localhost:3000"
+
 # Transactional Email (Optional)
 EMAIL_API_KEY=""
 EMAIL_FROM=""
+
+# Web Push Notifications (RFC 8291 + RFC 8292 VAPID)
+VAPID_PUBLIC_KEY=""
+VAPID_PRIVATE_KEY=""
+VAPID_SUBJECT="mailto:orders@mktraders.in"

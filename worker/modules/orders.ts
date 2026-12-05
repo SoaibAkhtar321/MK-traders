@@ -1549,7 +1549,7 @@ export async function findOrderByNumber(
   if (isSupabaseConfigured(env)) {
     const supaRes = await supabaseAdminFetch(
       env,
-      `orders?order_number=eq.${encodeURIComponent(orderNumber)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,currency,payment_currency,provider_currency,provider_amount_subunits,settlement_currency,settlement_amount_subunits,fx_rate,fx_rate_source,fx_rate_timestamp,payment_proof_key,payment_proof_uploaded_at,payment_verified_at,dispute_status,gateway_order_id,gateway_payment_id,transaction_ref,courier_name,tracking_number,fulfillment_notes,guest_access_token_hash,created_at,updated_at,payload&limit=1`,
+      `orders?order_number=eq.${encodeURIComponent(orderNumber)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,currency,payment_currency,provider_currency,provider_amount_subunits,settlement_currency,settlement_amount_subunits,fx_rate,fx_rate_source,fx_rate_timestamp,payment_proof_key,payment_proof_uploaded_at,payment_verified_at,dispute_status,return_restock_processed,return_condition,gateway_order_id,gateway_payment_id,transaction_ref,courier_name,tracking_number,fulfillment_notes,guest_access_token_hash,created_at,updated_at,payload&limit=1`,
       { method: 'GET' },
     );
     if (supaRes && supaRes.ok) {
@@ -1591,6 +1591,10 @@ export async function findOrderByNumber(
           row.payment_proof_uploaded_at ?? payload.paymentProofUploadedAt ?? null,
         paymentVerifiedAt: row.payment_verified_at ?? payload.paymentVerifiedAt ?? null,
         disputeStatus: row.dispute_status || payload.disputeStatus || 'none',
+        returnRestockProcessed: Boolean(
+          row.return_restock_processed ?? payload.returnRestockProcessed ?? false,
+        ),
+        returnCondition: row.return_condition ?? payload.returnCondition ?? null,
         gatewayOrderId: row.gateway_order_id ?? payload.gatewayOrderId,
         gatewayPaymentId: row.gateway_payment_id ?? payload.gatewayPaymentId,
         transactionRef: row.transaction_ref ?? payload.transactionRef,
@@ -1606,6 +1610,425 @@ export async function findOrderByNumber(
   }
 
   return runtimeState.orders.find((o) => String(o.orderNumber) === orderNumber) || null;
+}
+
+type ReturnInspectionResult =
+  | {
+      ok: true;
+      restocked: boolean;
+      restockedUnits: number;
+      damagedUnits: number;
+      remainingQty: number;
+      fullyProcessed: boolean;
+    }
+  | { ok: false; status: number; code: string; error: string };
+
+async function executeIdempotentReturnInspection(
+  env: Env,
+  params: {
+    orderNumber: string;
+    existing: Record<string, unknown>;
+    condition: 'restockable' | 'damaged';
+    reason: string;
+    items?: Array<Record<string, unknown>>;
+    actor?: { id?: string | null; role?: string };
+  },
+): Promise<ReturnInspectionResult> {
+  const { orderNumber, existing, condition, reason, items, actor } = params;
+
+  if (isSupabaseConfigured(env)) {
+    const isUuid =
+      typeof actor?.id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actor.id);
+
+    const rpcRes = await supabaseAdminFetch(env, 'rpc/approve_return_restock_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_order_number: orderNumber,
+        p_condition: condition,
+        p_reason: reason,
+        p_actor_user_id: isUuid ? actor?.id : null,
+        p_actor_role: actor?.role || 'admin',
+        p_items: Array.isArray(items) && items.length > 0 ? items : null,
+      }),
+    });
+
+    if (!rpcRes || !rpcRes.ok) {
+      const inspected = await inspectSupabaseError(
+        'approve_return_restock_atomic',
+        rpcRes,
+        'Failed to process return inspection.',
+      );
+      if (inspected.sentinel === 'RETURN_ALREADY_PROCESSED') {
+        return {
+          ok: false,
+          status: 409,
+          code: 'RETURN_ALREADY_PROCESSED',
+          error: 'Return restock has already been completed for this order.',
+        };
+      }
+      if (inspected.sentinel === 'RETURN_QTY_EXCEEDS_REMAINING') {
+        return {
+          ok: false,
+          status: 400,
+          code: 'RETURN_QTY_EXCEEDS_REMAINING',
+          error: 'Requested return inspection quantity exceeds remaining uninspected order units.',
+        };
+      }
+      if (inspected.sentinel === 'RETURN_ITEM_NOT_IN_ORDER') {
+        return {
+          ok: false,
+          status: 400,
+          code: 'RETURN_ITEM_NOT_IN_ORDER',
+          error: 'One or more requested items do not belong to this order.',
+        };
+      }
+      if (inspected.sentinel === 'ORDER_NOT_FOUND') {
+        return {
+          ok: false,
+          status: 404,
+          code: 'ORDER_NOT_FOUND',
+          error: 'Order not found.',
+        };
+      }
+      return {
+        ok: false,
+        status: 503,
+        code: 'RETURN_INSPECTION_FAILED',
+        error: inspected.safeMessage,
+      };
+    }
+
+    const payload = (await rpcRes.json().catch(() => null)) as
+      | {
+          ok?: boolean;
+          restockedUnits?: number;
+          damagedUnits?: number;
+          remainingQty?: number;
+          fullyProcessed?: boolean;
+        }
+      | null;
+
+    const restockedUnits = Math.max(0, Number(payload?.restockedUnits || 0));
+    const damagedUnits = Math.max(0, Number(payload?.damagedUnits || 0));
+    const remainingQty = Math.max(0, Number(payload?.remainingQty || 0));
+    const fullyProcessed = Boolean(payload?.fullyProcessed ?? remainingQty === 0);
+
+    return {
+      ok: true,
+      restocked: restockedUnits > 0,
+      restockedUnits,
+      damagedUnits,
+      remainingQty,
+      fullyProcessed,
+    };
+  }
+
+  // Local / Vitest fallback guarded by per-order lock
+  return withKeyLock(`return_restock:${orderNumber}`, async () => {
+    if (existing.returnRestockProcessed === true) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: 'RETURN_ALREADY_PROCESSED',
+        error: 'Return restock has already been completed for this order.',
+      };
+    }
+
+    const orderItems = Array.isArray(existing.items)
+      ? (existing.items as Array<Record<string, unknown>>)
+      : [];
+    if (orderItems.length === 0) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: 'NO_ORDER_ITEMS',
+        error: 'No order items found to inspect.',
+      };
+    }
+
+    // Initialize local per-item return ledger if missing
+    let activeLedger = runtimeState.returnRestocks.get(orderNumber);
+    if (!activeLedger) {
+      const itemMap = new Map<
+        string,
+        {
+          productId: string;
+          variantId: string;
+          sku: string | null;
+          productName: string;
+          orderedQty: number;
+          restockedQty: number;
+          damagedQty: number;
+        }
+      >();
+      for (const rawItem of orderItems) {
+        const productId = String(rawItem.productId || '').trim();
+        if (!productId) continue;
+        const baseVid = rawItem.variantId ? String(rawItem.variantId).trim().split('__')[0] : '';
+        const key = `${productId}::${baseVid}`;
+        const qty = Math.max(1, Math.floor(Number(rawItem.quantity) || 1));
+        const prev = itemMap.get(key);
+        if (prev) {
+          prev.orderedQty += qty;
+        } else {
+          itemMap.set(key, {
+            productId,
+            variantId: baseVid,
+            sku: typeof rawItem.sku === 'string' ? rawItem.sku : null,
+            productName: typeof rawItem.productName === 'string' ? rawItem.productName : productId,
+            orderedQty: qty,
+            restockedQty: 0,
+            damagedQty: 0,
+          });
+        }
+      }
+      activeLedger = {
+        orderNumber,
+        items: Array.from(itemMap.values()).map((entry) => ({
+          productId: entry.productId,
+          variantId: entry.variantId,
+          orderedQty: entry.orderedQty,
+          restockedQty: entry.restockedQty,
+          damagedQty: entry.damagedQty,
+          lastCondition: null,
+        })),
+        updatedAt: new Date().toISOString(),
+      };
+      runtimeState.returnRestocks.set(orderNumber, activeLedger);
+    }
+
+    let restockedUnits = 0;
+    let damagedUnits = 0;
+    let processedCount = 0;
+
+    if (Array.isArray(items) && items.length > 0) {
+      // Validate ALL requested item rows before applying any mutations
+      const planned: Array<{
+        entry: (typeof activeLedger.items)[number];
+        restockAdd: number;
+        damagedAdd: number;
+      }> = [];
+
+      for (const reqItem of items) {
+        if (!reqItem || typeof reqItem !== 'object') continue;
+        const pid = String(reqItem.productId || reqItem.product_id || '').trim();
+        const vid = String(reqItem.variantId || reqItem.variant_id || '')
+          .trim()
+          .split('__')[0];
+
+        const hasExplicitSplit =
+          reqItem.restockedQty !== undefined ||
+          reqItem.restocked_qty !== undefined ||
+          reqItem.damagedQty !== undefined ||
+          reqItem.damaged_qty !== undefined;
+        let restockAdd = 0;
+        let damagedAdd = 0;
+
+        if (hasExplicitSplit) {
+          restockAdd = Math.max(0, Math.floor(Number(reqItem.restockedQty ?? reqItem.restocked_qty ?? 0)));
+          damagedAdd = Math.max(0, Math.floor(Number(reqItem.damagedQty ?? reqItem.damaged_qty ?? 0)));
+        } else {
+          const qty = Math.max(0, Math.floor(Number(reqItem.quantity) || 0));
+          const itemCond =
+            typeof reqItem.condition === 'string' && reqItem.condition.toLowerCase() === 'damaged'
+              ? 'damaged'
+              : condition;
+          if (itemCond === 'damaged') damagedAdd = qty;
+          else restockAdd = qty;
+        }
+
+        if (restockAdd + damagedAdd <= 0) continue;
+
+        let target = activeLedger.items.find((i) => i.productId === pid && i.variantId === vid);
+        if (!target) {
+          target = activeLedger.items.find((i) => i.productId === pid);
+        }
+        if (!target) {
+          return {
+            ok: false as const,
+            status: 400,
+            code: 'RETURN_ITEM_NOT_IN_ORDER',
+            error: `Item "${pid}" does not belong to this order.`,
+          };
+        }
+
+        const alreadyPlanned = planned
+          .filter((p) => p.entry === target)
+          .reduce((s, p) => s + p.restockAdd + p.damagedAdd, 0);
+        const remaining = target.orderedQty - target.restockedQty - target.damagedQty - alreadyPlanned;
+        if (restockAdd + damagedAdd > remaining) {
+          return {
+            ok: false as const,
+            status: 400,
+            code: 'RETURN_QTY_EXCEEDS_REMAINING',
+            error: `Requested return quantity (${restockAdd + damagedAdd}) exceeds remaining units (${Math.max(0, remaining)}) for ${target.productId}.`,
+          };
+        }
+
+        planned.push({ entry: target, restockAdd, damagedAdd });
+      }
+
+      if (planned.length === 0) {
+        return {
+          ok: false as const,
+          status: 400,
+          code: 'INVALID_RETURN_ITEMS',
+          error: 'Provide positive quantities for at least one order item.',
+        };
+      }
+
+      for (const plan of planned) {
+        const sourceMeta = orderItems.find(
+          (i) =>
+            String(i.productId || '') === plan.entry.productId &&
+            (plan.entry.variantId === '' || String(i.variantId || '').startsWith(plan.entry.variantId)),
+        );
+        if (plan.restockAdd > 0) {
+          const deltaRes = await applyOrderStockDelta(
+            env,
+            [
+              {
+                productId: plan.entry.productId,
+                variantId: plan.entry.variantId || undefined,
+                sku: sourceMeta?.sku,
+                productName: sourceMeta?.productName || plan.entry.productId,
+                quantity: plan.restockAdd,
+              },
+            ],
+            1,
+            reason,
+            orderNumber,
+            actor,
+            'return_restocked',
+          );
+          if (!deltaRes.ok) {
+            return {
+              ok: false as const,
+              status: 500,
+              code: 'RESTOCK_FAILED',
+              error: deltaRes.error || 'Failed to restock returned items.',
+            };
+          }
+          plan.entry.restockedQty += plan.restockAdd;
+          restockedUnits += plan.restockAdd;
+        }
+        if (plan.damagedAdd > 0) {
+          const stockKey = getStockKey(plan.entry.productId, plan.entry.variantId || null);
+          const bucket = runtimeState.stockLedger.get(stockKey);
+          if (bucket) {
+            bucket.damaged += plan.damagedAdd;
+            bucket.returned += plan.damagedAdd;
+          }
+          await recordStockMovement(env, {
+            productId: plan.entry.productId,
+            variantId: plan.entry.variantId || null,
+            sku: typeof sourceMeta?.sku === 'string' ? sourceMeta.sku : null,
+            delta: 0,
+            previousQty: bucket?.available ?? 0,
+            newQty: bucket?.available ?? 0,
+            movementType: 'damaged',
+            reason,
+            referenceId: orderNumber,
+            actorUserId: actor?.id || null,
+            actorRole: actor?.role || 'admin',
+          });
+          plan.entry.damagedQty += plan.damagedAdd;
+          damagedUnits += plan.damagedAdd;
+        }
+        plan.entry.lastCondition =
+          plan.damagedAdd > 0 && plan.restockAdd === 0 ? 'damaged' : 'restockable';
+        processedCount += 1;
+      }
+    } else {
+      for (const entry of activeLedger.items) {
+        const remaining = entry.orderedQty - entry.restockedQty - entry.damagedQty;
+        if (remaining <= 0) continue;
+        const sourceMeta = orderItems.find(
+          (i) =>
+            String(i.productId || '') === entry.productId &&
+            (entry.variantId === '' || String(i.variantId || '').startsWith(entry.variantId)),
+        );
+        if (condition === 'restockable') {
+          const deltaRes = await applyOrderStockDelta(
+            env,
+            [
+              {
+                productId: entry.productId,
+                variantId: entry.variantId || undefined,
+                sku: sourceMeta?.sku,
+                productName: sourceMeta?.productName || entry.productId,
+                quantity: remaining,
+              },
+            ],
+            1,
+            reason,
+            orderNumber,
+            actor,
+            'return_restocked',
+          );
+          if (!deltaRes.ok) {
+            return {
+              ok: false as const,
+              status: 500,
+              code: 'RESTOCK_FAILED',
+              error: deltaRes.error || 'Failed to restock returned items.',
+            };
+          }
+          entry.restockedQty += remaining;
+          restockedUnits += remaining;
+        } else {
+          const stockKey = getStockKey(entry.productId, entry.variantId || null);
+          const bucket = runtimeState.stockLedger.get(stockKey);
+          if (bucket) {
+            bucket.damaged += remaining;
+            bucket.returned += remaining;
+          }
+          await recordStockMovement(env, {
+            productId: entry.productId,
+            variantId: entry.variantId || null,
+            sku: typeof sourceMeta?.sku === 'string' ? sourceMeta.sku : null,
+            delta: 0,
+            previousQty: bucket?.available ?? 0,
+            newQty: bucket?.available ?? 0,
+            movementType: 'damaged',
+            reason,
+            referenceId: orderNumber,
+            actorUserId: actor?.id || null,
+            actorRole: actor?.role || 'admin',
+          });
+          entry.damagedQty += remaining;
+          damagedUnits += remaining;
+        }
+        entry.lastCondition = condition;
+        processedCount += 1;
+      }
+    }
+
+    if (processedCount === 0) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: 'RETURN_ALREADY_PROCESSED',
+        error: 'Return restock has already been completed for this order.',
+      };
+    }
+
+    activeLedger.updatedAt = new Date().toISOString();
+    const remainingQty = activeLedger.items.reduce(
+      (sum, item) => sum + Math.max(0, item.orderedQty - item.restockedQty - item.damagedQty),
+      0,
+    );
+
+    return {
+      ok: true as const,
+      restocked: restockedUnits > 0,
+      restockedUnits,
+      damagedUnits,
+      remainingQty,
+      fullyProcessed: remainingQty === 0,
+    };
+  });
 }
 
 export async function handleOrderRoutes(
@@ -2420,6 +2843,38 @@ export async function handleOrderRoutes(
         }
       }
 
+      const bulkOwnerId = typeof updated.userId === 'string' ? updated.userId : null;
+      if (targetStatus === 'confirmed' || targetStatus === 'packed') {
+        await dispatchCustomerOrderPush(env, {
+          event: 'order_processing',
+          userId: bulkOwnerId,
+          orderNumber,
+          eventKeySuffix: `bulk_${targetStatus}`,
+        });
+      } else if (targetStatus === 'shipped') {
+        await dispatchCustomerOrderPush(env, {
+          event: 'order_shipped',
+          userId: bulkOwnerId,
+          orderNumber,
+          courierName: String(updated.courierName || ''),
+          eventKeySuffix: String(updated.trackingNumber || 'bulk_shipped'),
+        });
+      } else if (targetStatus === 'delivered') {
+        await dispatchCustomerOrderPush(env, {
+          event: 'order_delivered',
+          userId: bulkOwnerId,
+          orderNumber,
+          eventKeySuffix: 'bulk_delivered',
+        });
+      } else if (targetStatus === 'cancelled') {
+        await dispatchCustomerOrderPush(env, {
+          event: 'order_cancelled',
+          userId: bulkOwnerId,
+          orderNumber,
+          eventKeySuffix: 'bulk_cancelled',
+        });
+      }
+
       updatedCount += 1;
     }
 
@@ -2532,10 +2987,13 @@ export async function handleOrderRoutes(
             typeof r.refund_amount_subunits === 'number'
               ? r.refund_amount_subunits
               : Math.round((Number(r.amount_inr) || 0) * 100),
+          idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
           reason: String(r.reason || ''),
           status: (r.status as OrderRefundRecord['status']) || 'processed',
+          errorMessage: r.error_message ? String(r.error_message) : null,
           actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
           createdAt: String(r.created_at),
+          updatedAt: r.updated_at ? String(r.updated_at) : String(r.created_at),
         }));
       }
       if (dispRes && dispRes.ok) {
@@ -2559,6 +3017,63 @@ export async function handleOrderRoutes(
       }
     }
 
+    let returnRestocks: Array<{
+      orderNumber: string;
+      productId: string;
+      variantId: string;
+      orderedQty: number;
+      restockedQty: number;
+      damagedQty: number;
+      lastCondition: 'restockable' | 'damaged' | null;
+      lastReason: string | null;
+      actorUserId: string | null;
+      updatedAt: string;
+    }> = [];
+
+    const localLedger = runtimeState.returnRestocks.get(orderNumber);
+    if (localLedger) {
+      returnRestocks = localLedger.items.map((item) => ({
+        orderNumber,
+        productId: item.productId,
+        variantId: item.variantId,
+        orderedQty: item.orderedQty,
+        restockedQty: item.restockedQty,
+        damagedQty: item.damagedQty,
+        lastCondition: item.lastCondition,
+        lastReason: null,
+        actorUserId: null,
+        updatedAt: localLedger.updatedAt,
+      }));
+    }
+
+    if (isSupabaseConfigured(env)) {
+      const rrRes = await supabaseAdminFetch(
+        env,
+        `order_return_restocks?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=product_id.asc`,
+        { method: 'GET' },
+      );
+      if (rrRes && rrRes.ok) {
+        const rrRows = (await rrRes.json()) as Record<string, unknown>[];
+        returnRestocks = rrRows.map((rr) => ({
+          orderNumber: String(rr.order_number || orderNumber),
+          productId: String(rr.product_id || ''),
+          variantId: String(rr.variant_id || ''),
+          orderedQty: Number(rr.ordered_qty) || 0,
+          restockedQty: Number(rr.restocked_qty) || 0,
+          damagedQty: Number(rr.damaged_qty) || 0,
+          lastCondition:
+            rr.last_condition === 'damaged'
+              ? 'damaged'
+              : rr.last_condition === 'restockable'
+              ? 'restockable'
+              : null,
+          lastReason: rr.last_reason ? String(rr.last_reason) : null,
+          actorUserId: rr.actor_user_id ? String(rr.actor_user_id) : null,
+          updatedAt: String(rr.updated_at || ''),
+        }));
+      }
+    }
+
     return jsonResponse({
       ok: true,
       order: stripSensitiveOrderFields(order),
@@ -2567,6 +3082,7 @@ export async function handleOrderRoutes(
       refunds,
       disputes,
       payments,
+      returnRestocks,
     });
   }
 
@@ -2657,9 +3173,12 @@ export async function handleOrderRoutes(
   }
 
   // 4e. Admin Live Gateway Refund (`payments:manage`)
-  //     - Supports partial & full refunds with strict remaining-balance bounds
-  //     - Records into `order_refunds` AND `public.payments` ledger
-  //     - NEVER automatically restocks inventory without explicit return approval!
+  //     Durable transaction lifecycle:
+  //     1. Authorize + verify captured payment status & currency
+  //     2. Atomically reserve refundable amount (`status='pending'`) via RPC/lock BEFORE gateway call
+  //     3. Execute gateway refund with stable idempotency key
+  //     4. Finalize as `processed`, deterministic `failed`, or ambiguous `unknown`
+  //     5. If `returnApproved=true`, route strictly through idempotent return inspection (never raw double-restock)
   if (
     pathname.startsWith('/api/admin/orders/') &&
     pathname.endsWith('/refund') &&
@@ -2704,14 +3223,23 @@ export async function handleOrderRoutes(
       return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
     }
 
-    if (String(existing.paymentStatus || '') === 'refunded') {
+    const currentPayStatus = String(existing.paymentStatus || '').toLowerCase();
+    if (currentPayStatus === 'refunded') {
       return jsonError('This order has already been fully refunded.', 409, 'ALREADY_REFUNDED');
+    }
+    if (
+      currentPayStatus === 'pending' ||
+      currentPayStatus === 'failed' ||
+      currentPayStatus === 'abandoned'
+    ) {
+      return jsonError(
+        `Cannot refund order while payment status is "${currentPayStatus}". Only captured/paid orders can be refunded.`,
+        409,
+        'PAYMENT_NOT_CAPTURED',
+      );
     }
 
     const orderTotal = Number(existing.totalINR) || 0;
-    const alreadyRefundedINR = Math.max(0, Number(existing.refundedINR) || 0);
-    const remainingRefundableINR = Math.max(0, orderTotal - alreadyRefundedINR);
-
     const rawOrderCurrency = String(
       existing.providerCurrency || existing.paymentCurrency || existing.currency || 'INR',
     )
@@ -2726,13 +3254,8 @@ export async function handleOrderRoutes(
       existing.providerAmountSubunits > 0
         ? Math.round(existing.providerAmountSubunits)
         : Math.round(orderTotal * 100);
-    const alreadyRefundedSubunits =
-      orderTotal > 0
-        ? Math.min(orderTotalSubunits, Math.round((alreadyRefundedINR / orderTotal) * orderTotalSubunits))
-        : 0;
-    const remainingRefundableSubunits = Math.max(0, orderTotalSubunits - alreadyRefundedSubunits);
 
-    // Optional explicit currency check (prevents refunding in wrong currency!)
+    // Optional explicit currency check (prevents refunding in wrong currency)
     if (typeof parsed.data.currency === 'string' && parsed.data.currency.trim()) {
       const requestedCurrency = parsed.data.currency.trim().toUpperCase();
       if (requestedCurrency !== orderCurrency) {
@@ -2744,86 +3267,94 @@ export async function handleOrderRoutes(
       }
     }
 
-    // Refund Idempotency-Key check (prevents duplicate gateway refunds on retries)
     const refundIdempotencyKey =
       request.headers.get('idempotency-key')?.trim() ||
       (typeof parsed.data.idempotencyKey === 'string' ? parsed.data.idempotencyKey.trim() : '');
-    if (refundIdempotencyKey) {
-      const localDup = runtimeState.orderRefunds.find(
-        (r) => r.orderNumber === orderNumber && r.idempotencyKey === refundIdempotencyKey,
+
+    // Authoritative sum from persisted `order_refunds` (`processed`, `pending`, `unknown`)
+    let existingRefundRows: OrderRefundRecord[] = runtimeState.orderRefunds.filter(
+      (r) => r.orderNumber === orderNumber,
+    );
+    if (isSupabaseConfigured(env)) {
+      const refListRes = await supabaseAdminFetch(
+        env,
+        `order_refunds?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=created_at.desc&limit=100`,
+        { method: 'GET' },
       );
-      if (localDup) {
-        return jsonResponse({
-          ok: true,
-          idempotentReplay: true,
-          refund: localDup,
-          paymentStatus: existing.paymentStatus,
-          refundedINR: existing.refundedINR,
-        });
-      }
-      if (isSupabaseConfigured(env)) {
-        const dupRes = await supabaseAdminFetch(
-          env,
-          `order_refunds?order_number=eq.${encodeURIComponent(orderNumber)}&idempotency_key=eq.${encodeURIComponent(refundIdempotencyKey)}&select=*&limit=1`,
-          { method: 'GET' },
-        );
-        if (dupRes && dupRes.ok) {
-          const rows = (await dupRes.json()) as Record<string, unknown>[];
-          if (rows[0]) {
-            return jsonResponse({
-              ok: true,
-              idempotentReplay: true,
-              refund: rows[0],
-              paymentStatus: existing.paymentStatus,
-              refundedINR: existing.refundedINR,
-            });
-          }
-        }
+      if (refListRes && refListRes.ok) {
+        const rows = (await refListRes.json()) as Record<string, unknown>[];
+        existingRefundRows = rows.map((r) => ({
+          id: String(r.id),
+          orderNumber: String(r.order_number || orderNumber),
+          provider: String(r.provider || ''),
+          gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
+          amountINR: Number(r.amount_inr) || 0,
+          refundCurrency: r.refund_currency ? String(r.refund_currency).toUpperCase() : orderCurrency,
+          refundAmountSubunits:
+            typeof r.refund_amount_subunits === 'number'
+              ? r.refund_amount_subunits
+              : Math.round((Number(r.amount_inr) || 0) * 100),
+          idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
+          reason: String(r.reason || ''),
+          status: (r.status as OrderRefundRecord['status']) || 'processed',
+          errorMessage: r.error_message ? String(r.error_message) : null,
+          actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+          createdAt: String(r.created_at || ''),
+        }));
       }
     }
 
-    if (remainingRefundableINR <= 0 || remainingRefundableSubunits <= 0) {
-      return jsonError('No remaining refundable balance on this order.', 409, 'ALREADY_REFUNDED');
-    }
+    const sumReservedSubunits = existingRefundRows
+      .filter((r) => r.status === 'processed' || r.status === 'pending' || r.status === 'unknown')
+      .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || Math.round((Number(r.amountINR) || 0) * 100)), 0);
+    const sumProcessedINR = existingRefundRows
+      .filter((r) => r.status === 'processed')
+      .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0);
+    const sumReservedINR = existingRefundRows
+      .filter((r) => r.status === 'processed' || r.status === 'pending' || r.status === 'unknown')
+      .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0);
 
-    // Determine exact refund subunits in the order's payment currency AND proportional INR equivalent
+    const legacyRefundedINR = Math.max(0, Number(existing.refundedINR) || 0);
+    const alreadyReservedSubunits =
+      sumReservedSubunits > 0
+        ? Math.min(orderTotalSubunits, sumReservedSubunits)
+        : orderTotal > 0 && legacyRefundedINR > 0
+        ? Math.min(orderTotalSubunits, Math.round((legacyRefundedINR / orderTotal) * orderTotalSubunits))
+        : 0;
+    const alreadyReservedINR = Math.max(legacyRefundedINR, sumReservedINR);
+    const remainingRefundableSubunits = Math.max(0, orderTotalSubunits - alreadyReservedSubunits);
+    const remainingRefundableINR = Math.max(0, orderTotal - alreadyReservedINR);
+
+    // Compute requested minor-unit amount cleanly
     let refundSubunits: number;
     let requestedAmountINR: number;
     if (parsed.data.amountSubunits !== undefined && parsed.data.amountSubunits !== null) {
       const parsedSubunits = Math.round(Number(parsed.data.amountSubunits));
-      if (!Number.isFinite(parsedSubunits) || parsedSubunits <= 0 || parsedSubunits > remainingRefundableSubunits) {
-        return jsonError(
-          `Refund amount must be between 1 minor unit and ${formatCurrencyMinorUnits(remainingRefundableSubunits, orderCurrency)}.`,
-          400,
-          'INVALID_REFUND_AMOUNT',
-        );
+      if (!Number.isFinite(parsedSubunits) || parsedSubunits <= 0) {
+        return jsonError('Refund amount must be positive.', 400, 'INVALID_REFUND_AMOUNT');
       }
       refundSubunits = parsedSubunits;
       requestedAmountINR =
-        refundSubunits >= remainingRefundableSubunits
+        remainingRefundableSubunits > 0 && refundSubunits >= remainingRefundableSubunits
           ? remainingRefundableINR
-          : Math.max(1, Math.round((refundSubunits / orderTotalSubunits) * orderTotal));
+          : orderTotalSubunits > 0
+          ? Math.max(1, Math.round((refundSubunits / orderTotalSubunits) * orderTotal))
+          : Math.round(refundSubunits / 100);
     } else {
       const requestedAmount =
         parsed.data.amountINR !== undefined && parsed.data.amountINR !== null
           ? Number(parsed.data.amountINR)
           : remainingRefundableINR;
-      if (
-        !Number.isFinite(requestedAmount) ||
-        requestedAmount <= 0 ||
-        requestedAmount > remainingRefundableINR
-      ) {
-        return jsonError(
-          `Refund amount must be between ₹1 and ₹${remainingRefundableINR.toLocaleString('en-IN')}.`,
-          400,
-          'INVALID_REFUND_AMOUNT',
-        );
+      if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+        return jsonError('Refund amount must be greater than ₹0.', 400, 'INVALID_REFUND_AMOUNT');
       }
       requestedAmountINR = requestedAmount;
       refundSubunits =
-        requestedAmountINR >= remainingRefundableINR
+        remainingRefundableINR > 0 && requestedAmountINR >= remainingRefundableINR
           ? remainingRefundableSubunits
-          : Math.max(1, Math.round((requestedAmountINR / orderTotal) * orderTotalSubunits));
+          : orderTotal > 0
+          ? Math.max(1, Math.round((requestedAmountINR / orderTotal) * orderTotalSubunits))
+          : Math.round(requestedAmountINR * 100);
     }
 
     const reason =
@@ -2837,12 +3368,63 @@ export async function handleOrderRoutes(
     const provider = String(existing.paymentProvider || existing.paymentMethod || 'cod').toLowerCase();
     const gatewayPaymentId = String(existing.gatewayPaymentId || existing.transactionRef || '').trim();
     const gatewayOrderId = String(existing.gatewayOrderId || orderNumber).trim();
-    let gatewayRefundId: string | null = null;
 
+    // Check idempotent replay BEFORE failing on remaining-balance bounds
+    if (refundIdempotencyKey) {
+      const priorMatch = existingRefundRows.find((r) => r.idempotencyKey === refundIdempotencyKey);
+      if (priorMatch) {
+        const priorSub = Number(priorMatch.refundAmountSubunits) || 0;
+        const priorCur = String(priorMatch.refundCurrency || orderCurrency).toUpperCase();
+        if (priorSub !== refundSubunits || priorCur !== orderCurrency) {
+          return jsonError(
+            'Idempotency-Key was already used with a different refund amount or currency.',
+            409,
+            'IDEMPOTENCY_CONFLICT',
+          );
+        }
+        if (priorMatch.status === 'processed') {
+          return jsonResponse({
+            ok: true,
+            idempotentReplay: true,
+            refund: priorMatch,
+            paymentStatus: existing.paymentStatus,
+            refundedINR: existing.refundedINR,
+          });
+        }
+        if (priorMatch.status === 'pending' || priorMatch.status === 'unknown') {
+          return jsonError(
+            `Refund with this Idempotency-Key has status "${priorMatch.status}". Run payment reconciliation before retrying to prevent double refunds.`,
+            409,
+            'REFUND_OUTCOME_UNKNOWN',
+          );
+        }
+        return jsonError(
+          'A previous refund attempt with this Idempotency-Key failed. Supply a new Idempotency-Key to retry.',
+          409,
+          'REFUND_IDEMPOTENCY_FAILED',
+        );
+      }
+    }
+
+    if (remainingRefundableSubunits <= 0 || remainingRefundableINR <= 0) {
+      return jsonError(
+        'No remaining refundable balance on this order (remaining funds are either refunded or reserved by a pending/unknown refund).',
+        409,
+        'ALREADY_REFUNDED',
+      );
+    }
+
+    if (refundSubunits > remainingRefundableSubunits || requestedAmountINR > remainingRefundableINR) {
+      return jsonError(
+        `Refund amount must be between 1 minor unit and ${formatCurrencyMinorUnits(remainingRefundableSubunits, orderCurrency)}.`,
+        400,
+        'INVALID_REFUND_AMOUNT',
+      );
+    }
+
+    // Validate gateway credentials & payment reference BEFORE creating DB reservation row
     if (provider === 'razorpay') {
-      const keyId = env.RAZORPAY_KEY_ID?.trim();
-      const keySecret = env.RAZORPAY_KEY_SECRET?.trim();
-      if (!keyId || !keySecret) {
+      if (!env.RAZORPAY_KEY_ID?.trim() || !env.RAZORPAY_KEY_SECRET?.trim()) {
         return jsonError(
           'Razorpay credentials are not configured on the server; cannot execute live refund.',
           503,
@@ -2856,34 +3438,14 @@ export async function handleOrderRoutes(
           'MISSING_PAYMENT_ID',
         );
       }
-      const res = await fetch(
-        `https://api.razorpay.com/v1/payments/${encodeURIComponent(gatewayPaymentId)}/refund`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            amount: refundSubunits,
-            notes: { order_number: orderNumber, reason, currency: orderCurrency },
-            ...(refundIdempotencyKey ? { receipt: refundIdempotencyKey.slice(0, 40) } : {}),
-          }),
-        },
-      );
-      const data = (await res.json().catch(() => ({}))) as {
-        id?: string;
-        error?: { description?: string };
-      };
-      if (!res.ok || !data.id) {
+    } else if (provider === 'paypal') {
+      if (!env.PAYPAL_CLIENT_ID?.trim() || !env.PAYPAL_CLIENT_SECRET?.trim()) {
         return jsonError(
-          data.error?.description || 'Razorpay refund request failed.',
-          502,
-          'RAZORPAY_REFUND_FAILED',
+          'PayPal credentials are not configured on the server; cannot execute live refund.',
+          503,
+          'GATEWAY_NOT_CONFIGURED',
         );
       }
-      gatewayRefundId = data.id;
-    } else if (provider === 'paypal') {
       if (!gatewayPaymentId) {
         return jsonError(
           'No verified PayPal capture ID is linked to this order.',
@@ -2891,21 +3453,8 @@ export async function handleOrderRoutes(
           'MISSING_PAYMENT_ID',
         );
       }
-      const ppRefund = await refundPayPalCapture({
-        env,
-        captureId: gatewayPaymentId,
-        currency: orderCurrency,
-        amountSubunits: refundSubunits,
-        noteToPayer: reason,
-        idempotencyKey: refundIdempotencyKey || `mkt-pp-rfnd-${orderNumber}-${Date.now()}`,
-      });
-      if (!ppRefund.ok) {
-        return jsonError(ppRefund.error, 502, 'PAYPAL_REFUND_FAILED');
-      }
-      gatewayRefundId = ppRefund.refundId;
     } else if (provider === 'stripe') {
-      const stripeSecret = env.STRIPE_SECRET_KEY?.trim();
-      if (!stripeSecret) {
+      if (!env.STRIPE_SECRET_KEY?.trim()) {
         return jsonError(
           'Stripe secret key is not configured on the server; cannot execute live refund.',
           503,
@@ -2919,76 +3468,14 @@ export async function handleOrderRoutes(
           'MISSING_PAYMENT_ID',
         );
       }
-      const form = new URLSearchParams({
-        payment_intent: gatewayPaymentId,
-        amount: String(refundSubunits),
-        'metadata[order_number]': orderNumber,
-        'metadata[reason]': reason,
-        'metadata[currency]': orderCurrency,
-      });
-      const res = await fetch('https://api.stripe.com/v1/refunds', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${stripeSecret}`,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          ...(refundIdempotencyKey ? { 'Idempotency-Key': refundIdempotencyKey } : {}),
-        },
-        body: form.toString(),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        id?: string;
-        error?: { message?: string };
-      };
-      if (!res.ok || !data.id) {
-        return jsonError(
-          data.error?.message || 'Stripe refund request failed.',
-          502,
-          'STRIPE_REFUND_FAILED',
-        );
-      }
-      gatewayRefundId = data.id;
     } else if (provider === 'cashfree') {
-      const cfId = env.CASHFREE_CLIENT_ID?.trim();
-      const cfSecret = env.CASHFREE_CLIENT_SECRET?.trim();
-      if (!cfId || !cfSecret) {
+      if (!env.CASHFREE_CLIENT_ID?.trim() || !env.CASHFREE_CLIENT_SECRET?.trim()) {
         return jsonError(
           'Cashfree credentials are not configured on the server; cannot execute live refund.',
           503,
           'GATEWAY_NOT_CONFIGURED',
         );
       }
-      const cfBase =
-        env.CASHFREE_ENV === 'production'
-          ? 'https://api.cashfree.com/pg/orders'
-          : 'https://sandbox.cashfree.com/pg/orders';
-      const refundId = (refundIdempotencyKey || `ref_${orderNumber}_${Date.now()}`).slice(0, 40);
-      const res = await fetch(`${cfBase}/${encodeURIComponent(gatewayOrderId)}/refunds`, {
-        method: 'POST',
-        headers: {
-          'x-client-id': cfId,
-          'x-client-secret': cfSecret,
-          'x-api-version': '2023-08-01',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          refund_amount: requestedAmountINR,
-          refund_id: refundId,
-          refund_note: reason,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        cf_refund_id?: string;
-        refund_id?: string;
-        message?: string;
-      };
-      if (!res.ok) {
-        return jsonError(
-          data.message || 'Cashfree refund request failed.',
-          502,
-          'CASHFREE_REFUND_FAILED',
-        );
-      }
-      gatewayRefundId = data.cf_refund_id || data.refund_id || refundId;
     } else if (provider !== 'cod' && provider !== 'bank_transfer') {
       return jsonError(
         `Provider "${provider}" does not support automated refunds.`,
@@ -2997,61 +3484,497 @@ export async function handleOrderRoutes(
       );
     }
 
+    const isUuid =
+      typeof guard.actor.id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.actor.id);
+    const stableIdempotencyKey =
+      refundIdempotencyKey || `mkt-rfnd-${orderNumber}-${Date.now()}-${randomHex(4)}`;
     const now = new Date().toISOString();
-    const cumulativeRefundedINR = Math.min(orderTotal, alreadyRefundedINR + requestedAmountINR);
-    const cumulativeRefundedSubunits = Math.min(orderTotalSubunits, alreadyRefundedSubunits + refundSubunits);
-    const isFullRefund =
-      cumulativeRefundedSubunits >= orderTotalSubunits || cumulativeRefundedINR >= orderTotal;
-    const nextPaymentStatus: PaymentStatusValue = isFullRefund ? 'refunded' : 'partially_refunded';
 
-    const refundRecord: OrderRefundRecord = {
-      id: `rfnd_${Date.now()}_${randomHex(3)}`,
+    // PHASE 1: Atomically reserve refundable amount & persist 'pending' row BEFORE calling gateway
+    let reservedRefundId = '';
+    if (isSupabaseConfigured(env)) {
+      const reserveRes = await supabaseAdminFetch(env, 'rpc/reserve_order_refund_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_order_number: orderNumber,
+          p_provider: provider,
+          p_amount_inr: requestedAmountINR,
+          p_refund_currency: orderCurrency,
+          p_refund_amount_subunits: refundSubunits,
+          p_idempotency_key: refundIdempotencyKey || stableIdempotencyKey,
+          p_reason: reason,
+          p_actor_user_id: isUuid ? guard.actor.id : null,
+        }),
+      });
+      if (!reserveRes || !reserveRes.ok) {
+        const inspected = await inspectSupabaseError(
+          'reserve_order_refund',
+          reserveRes,
+          'Could not reserve refundable balance.',
+        );
+        return jsonError(inspected.safeMessage, 503, 'REFUND_RESERVE_FAILED');
+      }
+      const rows = (await reserveRes.json().catch(() => [])) as Array<{
+        ok?: boolean;
+        code?: string;
+        was_duplicate?: boolean;
+        refund_id?: string;
+        status?: OrderRefundRecord['status'];
+        gateway_refund_id?: string | null;
+        refund_currency?: string;
+        refund_amount_subunits?: number;
+        amount_inr?: number;
+        order_payment_status?: string;
+      }>;
+      const row = Array.isArray(rows) ? rows[0] : rows;
+      if (!row) {
+        return jsonError('Refund reservation returned empty result.', 503, 'REFUND_RESERVE_FAILED');
+      }
+      if (!row.ok) {
+        if (row.code === 'ALREADY_REFUNDED') {
+          return jsonError('This order has already been fully refunded.', 409, 'ALREADY_REFUNDED');
+        }
+        if (row.code === 'IDEMPOTENCY_CONFLICT') {
+          return jsonError(
+            'Idempotency-Key was already used with a different refund amount or currency.',
+            409,
+            'IDEMPOTENCY_CONFLICT',
+          );
+        }
+        if (row.code === 'REFUND_CURRENCY_MISMATCH') {
+          return jsonError('Refund currency does not match order currency.', 400, 'REFUND_CURRENCY_MISMATCH');
+        }
+        if (row.code === 'ORDER_NOT_FOUND') {
+          return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
+        }
+        return jsonError(
+          `Refund amount exceeds remaining refundable balance (${formatCurrencyMinorUnits(remainingRefundableSubunits, orderCurrency)}).`,
+          400,
+          'INVALID_REFUND_AMOUNT',
+        );
+      }
+      if (row.was_duplicate) {
+        if (row.status === 'processed') {
+          return jsonResponse({
+            ok: true,
+            idempotentReplay: true,
+            refund: {
+              id: row.refund_id,
+              orderNumber,
+              provider,
+              gatewayRefundId: row.gateway_refund_id || null,
+              amountINR: Number(row.amount_inr || requestedAmountINR),
+              refundCurrency: row.refund_currency || orderCurrency,
+              refundAmountSubunits: Number(row.refund_amount_subunits || refundSubunits),
+              idempotencyKey: refundIdempotencyKey || stableIdempotencyKey,
+              reason,
+              status: row.status,
+            },
+            paymentStatus: row.order_payment_status || existing.paymentStatus,
+            refundedINR: existing.refundedINR,
+          });
+        }
+        if (row.status === 'pending' || row.status === 'unknown') {
+          return jsonError(
+            `Refund with this Idempotency-Key is "${row.status}". Reconcile pending refunds before retrying.`,
+            409,
+            'REFUND_OUTCOME_UNKNOWN',
+          );
+        }
+        return jsonError(
+          'A previous refund with this Idempotency-Key failed. Use a new Idempotency-Key to retry.',
+          409,
+          'REFUND_IDEMPOTENCY_FAILED',
+        );
+      }
+      reservedRefundId = String(row.refund_id || '');
+    } else {
+      const localReserve = await withKeyLock(`order_refund:${orderNumber}`, async () => {
+        if (refundIdempotencyKey) {
+          const dup = runtimeState.orderRefunds.find(
+            (r) => r.orderNumber === orderNumber && r.idempotencyKey === refundIdempotencyKey,
+          );
+          if (dup) {
+            if (
+              Number(dup.refundAmountSubunits) !== refundSubunits ||
+              String(dup.refundCurrency || orderCurrency).toUpperCase() !== orderCurrency
+            ) {
+              return { ok: false as const, code: 'IDEMPOTENCY_CONFLICT' as const, existing: dup };
+            }
+            return { ok: false as const, code: 'IDEMPOTENT_REPLAY' as const, existing: dup };
+          }
+        }
+        const reservedNow = runtimeState.orderRefunds
+          .filter(
+            (r) =>
+              r.orderNumber === orderNumber &&
+              (r.status === 'processed' || r.status === 'pending' || r.status === 'unknown'),
+          )
+          .reduce((s, r) => s + (Number(r.refundAmountSubunits) || 0), 0);
+        if (reservedNow + refundSubunits > orderTotalSubunits) {
+          return { ok: false as const, code: 'EXCEEDS_REFUNDABLE_BALANCE' as const };
+        }
+        const pendingRecord: OrderRefundRecord = {
+          id: `rfnd_${Date.now()}_${randomHex(4)}`,
+          orderNumber,
+          provider,
+          gatewayRefundId: null,
+          amountINR: requestedAmountINR,
+          refundCurrency: orderCurrency,
+          refundAmountSubunits: refundSubunits,
+          idempotencyKey: refundIdempotencyKey || stableIdempotencyKey,
+          reason,
+          status: 'pending',
+          errorMessage: null,
+          actorUserId: guard.actor.id,
+          createdAt: now,
+          updatedAt: now,
+        };
+        runtimeState.orderRefunds.unshift(pendingRecord);
+        return { ok: true as const, record: pendingRecord };
+      });
+      if (!localReserve.ok) {
+        if (localReserve.code === 'IDEMPOTENCY_CONFLICT') {
+          return jsonError(
+            'Idempotency-Key was already used with a different refund amount or currency.',
+            409,
+            'IDEMPOTENCY_CONFLICT',
+          );
+        }
+        if (localReserve.code === 'IDEMPOTENT_REPLAY' && localReserve.existing) {
+          if (localReserve.existing.status === 'processed') {
+            return jsonResponse({
+              ok: true,
+              idempotentReplay: true,
+              refund: localReserve.existing,
+              paymentStatus: existing.paymentStatus,
+              refundedINR: existing.refundedINR,
+            });
+          }
+          if (localReserve.existing.status === 'failed') {
+            return jsonError(
+              'A previous refund with this Idempotency-Key failed. Use a new Idempotency-Key to retry.',
+              409,
+              'REFUND_IDEMPOTENCY_FAILED',
+            );
+          }
+          return jsonError(
+            `Refund with this Idempotency-Key is "${localReserve.existing.status}". Reconcile pending refunds before retrying.`,
+            409,
+            'REFUND_OUTCOME_UNKNOWN',
+          );
+        }
+        return jsonError(
+          `Refund amount exceeds remaining refundable balance (${formatCurrencyMinorUnits(remainingRefundableSubunits, orderCurrency)}).`,
+          400,
+          'INVALID_REFUND_AMOUNT',
+        );
+      }
+      reservedRefundId = localReserve.record.id;
+    }
+
+    // PHASE 2: Call gateway with stable idempotency key and classify outcome strictly
+    let gatewayRefundId: string | null = null;
+    let gatewayOutcome: 'processed' | 'failed' | 'unknown' = 'processed';
+    let gatewayErrorMsg: string | null = null;
+    let gatewayErrorCode = `${provider.toUpperCase()}_REFUND_FAILED`;
+
+    try {
+      if (provider === 'razorpay') {
+        const keyId = env.RAZORPAY_KEY_ID!.trim();
+        const keySecret = env.RAZORPAY_KEY_SECRET!.trim();
+        const res = await fetch(
+          `https://api.razorpay.com/v1/payments/${encodeURIComponent(gatewayPaymentId)}/refund`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              amount: refundSubunits,
+              notes: {
+                order_number: orderNumber,
+                reason,
+                currency: orderCurrency,
+                refund_record_id: reservedRefundId,
+              },
+              receipt: (refundIdempotencyKey || reservedRefundId || stableIdempotencyKey).slice(0, 40),
+            }),
+          },
+        );
+        const data = (await res.json().catch(() => null)) as {
+          id?: string;
+          error?: { code?: string; description?: string };
+        } | null;
+
+        if (res.ok && data?.id) {
+          gatewayRefundId = data.id;
+          gatewayOutcome = 'processed';
+        } else if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          gatewayOutcome = 'failed';
+          gatewayErrorMsg = data?.error?.description || `Razorpay rejected refund (${res.status}).`;
+        } else {
+          // 5xx, 429, 408, empty/malformed JSON, or 2xx without refund ID => outcome ambiguous!
+          gatewayOutcome = 'unknown';
+          gatewayErrorCode = 'REFUND_OUTCOME_UNKNOWN';
+          gatewayErrorMsg =
+            data?.error?.description ||
+            `Razorpay refund returned ambiguous status (${res.status}); holding balance for reconciliation.`;
+        }
+      } else if (provider === 'paypal') {
+        const ppRefund = await refundPayPalCapture({
+          env,
+          captureId: gatewayPaymentId,
+          currency: orderCurrency,
+          amountSubunits: refundSubunits,
+          noteToPayer: reason,
+          idempotencyKey: refundIdempotencyKey || stableIdempotencyKey,
+        });
+        if (ppRefund.ok) {
+          gatewayRefundId = ppRefund.refundId;
+          gatewayOutcome = 'processed';
+        } else {
+          const isClientError = /\((400|404|422)\)/.test(ppRefund.error);
+          gatewayOutcome = isClientError ? 'failed' : 'unknown';
+          if (gatewayOutcome === 'unknown') gatewayErrorCode = 'REFUND_OUTCOME_UNKNOWN';
+          gatewayErrorMsg = ppRefund.error;
+        }
+      } else if (provider === 'stripe') {
+        const stripeSecret = env.STRIPE_SECRET_KEY!.trim();
+        const form = new URLSearchParams({
+          payment_intent: gatewayPaymentId,
+          amount: String(refundSubunits),
+          'metadata[order_number]': orderNumber,
+          'metadata[reason]': reason,
+          'metadata[currency]': orderCurrency,
+          'metadata[refund_record_id]': reservedRefundId,
+        });
+        const res = await fetch('https://api.stripe.com/v1/refunds', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${stripeSecret}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Idempotency-Key': refundIdempotencyKey || stableIdempotencyKey,
+          },
+          body: form.toString(),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          id?: string;
+          error?: { message?: string };
+        } | null;
+        if (res.ok && data?.id) {
+          gatewayRefundId = data.id;
+          gatewayOutcome = 'processed';
+        } else if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          gatewayOutcome = 'failed';
+          gatewayErrorMsg = data?.error?.message || `Stripe rejected refund (${res.status}).`;
+        } else {
+          gatewayOutcome = 'unknown';
+          gatewayErrorCode = 'REFUND_OUTCOME_UNKNOWN';
+          gatewayErrorMsg = data?.error?.message || 'Stripe refund outcome unknown; reconciliation required.';
+        }
+      } else if (provider === 'cashfree') {
+        const cfId = env.CASHFREE_CLIENT_ID!.trim();
+        const cfSecret = env.CASHFREE_CLIENT_SECRET!.trim();
+        const cfBase =
+          env.CASHFREE_ENV === 'production'
+            ? 'https://api.cashfree.com/pg/orders'
+            : 'https://sandbox.cashfree.com/pg/orders';
+        const refundId = (refundIdempotencyKey || stableIdempotencyKey).slice(0, 40);
+        const res = await fetch(`${cfBase}/${encodeURIComponent(gatewayOrderId)}/refunds`, {
+          method: 'POST',
+          headers: {
+            'x-client-id': cfId,
+            'x-client-secret': cfSecret,
+            'x-api-version': '2023-08-01',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            refund_amount: requestedAmountINR,
+            refund_id: refundId,
+            refund_note: reason,
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          cf_refund_id?: string;
+          refund_id?: string;
+          message?: string;
+        } | null;
+        if (res.ok && (data?.cf_refund_id || data?.refund_id)) {
+          gatewayRefundId = data.cf_refund_id || data.refund_id || refundId;
+          gatewayOutcome = 'processed';
+        } else if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          gatewayOutcome = 'failed';
+          gatewayErrorMsg = data?.message || `Cashfree rejected refund (${res.status}).`;
+        } else {
+          gatewayOutcome = 'unknown';
+          gatewayErrorCode = 'REFUND_OUTCOME_UNKNOWN';
+          gatewayErrorMsg = data?.message || 'Cashfree refund outcome unknown; reconciliation required.';
+        }
+      } else {
+        // COD / bank_transfer manual refund record
+        gatewayOutcome = 'processed';
+        gatewayRefundId = `manual_${reservedRefundId.slice(0, 12)}`;
+      }
+    } catch (err) {
+      gatewayOutcome = 'unknown';
+      gatewayErrorCode = 'REFUND_OUTCOME_UNKNOWN';
+      gatewayErrorMsg =
+        err instanceof Error
+          ? `Gateway timeout/network error (${err.message}); refund outcome unknown pending reconciliation.`
+          : 'Gateway communication error; refund outcome unknown pending reconciliation.';
+    }
+
+    // PHASE 3: Finalize the reserved refund record atomically
+    const finalizedAt = new Date().toISOString();
+    let cumulativeRefundedSubunits = 0;
+    let cumulativeRefundedINR = Math.round(sumProcessedINR);
+    let nextPaymentStatus: PaymentStatusValue = (existing.paymentStatus as PaymentStatusValue) || 'paid';
+
+    if (isSupabaseConfigured(env)) {
+      const finRes = await supabaseAdminFetch(env, 'rpc/finalize_order_refund_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_refund_id: reservedRefundId,
+          p_order_number: orderNumber,
+          p_status: gatewayOutcome,
+          p_gateway_refund_id: gatewayRefundId,
+          p_error_message: gatewayErrorMsg,
+          p_raw_meta: {
+            provider,
+            currency: orderCurrency,
+            finalizedAt,
+          },
+        }),
+      });
+      if (!finRes || !finRes.ok) {
+        return jsonError(
+          'Gateway step completed, but failed to finalize refund state in database. Run reconciliation immediately.',
+          503,
+          'REFUND_FINALIZE_FAILED',
+        );
+      }
+      const finRows = (await finRes.json().catch(() => [])) as Array<{
+        ok?: boolean;
+        status?: string;
+        cumulative_refunded_subunits?: number;
+        cumulative_refunded_inr?: number;
+        order_payment_status?: string;
+      }>;
+      const finRow = Array.isArray(finRows) ? finRows[0] : finRows;
+      if (finRow) {
+        cumulativeRefundedSubunits = Number(finRow.cumulative_refunded_subunits || 0);
+        cumulativeRefundedINR = Number(finRow.cumulative_refunded_inr || 0);
+        if (finRow.order_payment_status) {
+          nextPaymentStatus = finRow.order_payment_status as PaymentStatusValue;
+        }
+      }
+    } else {
+      await withKeyLock(`order_refund:${orderNumber}`, async () => {
+        const target = runtimeState.orderRefunds.find((r) => r.id === reservedRefundId);
+        if (target) {
+          target.status = gatewayOutcome;
+          target.gatewayRefundId = gatewayRefundId || target.gatewayRefundId;
+          target.errorMessage = gatewayOutcome === 'processed' ? null : gatewayErrorMsg;
+          target.updatedAt = finalizedAt;
+        }
+        const processedRows = runtimeState.orderRefunds.filter(
+          (r) => r.orderNumber === orderNumber && r.status === 'processed',
+        );
+        cumulativeRefundedSubunits = processedRows.reduce(
+          (sum, r) => sum + (Number(r.refundAmountSubunits) || 0),
+          0,
+        );
+        cumulativeRefundedINR = Math.min(
+          orderTotal,
+          Math.round(processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0)),
+        );
+        if (cumulativeRefundedSubunits <= 0) {
+          cumulativeRefundedINR = Math.round(legacyRefundedINR);
+          nextPaymentStatus = (existing.paymentStatus as PaymentStatusValue) || 'paid';
+        } else if (
+          cumulativeRefundedSubunits >= orderTotalSubunits ||
+          (orderTotal > 0 && cumulativeRefundedINR >= orderTotal)
+        ) {
+          nextPaymentStatus = 'refunded';
+        } else {
+          nextPaymentStatus = 'partially_refunded';
+        }
+      });
+    }
+
+    const finalizedRefundRecord: OrderRefundRecord = {
+      id: reservedRefundId,
       orderNumber,
       provider,
       gatewayRefundId,
       amountINR: requestedAmountINR,
       refundCurrency: orderCurrency,
       refundAmountSubunits: refundSubunits,
-      idempotencyKey: refundIdempotencyKey || null,
+      idempotencyKey: refundIdempotencyKey || stableIdempotencyKey,
       reason,
-      status: 'processed',
+      status: gatewayOutcome,
+      errorMessage: gatewayErrorMsg,
       actorUserId: guard.actor.id,
       createdAt: now,
+      updatedAt: finalizedAt,
     };
 
-    const isUuid =
-      typeof guard.actor.id === 'string' &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.actor.id);
-
-    if (isSupabaseConfigured(env)) {
-      const refRes = await supabaseAdminFetch(env, 'order_refunds', {
-        method: 'POST',
-        headers: { Prefer: 'return=minimal' },
-        body: JSON.stringify({
-          order_number: orderNumber,
-          provider,
-          gateway_refund_id: gatewayRefundId,
-          amount_inr: requestedAmountINR,
-          refund_currency: orderCurrency,
-          refund_amount_subunits: refundSubunits,
-          ...(refundIdempotencyKey ? { idempotency_key: refundIdempotencyKey } : {}),
-          reason,
-          status: 'processed',
-          ...(isUuid ? { actor_user_id: guard.actor.id } : {}),
-          created_at: now,
-        }),
+    if (gatewayOutcome !== 'processed') {
+      await recordOrderEvent(env, {
+        orderNumber,
+        eventType: gatewayOutcome === 'unknown' ? 'refund_outcome_unknown' : 'refund_failed',
+        title:
+          gatewayOutcome === 'unknown'
+            ? `Refund outcome unknown (${formatCurrencyMinorUnits(refundSubunits, orderCurrency)}) — held pending reconciliation`
+            : `Refund rejected by ${provider.toUpperCase()} (${formatCurrencyMinorUnits(refundSubunits, orderCurrency)})`,
+        details: {
+          refundId: reservedRefundId,
+          status: gatewayOutcome,
+          currency: orderCurrency,
+          amountSubunits: refundSubunits,
+          error: gatewayErrorMsg,
+        },
+        actorUserId: guard.actor.id,
+        actorRole: guard.actor.role,
       });
-      if (!refRes || !refRes.ok) {
-        return jsonError('Failed to persist refund record.', 503, 'REFUND_PERSISTENCE_FAILED');
-      }
-    }
-    runtimeState.orderRefunds.unshift(refundRecord);
 
+      await recordAuditLog(env, {
+        actorUserId: guard.actor.id,
+        actorRole: guard.actor.role,
+        action: gatewayOutcome === 'unknown' ? 'order_refund_unknown' : 'order_refund_failed',
+        entityType: 'payment',
+        entityId: orderNumber,
+        changes: {
+          refundId: reservedRefundId,
+          provider,
+          amountSubunits: refundSubunits,
+          currency: orderCurrency,
+          status: gatewayOutcome,
+        },
+      });
+
+      return jsonResponse(
+        {
+          error: gatewayErrorMsg || 'Refund request could not be completed.',
+          code: gatewayErrorCode,
+          refund: finalizedRefundRecord,
+          order: stripSensitiveOrderFields(existing),
+        },
+        502,
+      );
+    }
+
+    // Sync payload snapshot in orders table with processed totals
+    const isFullRefund = nextPaymentStatus === 'refunded';
     const updatedOrder: Record<string, unknown> = {
       ...existing,
       paymentStatus: nextPaymentStatus,
       refundedINR: cumulativeRefundedINR,
-      updatedAt: now,
+      refundedSubunits: cumulativeRefundedSubunits,
+      updatedAt: finalizedAt,
     };
     const updatedRes = await updateAuthoritativeOrder(env, updatedOrder);
     if (!updatedRes.ok) {
@@ -3083,23 +4006,30 @@ export async function handleOrderRoutes(
       },
     });
 
-    // CRITICAL: Do NOT automatically restock on refund unless return was explicitly inspected & approved as restockable
+    // CRITICAL: NEVER blindly restock inventory inside /refund — route explicit approval through idempotent return inspection!
     let restocked = false;
     if (
       parsed.data.returnApproved === true &&
-      String(parsed.data.returnCondition || 'restockable').toLowerCase() === 'restockable' &&
-      String(existing.fulfillmentStatus || '') !== 'cancelled'
+      String(existing.fulfillmentStatus || '') !== 'cancelled' &&
+      existing.returnRestockProcessed !== true
     ) {
-      const restockRes = await applyOrderStockDelta(
-        env,
-        existing.items,
-        1,
-        `Return inspected & approved during refund (${reason.slice(0, 80)})`,
+      const cond: 'restockable' | 'damaged' =
+        String(parsed.data.returnCondition || 'restockable').toLowerCase() === 'damaged'
+          ? 'damaged'
+          : 'restockable';
+      const returnRes = await executeIdempotentReturnInspection(env, {
         orderNumber,
-        { id: guard.actor.id, role: guard.actor.role },
-        'return_restocked',
-      );
-      restocked = restockRes.ok;
+        existing,
+        condition: cond,
+        reason: `Return inspected & approved during refund (${reason.slice(0, 80)})`,
+        actor: { id: guard.actor.id, role: guard.actor.role },
+      });
+      if (returnRes.ok) {
+        restocked = returnRes.restocked;
+        updatedOrder.returnRestockProcessed = returnRes.fullyProcessed;
+        updatedOrder.returnCondition = cond;
+        await updateAuthoritativeOrder(env, updatedOrder);
+      }
     }
 
     await recordOrderEvent(env, {
@@ -3111,6 +4041,7 @@ export async function handleOrderRoutes(
         amountSubunits: refundSubunits,
         currency: orderCurrency,
         cumulativeRefundedINR,
+        cumulativeRefundedSubunits,
         provider,
         gatewayRefundId,
         reason,
@@ -3133,6 +4064,7 @@ export async function handleOrderRoutes(
         amountSubunits: refundSubunits,
         currency: orderCurrency,
         cumulativeRefundedINR,
+        cumulativeRefundedSubunits,
         reason,
         restocked,
       },
@@ -3159,14 +4091,14 @@ export async function handleOrderRoutes(
 
     return jsonResponse({
       ok: true,
-      refund: refundRecord,
+      refund: finalizedRefundRecord,
       restocked,
       order: stripSensitiveOrderFields(updatedOrder),
     });
   }
 
   // 4f. Admin Return Inspection & Restock Approval (`inventory:write`)
-  //     Explicitly handles returned inventory (either restockable -> adds available, or damaged -> records damaged_qty only)
+  //     Supports whole-order and partial item-level inspection with strict double-restock prevention.
   if (
     pathname.startsWith('/api/admin/orders/') &&
     pathname.endsWith('/return-restock') &&
@@ -3185,10 +4117,14 @@ export async function handleOrderRoutes(
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }
 
-    const parsed = await parseJsonBody<{ condition?: unknown; reason?: unknown }>(request);
+    const parsed = await parseJsonBody<{
+      condition?: unknown;
+      reason?: unknown;
+      items?: unknown;
+    }>(request);
     if (!parsed.ok) return parsed.response;
 
-    const condition =
+    const condition: 'restockable' | 'damaged' =
       typeof parsed.data.condition === 'string' &&
       parsed.data.condition.trim().toLowerCase() === 'damaged'
         ? 'damaged'
@@ -3200,91 +4136,39 @@ export async function handleOrderRoutes(
         ? 'Returned goods inspected as damaged — not restocked'
         : 'Returned goods inspected and approved for restock';
 
+    const requestedItems = Array.isArray(parsed.data.items)
+      ? (parsed.data.items as Array<Record<string, unknown>>)
+      : undefined;
+
     const existing = await findOrderByNumber(env, orderNumber);
     if (!existing) {
       return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
     }
     if (existing.returnRestockProcessed === true) {
       return jsonError(
-        'Return restock has already been processed for this order.',
+        'Return restock has already been completed for this order.',
         409,
         'RETURN_ALREADY_PROCESSED',
       );
     }
 
-    const isUuid =
-      typeof guard.actor.id === 'string' &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(guard.actor.id);
+    const res = await executeIdempotentReturnInspection(env, {
+      orderNumber,
+      existing,
+      condition,
+      reason,
+      items: requestedItems,
+      actor: { id: guard.actor.id, role: guard.actor.role },
+    });
 
-    if (isSupabaseConfigured(env)) {
-      const rpcRes = await supabaseAdminFetch(env, 'rpc/approve_return_restock_atomic', {
-        method: 'POST',
-        body: JSON.stringify({
-          p_order_number: orderNumber,
-          p_condition: condition,
-          p_reason: reason,
-          p_actor_user_id: isUuid ? guard.actor.id : null,
-          p_actor_role: guard.actor.role,
-        }),
-      });
-      if (!rpcRes || !rpcRes.ok) {
-        const inspected = await inspectSupabaseError(
-          'approve_return_restock_atomic',
-          rpcRes,
-          'Return restock approval could not be completed.',
-        );
-        return jsonError(inspected.safeMessage, 503, 'RETURN_RESTOCK_FAILED');
-      }
-    } else if (condition === 'restockable') {
-      const deltaRes = await applyOrderStockDelta(
-        env,
-        existing.items,
-        1,
-        reason,
-        orderNumber,
-        { id: guard.actor.id, role: guard.actor.role },
-        'return_restocked',
-      );
-      if (!deltaRes.ok) {
-        return jsonError(deltaRes.error || 'Return restock failed.', 500, 'RETURN_RESTOCK_FAILED');
-      }
-    } else {
-      // Mark damaged return in local ledger without increasing available stock
-      const rawItems = Array.isArray(existing.items) ? existing.items : [];
-      for (const rawItem of rawItems) {
-        if (!rawItem || typeof rawItem !== 'object') continue;
-        const item = rawItem as Record<string, unknown>;
-        const productId = String(item.productId || '');
-        const variantId = item.variantId ? String(item.variantId).split('__')[0] : null;
-        const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
-        const stockKey = variantId && runtimeState.stockLedger.has(getStockKey(productId, variantId))
-          ? getStockKey(productId, variantId)
-          : productId;
-        const bucket = runtimeState.stockLedger.get(stockKey);
-        if (bucket) {
-          bucket.damaged += qty;
-          bucket.returned += qty;
-        }
-        await recordStockMovement(env, {
-          productId,
-          variantId,
-          sku: item.sku ? String(item.sku) : null,
-          delta: 0,
-          previousQty: bucket?.available ?? null,
-          newQty: bucket?.available ?? null,
-          movementType: 'damaged',
-          reason,
-          referenceId: orderNumber,
-          actorUserId: guard.actor.id,
-          actorRole: guard.actor.role,
-        });
-      }
+    if (!res.ok) {
+      return jsonError(res.error, res.status, res.code);
     }
 
     const updatedOrder: Record<string, unknown> = {
       ...existing,
       fulfillmentStatus: 'returned',
-      returnRestockProcessed: true,
+      returnRestockProcessed: res.fullyProcessed,
       returnCondition: condition,
       updatedAt: new Date().toISOString(),
     };
@@ -3293,11 +4177,17 @@ export async function handleOrderRoutes(
     await recordOrderEvent(env, {
       orderNumber,
       eventType: 'return_inspected',
-      title:
-        condition === 'restockable'
-          ? 'Return approved and inventory restocked'
-          : 'Return marked damaged — excluded from sellable inventory',
-      details: { condition, reason },
+      title: res.restocked
+        ? `Return approved: ${res.restockedUnits} unit(s) restocked${res.damagedUnits > 0 ? `, ${res.damagedUnits} damaged` : ''}`
+        : `Return marked damaged (${res.damagedUnits} unit(s)) — excluded from sellable inventory`,
+      details: {
+        condition,
+        reason,
+        restockedUnits: res.restockedUnits,
+        damagedUnits: res.damagedUnits,
+        remainingQty: res.remainingQty,
+        fullyProcessed: res.fullyProcessed,
+      },
       actorUserId: guard.actor.id,
       actorRole: guard.actor.role,
     });
@@ -3308,13 +4198,24 @@ export async function handleOrderRoutes(
       action: 'order_return_inspected',
       entityType: 'inventory',
       entityId: orderNumber,
-      changes: { condition, reason },
+      changes: {
+        condition,
+        reason,
+        restockedUnits: res.restockedUnits,
+        damagedUnits: res.damagedUnits,
+        remainingQty: res.remainingQty,
+        fullyProcessed: res.fullyProcessed,
+      },
     });
 
     return jsonResponse({
       ok: true,
       condition,
-      restocked: condition === 'restockable',
+      restocked: res.restocked,
+      restockedUnits: res.restockedUnits,
+      damagedUnits: res.damagedUnits,
+      remainingQty: res.remainingQty,
+      fullyProcessed: res.fullyProcessed,
       order: stripSensitiveOrderFields(updatedOrder),
     });
   }

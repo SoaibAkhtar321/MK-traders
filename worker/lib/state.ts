@@ -142,9 +142,38 @@ export interface OrderRefundRecord {
   refundAmountSubunits?: number;
   idempotencyKey?: string | null;
   reason: string;
-  status: 'pending' | 'processed' | 'failed';
+  status: 'pending' | 'processed' | 'failed' | 'unknown';
+  errorMessage?: string | null;
+  rawMeta?: Record<string, unknown>;
   actorUserId?: string | null;
   createdAt: string;
+  updatedAt?: string;
+}
+
+export interface LocalOrderReturnRestockItem {
+  productId: string;
+  variantId: string;
+  orderedQty: number;
+  restockedQty: number;
+  damagedQty: number;
+  lastCondition: 'restockable' | 'damaged' | null;
+}
+
+export interface LocalOrderReturnRestockRecord {
+  orderNumber: string;
+  items: LocalOrderReturnRestockItem[];
+  updatedAt: string;
+}
+
+export interface LocalPushDeliveryRecord {
+  id: string;
+  outboxId: string;
+  subscriptionId: string;
+  endpoint: string;
+  status: 'sent' | 'failed' | 'expired';
+  lastError: string | null;
+  sentAt: string | null;
+  updatedAt: string;
 }
 
 export interface LocalEmailOutboxRecord {
@@ -224,13 +253,16 @@ export interface WorkerRuntimeState {
   orderEvents: OrderTimelineEvent[];
   orderNotes: OrderInternalNote[];
   orderRefunds: OrderRefundRecord[];
+  returnRestocks: Map<string, LocalOrderReturnRestockRecord>;
   paymentDisputes: PaymentDisputeRecord[];
   paymentProofs: Map<string, { data: Uint8Array; contentType: string; filename: string; uploadedAt: string }>;
   emailOutbox: Map<string, LocalEmailOutboxRecord>;
   pushSubscriptions: LocalPushSubscriptionRecord[];
   pushOutbox: Map<string, LocalPushOutboxRecord>;
+  pushDeliveries: Map<string, LocalPushDeliveryRecord>;
   mediaMetadata: Record<string, unknown>[];
   roleAssignments: ManagedRoleAssignment[];
+  revokedAdminUserIds: Set<string>;
   auditLogs: AuditLogEntry[];
   processedWebhookIds: Set<string>;
   webhookEvents: Map<string, WebhookProcessingRecord>;
@@ -263,13 +295,16 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     orderEvents: [],
     orderNotes: [],
     orderRefunds: [],
+    returnRestocks: new Map<string, LocalOrderReturnRestockRecord>(),
     paymentDisputes: [],
     paymentProofs: new Map<string, { data: Uint8Array; contentType: string; filename: string; uploadedAt: string }>(),
     emailOutbox: new Map<string, LocalEmailOutboxRecord>(),
     pushSubscriptions: [],
     pushOutbox: new Map<string, LocalPushOutboxRecord>(),
+    pushDeliveries: new Map<string, LocalPushDeliveryRecord>(),
     mediaMetadata: [],
     roleAssignments: [],
+    revokedAdminUserIds: new Set<string>(),
     auditLogs: [],
     processedWebhookIds: new Set<string>(),
     webhookEvents: new Map<string, WebhookProcessingRecord>(),
@@ -341,6 +376,30 @@ function sanitizeAuditValue(value: unknown, depth = 0): unknown {
   return String(value).slice(0, 120);
 }
 
+function sanitizeWebhookPayload(value: unknown, depth = 0): unknown {
+  if (depth > 8) return '[truncated]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'boolean' || typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    return value.length > 1000 ? `${value.slice(0, 1000)}…` : value;
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 50).map((item) => sanitizeWebhookPayload(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_AUDIT_KEY_PATTERN.test(key)) {
+        out[key] = '[redacted]';
+      } else {
+        out[key] = sanitizeWebhookPayload(val, depth + 1);
+      }
+    }
+    return out;
+  }
+  return String(value).slice(0, 240);
+}
+
 export function isSupabaseConfigured(env: Env): boolean {
   return Boolean(env.SUPABASE_URL?.trim() && env.SUPABASE_SERVICE_ROLE_KEY?.trim());
 }
@@ -380,6 +439,10 @@ export type KnownDbErrorSentinel =
   | 'PRODUCT_NOT_FOUND'
   | 'ORDER_NOT_FOUND'
   | 'ORDER_NOT_FOUND_FOR_PAYMENT'
+  | 'RETURN_ALREADY_PROCESSED'
+  | 'RETURN_QTY_EXCEEDS_REMAINING'
+  | 'RETURN_ITEM_NOT_IN_ORDER'
+  | 'IDEMPOTENCY_CONFLICT'
   | 'DUPLICATE_KEY';
 
 export interface SanitizedSupabaseError {
@@ -427,6 +490,14 @@ export async function inspectSupabaseError(
     sentinel = 'PRODUCT_NOT_FOUND';
   } else if (combined.includes('ORDER_NOT_FOUND_FOR_PAYMENT')) {
     sentinel = 'ORDER_NOT_FOUND_FOR_PAYMENT';
+  } else if (combined.includes('RETURN_ALREADY_PROCESSED')) {
+    sentinel = 'RETURN_ALREADY_PROCESSED';
+  } else if (combined.includes('RETURN_QTY_EXCEEDS_REMAINING')) {
+    sentinel = 'RETURN_QTY_EXCEEDS_REMAINING';
+  } else if (combined.includes('RETURN_ITEM_NOT_IN_ORDER')) {
+    sentinel = 'RETURN_ITEM_NOT_IN_ORDER';
+  } else if (combined.includes('IDEMPOTENCY_CONFLICT')) {
+    sentinel = 'IDEMPOTENCY_CONFLICT';
   } else if (combined.includes('ORDER_NOT_FOUND')) {
     sentinel = 'ORDER_NOT_FOUND';
   } else if (pgCode === '23505' || combined.includes('DUPLICATE KEY')) {
@@ -544,7 +615,7 @@ export async function beginWebhookProcessing(
         p_provider: normalizedProvider,
         p_event_id: normalizedEventId,
         p_event_type: eventType || null,
-        p_payload: payload ? sanitizeAuditValue(payload) : null,
+        p_payload: payload ? sanitizeWebhookPayload(payload) : null,
       }),
     });
 
@@ -579,6 +650,10 @@ export async function beginWebhookProcessing(
         status: 'processing',
         attemptCount: 1,
         lastError: null,
+        nextRetryAt: null,
+        resolvedAt: null,
+        orderNumber: null,
+        payload: payload ? (sanitizeWebhookPayload(payload) as Record<string, unknown>) : null,
         startedAt: nowIso,
         processedAt: null,
         updatedAt: nowIso,
@@ -602,6 +677,10 @@ export async function beginWebhookProcessing(
       status: 'processing',
       attemptCount: nextAttempt,
       lastError: null,
+      nextRetryAt: null,
+      payload: payload
+        ? (sanitizeWebhookPayload(payload) as Record<string, unknown>)
+        : existing.payload,
       startedAt: nowIso,
       updatedAt: nowIso,
     });
@@ -640,7 +719,9 @@ export async function completeWebhookProcessing(
       ...existing,
       status: 'processed',
       lastError: null,
+      nextRetryAt: null,
       processedAt: nowIso,
+      resolvedAt: existing.resolvedAt || nowIso,
       updatedAt: nowIso,
     });
   }
@@ -681,6 +762,54 @@ export async function failWebhookProcessing(
       ...existing,
       status: 'failed',
       lastError: safeError,
+      processedAt: null,
+      updatedAt: nowIso,
+    });
+  }
+  return true;
+}
+
+/**
+ * Phase 2c: Defer webhook event as `unresolved` (NOT `processed`) when target order is not yet visible,
+ * scheduling future automatic reconciliation or gateway retry.
+ */
+export async function deferWebhookProcessing(
+  env: Env,
+  provider: string,
+  eventId: string,
+  errorMessage: string,
+  nextRetryAtIso: string = new Date(Date.now() + 5 * 60_000).toISOString(),
+  orderNumber?: string | null,
+): Promise<boolean> {
+  const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
+  const normalizedEventId = eventId.trim().slice(0, 200);
+  const memKey = `${normalizedProvider}:${normalizedEventId}`;
+  const nowIso = new Date().toISOString();
+  const safeError = String(errorMessage || 'Target order not yet available for webhook').slice(0, 1000);
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(env, 'rpc/defer_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: normalizedProvider,
+        p_event_id: normalizedEventId,
+        p_error: safeError,
+        p_next_retry_at: nextRetryAtIso,
+        p_order_number: orderNumber || null,
+      }),
+    });
+    if (!res || !res.ok) return false;
+  }
+
+  runtimeState.processedWebhookIds.delete(memKey);
+  const existing = runtimeState.webhookEvents.get(memKey);
+  if (existing) {
+    runtimeState.webhookEvents.set(memKey, {
+      ...existing,
+      status: 'unresolved',
+      lastError: safeError,
+      nextRetryAt: nextRetryAtIso,
+      orderNumber: orderNumber || existing.orderNumber || null,
       processedAt: null,
       updatedAt: nowIso,
     });
@@ -1082,7 +1211,16 @@ export async function getPendingPaymentSession(
   return mem;
 }
 
-export async function loadPersistedGatewayPrefs(env: Env): Promise<GatewayPrefs> {
+export function cloneGatewayPrefs(prefs: GatewayPrefs = runtimeState.gatewayPrefs): GatewayPrefs {
+  return {
+    preferredProvider: prefs.preferredProvider,
+    enabledMethods: { ...prefs.enabledMethods },
+  };
+}
+
+export async function loadPersistedGatewayPrefsWithStatus(
+  env: Env,
+): Promise<{ ok: boolean; prefs: GatewayPrefs; error?: string }> {
   if (isSupabaseConfigured(env)) {
     try {
       const res = await supabaseAdminFetch(
@@ -1090,34 +1228,59 @@ export async function loadPersistedGatewayPrefs(env: Env): Promise<GatewayPrefs>
         'business_settings?id=eq.default&select=gateway_prefs&limit=1',
         { method: 'GET' },
       );
-      if (res && res.ok) {
-        const rows = (await res.json()) as Array<{ gateway_prefs?: Record<string, unknown> }>;
-        const gp = rows[0]?.gateway_prefs;
-        if (gp && typeof gp === 'object') {
-          if (
-            typeof gp.preferredProvider === 'string' &&
-            ['auto', 'razorpay', 'paypal', 'stripe', 'cashfree'].includes(gp.preferredProvider)
-          ) {
-            runtimeState.gatewayPrefs.preferredProvider =
-              gp.preferredProvider as GatewayPrefs['preferredProvider'];
-          }
-          if (gp.enabledMethods && typeof gp.enabledMethods === 'object') {
-            const em = gp.enabledMethods as Record<string, unknown>;
-            for (const key of Object.keys(runtimeState.gatewayPrefs.enabledMethods) as Array<
-              keyof GatewayPrefs['enabledMethods']
-            >) {
-              if (typeof em[key] === 'boolean') {
-                runtimeState.gatewayPrefs.enabledMethods[key] = em[key] as boolean;
-              }
+      if (!res || !res.ok) {
+        const inspected = await inspectSupabaseError(
+          'load_gateway_prefs',
+          res,
+          'Could not read persisted payment gateway settings.',
+        );
+        return {
+          ok: false,
+          prefs: cloneGatewayPrefs(),
+          error: inspected.safeMessage,
+        };
+      }
+
+      const rows = (await res.json()) as Array<{ gateway_prefs?: Record<string, unknown> }>;
+      const gp = rows[0]?.gateway_prefs;
+      if (gp && typeof gp === 'object') {
+        const loaded = cloneGatewayPrefs();
+        if (
+          typeof gp.preferredProvider === 'string' &&
+          ['auto', 'razorpay', 'paypal', 'stripe', 'cashfree'].includes(gp.preferredProvider)
+        ) {
+          loaded.preferredProvider =
+            gp.preferredProvider as GatewayPrefs['preferredProvider'];
+        }
+        if (gp.enabledMethods && typeof gp.enabledMethods === 'object') {
+          const em = gp.enabledMethods as Record<string, unknown>;
+          for (const key of Object.keys(loaded.enabledMethods) as Array<
+            keyof GatewayPrefs['enabledMethods']
+          >) {
+            if (typeof em[key] === 'boolean') {
+              loaded.enabledMethods[key] = em[key] as boolean;
             }
           }
         }
+        runtimeState.gatewayPrefs = loaded;
+        return { ok: true, prefs: cloneGatewayPrefs(loaded) };
       }
+      return { ok: true, prefs: cloneGatewayPrefs() };
     } catch {
-      // Fall back cleanly to runtimeState.gatewayPrefs if DB read fails transiently
+      console.error('[supabase:load_gateway_prefs] unexpected error loading gateway preferences');
+      return {
+        ok: false,
+        prefs: cloneGatewayPrefs(),
+        error: 'Could not read persisted payment gateway settings.',
+      };
     }
   }
-  return runtimeState.gatewayPrefs;
+  return { ok: true, prefs: cloneGatewayPrefs() };
+}
+
+export async function loadPersistedGatewayPrefs(env: Env): Promise<GatewayPrefs> {
+  const result = await loadPersistedGatewayPrefsWithStatus(env);
+  return result.prefs;
 }
 
 export async function savePersistedGatewayPrefs(

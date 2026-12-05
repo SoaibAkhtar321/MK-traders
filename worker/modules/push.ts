@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomHex } from '../lib/crypto';
 import { isProductionEnv } from '../lib/env';
 import { jsonError, jsonResponse, parseJsonBody } from '../lib/http';
@@ -8,6 +9,7 @@ import {
   recordAuditLog,
   runtimeState,
   supabaseAdminFetch,
+  type LocalPushDeliveryRecord,
   type LocalPushOutboxRecord,
   type LocalPushSubscriptionRecord,
 } from '../lib/state';
@@ -55,8 +57,34 @@ export interface PushSubscriptionPublicItem {
   createdAt: string;
 }
 
+export interface PushExecutionContext {
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+
+const pushExecutionContext = new AsyncLocalStorage<PushExecutionContext>();
+
+export function runWithPushExecutionContext<T>(
+  ctx: PushExecutionContext | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!ctx?.waitUntil) {
+    return fn();
+  }
+  return pushExecutionContext.run(ctx, fn);
+}
+
+async function schedulePushWork(task: () => Promise<void>): Promise<void> {
+  const ctx = pushExecutionContext.getStore();
+  if (ctx?.waitUntil) {
+    ctx.waitUntil(task().catch(() => {}));
+    return;
+  }
+  await task();
+}
+
 const DEFAULT_MAX_ATTEMPTS = 5;
 const RETRY_BACKOFF_MINUTES = [2, 10, 30, 120, 360];
+const DELIVERY_BATCH_CONCURRENCY = 6;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function getPublicPushConfig(env: Env): {
@@ -159,7 +187,7 @@ function validateSubscribeBody(
   if (!isValidPushEndpointUrl(endpoint)) {
     return {
       ok: false,
-      error: 'A valid HTTPS browser push subscription endpoint is required.',
+      error: 'A valid HTTPS browser push subscription endpoint from a supported push service is required.',
       code: 'INVALID_PUSH_ENDPOINT',
     };
   }
@@ -180,10 +208,56 @@ function validateSubscribeBody(
   };
 }
 
+/**
+ * Revokes / deactivates all `admin`-scoped push subscriptions for a user after role revocation or demotion.
+ */
+export async function revokeAdminPushSubscriptionsForUser(
+  env: Env,
+  userId: string,
+  reason = 'Admin access revoked',
+): Promise<void> {
+  const trimmedId = userId.trim();
+  if (!trimmedId) return;
+  const nowIso = new Date().toISOString();
+
+  runtimeState.revokedAdminUserIds.add(trimmedId);
+  for (const sub of runtimeState.pushSubscriptions) {
+    if (sub.userId === trimmedId && sub.roleScope === 'admin') {
+      sub.isActive = false;
+      sub.lastError = reason.slice(0, 300);
+      sub.updatedAt = nowIso;
+    }
+  }
+
+  if (isSupabaseConfigured(env)) {
+    await supabaseAdminFetch(
+      env,
+      `push_subscriptions?user_id=eq.${encodeURIComponent(trimmedId)}&role_scope=eq.admin`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          is_active: false,
+          last_error: reason.slice(0, 300),
+          updated_at: nowIso,
+        }),
+      },
+    ).catch(() => null);
+  }
+}
+
 async function listSubscriptionsForScope(
   env: Env,
-  params: { userId?: string | null; roleScope: 'customer' | 'admin'; activeOnly?: boolean },
-): Promise<LocalPushSubscriptionRecord[]> {
+  params: {
+    userId?: string | null;
+    roleScope: 'customer' | 'admin';
+    activeOnly?: boolean;
+    revalidateAdminRoles?: boolean;
+  },
+): Promise<
+  | { ok: true; subscriptions: LocalPushSubscriptionRecord[] }
+  | { ok: false; error: string }
+> {
   if (isSupabaseConfigured(env)) {
     const filters = [`role_scope=eq.${params.roleScope}`];
     if (params.userId) {
@@ -197,19 +271,79 @@ async function listSubscriptionsForScope(
       `push_subscriptions?${filters.join('&')}&select=id,user_id,role_scope,endpoint,p256dh,auth,user_agent,device_label,is_active,last_success_at,last_error,failure_count,created_at,updated_at&order=created_at.desc&limit=50`,
       { method: 'GET' },
     );
-    if (res && res.ok) {
-      const rows = (await res.json()) as Record<string, unknown>[];
-      return rows.map(mapSupabaseSubscriptionRow);
+    if (!res || !res.ok) {
+      const errMsg = res
+        ? (await inspectSupabaseError('push_list_subscriptions', res, 'Failed to load push subscriptions.')).safeMessage
+        : 'Database unavailable while loading push subscriptions.';
+      return { ok: false, error: errMsg };
     }
-    return [];
+    const rows = (await res.json()) as Record<string, unknown>[];
+    let mapped = rows.map(mapSupabaseSubscriptionRow);
+
+    if (params.roleScope === 'admin' && params.revalidateAdminRoles !== false && mapped.length > 0) {
+      const uniqueUserIds = Array.from(new Set(mapped.map((s) => s.userId).filter(Boolean)));
+      if (uniqueUserIds.length > 0) {
+        const inList = uniqueUserIds.map((id) => encodeURIComponent(id)).join(',');
+        const rolesRes = await supabaseAdminFetch(
+          env,
+          `user_roles?user_id=in.(${inList})&role=in.(admin,super_admin)&select=user_id,role`,
+          { method: 'GET' },
+        );
+        if (!rolesRes || !rolesRes.ok) {
+          return { ok: false, error: 'Could not verify active admin roles for push recipients.' };
+        }
+        const roleRows = (await rolesRes.json()) as { user_id?: string; role?: string }[];
+        const activeAdminUserIds = new Set(
+          roleRows.map((r) => String(r.user_id || '')).filter(Boolean),
+        );
+        const staleAdminIds = uniqueUserIds.filter((id) => !activeAdminUserIds.has(id));
+        if (staleAdminIds.length > 0) {
+          const nowIso = new Date().toISOString();
+          await supabaseAdminFetch(
+            env,
+            `push_subscriptions?user_id=in.(${staleAdminIds.map((id) => encodeURIComponent(id)).join(',')})&role_scope=eq.admin`,
+            {
+              method: 'PATCH',
+              headers: { Prefer: 'return=minimal' },
+              body: JSON.stringify({
+                is_active: false,
+                last_error: 'Admin role no longer active',
+                updated_at: nowIso,
+              }),
+            },
+          ).catch(() => null);
+        }
+        mapped = mapped.filter((sub) => activeAdminUserIds.has(sub.userId));
+      }
+    }
+
+    return { ok: true, subscriptions: mapped };
   }
 
-  return runtimeState.pushSubscriptions.filter((sub) => {
-    if (sub.roleScope !== params.roleScope) return false;
-    if (params.userId && sub.userId !== params.userId) return false;
-    if (params.activeOnly && !sub.isActive) return false;
-    return true;
-  });
+  const nowIso = new Date().toISOString();
+  const filtered: LocalPushSubscriptionRecord[] = [];
+  for (const sub of runtimeState.pushSubscriptions) {
+    if (sub.roleScope !== params.roleScope) continue;
+    if (params.userId && sub.userId !== params.userId) continue;
+    if (params.activeOnly && !sub.isActive) continue;
+
+    if (params.roleScope === 'admin' && params.revalidateAdminRoles !== false) {
+      const isRevoked = runtimeState.revokedAdminUserIds.has(sub.userId);
+      const userRoles = runtimeState.roleAssignments.filter((r) => r.userId === sub.userId);
+      const demotedToCustomerOnly =
+        userRoles.length > 0 &&
+        !userRoles.some((r) => r.role === 'admin' || r.role === 'super_admin');
+      if (isRevoked || demotedToCustomerOnly) {
+        sub.isActive = false;
+        sub.lastError = 'Admin role no longer active';
+        sub.updatedAt = nowIso;
+        continue;
+      }
+    }
+
+    filtered.push(sub);
+  }
+  return { ok: true, subscriptions: filtered };
 }
 
 async function upsertSubscriptionForUser(
@@ -225,6 +359,9 @@ async function upsertSubscriptionForUser(
   },
 ): Promise<{ ok: true; subscription: PushSubscriptionPublicItem } | { ok: false; error: string }> {
   const nowIso = new Date().toISOString();
+  if (params.roleScope === 'admin') {
+    runtimeState.revokedAdminUserIds.delete(params.userId);
+  }
 
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(
@@ -354,7 +491,7 @@ async function removeExpiredSubscriptionById(env: Env, subscriptionId: string): 
       env,
       `push_subscriptions?id=eq.${encodeURIComponent(subscriptionId)}`,
       { method: 'DELETE', headers: { Prefer: 'return=minimal' } },
-    );
+    ).catch(() => null);
     return;
   }
   runtimeState.pushSubscriptions = runtimeState.pushSubscriptions.filter(
@@ -362,8 +499,7 @@ async function removeExpiredSubscriptionById(env: Env, subscriptionId: string): 
   );
 }
 
-async function markSubscriptionSuccess(env: Env, subscriptionId: string): Promise<void> {
-  const nowIso = new Date().toISOString();
+async function markSubscriptionSuccess(env: Env, subscriptionId: string, nowIso: string): Promise<void> {
   if (isSupabaseConfigured(env)) {
     await supabaseAdminFetch(
       env,
@@ -379,7 +515,7 @@ async function markSubscriptionSuccess(env: Env, subscriptionId: string): Promis
           updated_at: nowIso,
         }),
       },
-    );
+    ).catch(() => null);
     return;
   }
   const idx = runtimeState.pushSubscriptions.findIndex((s) => s.id === subscriptionId);
@@ -400,8 +536,8 @@ async function markSubscriptionFailure(
   sub: LocalPushSubscriptionRecord,
   errorMsg: string,
   deactivate: boolean,
+  nowIso: string,
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
   const nextFailures = sub.failureCount + 1;
   const shouldDeactivate = deactivate || nextFailures >= 8;
 
@@ -415,7 +551,7 @@ async function markSubscriptionFailure(
         failure_count: nextFailures,
         updated_at: nowIso,
       }),
-    });
+    }).catch(() => null);
     return;
   }
 
@@ -431,42 +567,234 @@ async function markSubscriptionFailure(
   }
 }
 
-async function deliverToSubscriptions(
+async function getDeliveredSubscriptionIdsForOutbox(
   env: Env,
-  subscriptions: LocalPushSubscriptionRecord[],
-  payload: WebPushPayload,
-): Promise<{
-  sentCount: number;
-  retryableFailureCount: number;
-  lastError: string | null;
-}> {
-  let sentCount = 0;
-  let retryableFailureCount = 0;
-  let lastError: string | null = null;
-
-  for (const sub of subscriptions) {
-    const res = await sendWebPushMessage(
-      env,
-      { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth },
-      payload,
-    );
-    if (res.ok) {
-      sentCount += 1;
-      await markSubscriptionSuccess(env, sub.id);
-    } else if (res.expired) {
-      await removeExpiredSubscriptionById(env, sub.id);
-      lastError = res.error || 'Expired push subscription removed';
-    } else if (res.retryable) {
-      retryableFailureCount += 1;
-      lastError = res.error || 'Transient push delivery failure';
-      await markSubscriptionFailure(env, sub, lastError, false);
-    } else {
-      lastError = res.error || 'Push service rejected message';
-      await markSubscriptionFailure(env, sub, lastError, true);
-    }
+  outboxId: string | null,
+): Promise<{ ok: true; ids: Set<string> } | { ok: false; ids: Set<string>; error: string }> {
+  const ids = new Set<string>();
+  if (!outboxId) {
+    return { ok: true, ids };
   }
 
-  return { sentCount, retryableFailureCount, lastError };
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      `push_notification_deliveries?outbox_id=eq.${encodeURIComponent(outboxId)}&status=eq.sent&select=subscription_id`,
+      { method: 'GET' },
+    );
+    if (!res || !res.ok) {
+      return {
+        ok: false,
+        ids,
+        error: 'Could not verify previously delivered push devices.',
+      };
+    }
+    const rows = (await res.json()) as { subscription_id?: string | null }[];
+    for (const row of rows) {
+      if (row.subscription_id) ids.add(row.subscription_id);
+    }
+    return { ok: true, ids };
+  }
+
+  for (const rec of runtimeState.pushDeliveries.values()) {
+    if (rec.outboxId === outboxId && rec.status === 'sent' && rec.subscriptionId) {
+      ids.add(rec.subscriptionId);
+    }
+  }
+  return { ok: true, ids };
+}
+
+async function recordDeviceDeliveryOutcome(
+  env: Env,
+  params: {
+    outboxId: string | null;
+    subscriptionId: string;
+    endpoint: string;
+    status: 'sent' | 'failed' | 'expired';
+    lastError: string | null;
+    sentAt: string | null;
+    nowIso: string;
+  },
+): Promise<void> {
+  if (!params.outboxId) return;
+
+  if (isSupabaseConfigured(env)) {
+    await supabaseAdminFetch(
+      env,
+      'push_notification_deliveries?on_conflict=outbox_id,subscription_id',
+      {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          outbox_id: params.outboxId,
+          subscription_id: params.subscriptionId,
+          endpoint: params.endpoint,
+          status: params.status,
+          last_error: params.lastError ? params.lastError.slice(0, 300) : null,
+          sent_at: params.sentAt,
+          updated_at: params.nowIso,
+        }),
+      },
+    ).catch(() => null);
+    return;
+  }
+
+  const key = `${params.outboxId}:${params.subscriptionId}`;
+  const existing = runtimeState.pushDeliveries.get(key);
+  const record: LocalPushDeliveryRecord = {
+    id: existing?.id || `pdel_${Date.now()}_${randomHex(3)}`,
+    outboxId: params.outboxId,
+    subscriptionId: params.subscriptionId,
+    endpoint: params.endpoint,
+    status: params.status,
+    lastError: params.lastError ? params.lastError.slice(0, 300) : null,
+    sentAt: params.sentAt,
+    updatedAt: params.nowIso,
+  };
+  runtimeState.pushDeliveries.set(key, record);
+}
+
+async function deliverToSubscriptions(
+  env: Env,
+  outboxId: string | null,
+  subscriptions: LocalPushSubscriptionRecord[],
+  payload: WebPushPayload,
+  nowIso: string,
+  previousDeliveredCount = 0,
+): Promise<{
+  sentThisPass: number;
+  alreadySentTotal: number;
+  cumulativeDelivered: number;
+  retryableFailureCount: number;
+  permanentFailureCount: number;
+  attemptedCount: number;
+  lastError: string | null;
+}> {
+  const deliveredLookup = await getDeliveredSubscriptionIdsForOutbox(env, outboxId);
+  if (!deliveredLookup.ok) {
+    return {
+      sentThisPass: 0,
+      alreadySentTotal: previousDeliveredCount,
+      cumulativeDelivered: previousDeliveredCount,
+      retryableFailureCount: subscriptions.length || 1,
+      permanentFailureCount: 0,
+      attemptedCount: 0,
+      lastError: deliveredLookup.error,
+    };
+  }
+
+  const alreadySentIds = deliveredLookup.ids;
+  const alreadySentTotal = Math.max(alreadySentIds.size, previousDeliveredCount);
+  const pendingSubs = subscriptions.filter((sub) => !alreadySentIds.has(sub.id));
+
+  let sentThisPass = 0;
+  let retryableFailureCount = 0;
+  let permanentFailureCount = 0;
+  let lastError: string | null = null;
+
+  for (let i = 0; i < pendingSubs.length; i += DELIVERY_BATCH_CONCURRENCY) {
+    const batch = pendingSubs.slice(i, i + DELIVERY_BATCH_CONCURRENCY);
+    await Promise.all(
+      batch.map(async (sub) => {
+        const res = await sendWebPushMessage(
+          env,
+          { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth },
+          payload,
+        );
+        if (res.ok) {
+          sentThisPass += 1;
+          await Promise.all([
+            markSubscriptionSuccess(env, sub.id, nowIso),
+            recordDeviceDeliveryOutcome(env, {
+              outboxId,
+              subscriptionId: sub.id,
+              endpoint: sub.endpoint,
+              status: 'sent',
+              lastError: null,
+              sentAt: nowIso,
+              nowIso,
+            }),
+          ]);
+        } else if (res.expired) {
+          permanentFailureCount += 1;
+          const err = res.error || 'Expired push subscription removed';
+          lastError = err;
+          await recordDeviceDeliveryOutcome(env, {
+            outboxId,
+            subscriptionId: sub.id,
+            endpoint: sub.endpoint,
+            status: 'expired',
+            lastError: err,
+            sentAt: null,
+            nowIso,
+          });
+          await removeExpiredSubscriptionById(env, sub.id);
+        } else if (res.retryable) {
+          retryableFailureCount += 1;
+          const err = res.error || 'Transient push delivery failure';
+          lastError = err;
+          await Promise.all([
+            markSubscriptionFailure(env, sub, err, false, nowIso),
+            recordDeviceDeliveryOutcome(env, {
+              outboxId,
+              subscriptionId: sub.id,
+              endpoint: sub.endpoint,
+              status: 'failed',
+              lastError: err,
+              sentAt: null,
+              nowIso,
+            }),
+          ]);
+        } else {
+          permanentFailureCount += 1;
+          const err = res.error || 'Push service rejected message';
+          lastError = err;
+          await Promise.all([
+            markSubscriptionFailure(env, sub, err, true, nowIso),
+            recordDeviceDeliveryOutcome(env, {
+              outboxId,
+              subscriptionId: sub.id,
+              endpoint: sub.endpoint,
+              status: 'failed',
+              lastError: err,
+              sentAt: null,
+              nowIso,
+            }),
+          ]);
+        }
+      }),
+    );
+  }
+
+  return {
+    sentThisPass,
+    alreadySentTotal,
+    cumulativeDelivered: alreadySentTotal + sentThisPass,
+    retryableFailureCount,
+    permanentFailureCount,
+    attemptedCount: pendingSubs.length,
+    lastError,
+  };
+}
+
+function resolveOutboxStatus(params: {
+  totalSubscriptions: number;
+  cumulativeDelivered: number;
+  retryableFailureCount: number;
+  permanentFailureCount: number;
+  exhausted: boolean;
+}): LocalPushOutboxRecord['status'] {
+  if (params.totalSubscriptions === 0) {
+    return params.cumulativeDelivered > 0 ? 'partial' : 'skipped';
+  }
+  if (params.retryableFailureCount > 0) {
+    if (!params.exhausted) return 'pending';
+    return params.cumulativeDelivered > 0 ? 'partial' : 'failed';
+  }
+  if (params.cumulativeDelivered > 0) {
+    return params.permanentFailureCount > 0 ? 'partial' : 'sent';
+  }
+  return 'failed';
 }
 
 async function enqueuePushNotification(
@@ -482,7 +810,7 @@ async function enqueuePushNotification(
     targetUrl: string;
     tag?: string;
   },
-): Promise<{ ok: boolean; duplicate?: boolean; skipped?: boolean; sentCount: number }> {
+): Promise<{ ok: boolean; duplicate?: boolean; skipped?: boolean; queued?: boolean; sentCount: number }> {
   if (!isVapidConfigured(env)) {
     return { ok: true, skipped: true, sentCount: 0 };
   }
@@ -491,15 +819,19 @@ async function enqueuePushNotification(
   }
 
   const nowIso = new Date().toISOString();
-  const subscriptions = await listSubscriptionsForScope(env, {
+  const subLookup = await listSubscriptionsForScope(env, {
     userId: params.audience === 'customer' ? params.targetUserId : null,
     roleScope: params.audience,
     activeOnly: true,
+    revalidateAdminRoles: true,
   });
 
-  if (subscriptions.length === 0) {
+  if (subLookup.ok && subLookup.subscriptions.length === 0) {
     return { ok: true, skipped: true, sentCount: 0 };
   }
+
+  const initialStatus: LocalPushOutboxRecord['status'] = subLookup.ok ? 'processing' : 'pending';
+  const retryAtIso = computeNextRetryIso(1);
 
   let outboxId: string | null = null;
   if (isSupabaseConfigured(env)) {
@@ -516,31 +848,32 @@ async function enqueuePushNotification(
         body: params.body.slice(0, 320),
         target_url: params.targetUrl.startsWith('/') ? params.targetUrl : '/',
         tag: params.tag || params.orderNumber || params.eventType,
-        status: 'processing',
+        status: initialStatus,
         attempt_count: 1,
         max_attempts: DEFAULT_MAX_ATTEMPTS,
-        next_retry_at: nowIso,
+        next_retry_at: retryAtIso,
+        last_error: subLookup.ok ? null : subLookup.error.slice(0, 300),
       }),
     });
 
     if (insertRes && insertRes.status === 409) {
       return { ok: true, duplicate: true, sentCount: 0 };
     }
-    if (insertRes && !insertRes.ok) {
-      const inspected = await inspectSupabaseError(
-        'push_outbox_insert',
-        insertRes,
-        'Failed to enqueue push notification.',
-      );
-      if (inspected.sentinel === 'DUPLICATE_KEY') {
-        return { ok: true, duplicate: true, sentCount: 0 };
+    if (!insertRes || !insertRes.ok) {
+      if (insertRes) {
+        const inspected = await inspectSupabaseError(
+          'push_outbox_insert',
+          insertRes,
+          'Failed to enqueue push notification.',
+        );
+        if (inspected.sentinel === 'DUPLICATE_KEY') {
+          return { ok: true, duplicate: true, sentCount: 0 };
+        }
       }
       return { ok: false, sentCount: 0 };
     }
-    if (insertRes && insertRes.ok) {
-      const rows = (await insertRes.json()) as { id?: string }[];
-      outboxId = rows[0]?.id || null;
-    }
+    const rows = (await insertRes.json()) as { id?: string }[];
+    outboxId = rows[0]?.id || null;
   } else {
     if (runtimeState.pushOutbox.has(params.eventKey)) {
       return { ok: true, duplicate: true, sentCount: 0 };
@@ -556,12 +889,12 @@ async function enqueuePushNotification(
       body: params.body.slice(0, 320),
       targetUrl: params.targetUrl.startsWith('/') ? params.targetUrl : '/',
       tag: params.tag || params.orderNumber || params.eventType,
-      status: 'processing',
+      status: initialStatus,
       attemptCount: 1,
       maxAttempts: DEFAULT_MAX_ATTEMPTS,
-      nextRetryAt: nowIso,
+      nextRetryAt: retryAtIso,
       deliveredCount: 0,
-      lastError: null,
+      lastError: subLookup.ok ? null : subLookup.error.slice(0, 300),
       sentAt: null,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -570,23 +903,35 @@ async function enqueuePushNotification(
     outboxId = localRow.id;
   }
 
-  const delivery = await deliverToSubscriptions(env, subscriptions, {
-    title: params.title,
-    body: params.body,
-    url: params.targetUrl,
-    tag: params.tag || params.orderNumber || params.eventType,
-    orderNumber: params.orderNumber || null,
-    eventType: params.eventType,
-  });
+  if (!subLookup.ok) {
+    return { ok: false, queued: true, sentCount: 0 };
+  }
 
-  const finalStatus: LocalPushOutboxRecord['status'] =
-    delivery.retryableFailureCount > 0
-      ? 'pending'
-      : delivery.sentCount > 0
-      ? 'sent'
-      : 'skipped';
-  const nextRetryAt = computeNextRetryIso(1);
   const doneIso = new Date().toISOString();
+  const delivery = await deliverToSubscriptions(
+    env,
+    outboxId,
+    subLookup.subscriptions,
+    {
+      title: params.title,
+      body: params.body,
+      url: params.targetUrl,
+      tag: params.tag || params.orderNumber || params.eventType,
+      orderNumber: params.orderNumber || null,
+      eventType: params.eventType,
+    },
+    doneIso,
+    0,
+  );
+
+  const finalStatus = resolveOutboxStatus({
+    totalSubscriptions: subLookup.subscriptions.length,
+    cumulativeDelivered: delivery.cumulativeDelivered,
+    retryableFailureCount: delivery.retryableFailureCount,
+    permanentFailureCount: delivery.permanentFailureCount,
+    exhausted: false,
+  });
+  const nextRetryAt = computeNextRetryIso(1);
 
   if (isSupabaseConfigured(env) && outboxId) {
     await supabaseAdminFetch(
@@ -597,10 +942,10 @@ async function enqueuePushNotification(
         headers: { Prefer: 'return=minimal' },
         body: JSON.stringify({
           status: finalStatus,
-          delivered_count: delivery.sentCount,
+          delivered_count: delivery.cumulativeDelivered,
           last_error: delivery.lastError,
           next_retry_at: finalStatus === 'pending' ? nextRetryAt : doneIso,
-          sent_at: finalStatus === 'sent' ? doneIso : null,
+          sent_at: finalStatus === 'sent' || finalStatus === 'partial' ? doneIso : null,
           updated_at: doneIso,
         }),
       },
@@ -609,15 +954,15 @@ async function enqueuePushNotification(
     const localRow = runtimeState.pushOutbox.get(params.eventKey);
     if (localRow) {
       localRow.status = finalStatus;
-      localRow.deliveredCount = delivery.sentCount;
+      localRow.deliveredCount = delivery.cumulativeDelivered;
       localRow.lastError = delivery.lastError;
       localRow.nextRetryAt = finalStatus === 'pending' ? nextRetryAt : doneIso;
-      localRow.sentAt = finalStatus === 'sent' ? doneIso : null;
+      localRow.sentAt = finalStatus === 'sent' || finalStatus === 'partial' ? doneIso : null;
       localRow.updatedAt = doneIso;
     }
   }
 
-  return { ok: true, sentCount: delivery.sentCount };
+  return { ok: true, sentCount: delivery.sentThisPass };
 }
 
 /**
@@ -639,6 +984,8 @@ export async function processPushOutbox(
   if (!isVapidConfigured(env)) {
     return summary;
   }
+
+  const nowIso = new Date(nowMs).toISOString();
 
   if (isSupabaseConfigured(env)) {
     const claimRes = await supabaseAdminFetch(env, 'rpc/claim_due_push_outbox', {
@@ -665,59 +1012,15 @@ export async function processPushOutbox(
 
     for (const row of rows) {
       summary.processed += 1;
-      const subs = await listSubscriptionsForScope(env, {
+      const exhausted = row.attempt_count >= row.max_attempts;
+      const subLookup = await listSubscriptionsForScope(env, {
         userId: row.audience === 'customer' ? row.target_user_id : null,
         roleScope: row.audience,
         activeOnly: true,
+        revalidateAdminRoles: true,
       });
 
-      if (subs.length === 0) {
-        summary.skipped += 1;
-        await supabaseAdminFetch(
-          env,
-          `push_notification_outbox?id=eq.${encodeURIComponent(row.id)}`,
-          {
-            method: 'PATCH',
-            headers: { Prefer: 'return=minimal' },
-            body: JSON.stringify({
-              status: 'skipped',
-              last_error: 'No active push subscriptions remain',
-              updated_at: new Date().toISOString(),
-            }),
-          },
-        );
-        continue;
-      }
-
-      const delivery = await deliverToSubscriptions(env, subs, {
-        title: row.title,
-        body: row.body,
-        url: row.target_url,
-        tag: row.tag || row.order_number || row.event_type,
-        orderNumber: row.order_number,
-        eventType: row.event_type,
-      });
-
-      if (delivery.retryableFailureCount === 0) {
-        if (delivery.sentCount > 0) summary.sent += 1;
-        else summary.skipped += 1;
-        await supabaseAdminFetch(
-          env,
-          `push_notification_outbox?id=eq.${encodeURIComponent(row.id)}`,
-          {
-            method: 'PATCH',
-            headers: { Prefer: 'return=minimal' },
-            body: JSON.stringify({
-              status: delivery.sentCount > 0 ? 'sent' : 'skipped',
-              delivered_count: delivery.sentCount,
-              last_error: delivery.lastError,
-              sent_at: delivery.sentCount > 0 ? new Date().toISOString() : null,
-              updated_at: new Date().toISOString(),
-            }),
-          },
-        );
-      } else {
-        const exhausted = row.attempt_count >= row.max_attempts;
+      if (!subLookup.ok) {
         if (exhausted) summary.failed += 1;
         else summary.retried += 1;
         await supabaseAdminFetch(
@@ -728,16 +1031,94 @@ export async function processPushOutbox(
             headers: { Prefer: 'return=minimal' },
             body: JSON.stringify({
               status: exhausted ? 'failed' : 'pending',
-              delivered_count: delivery.sentCount,
-              next_retry_at: exhausted
-                ? new Date().toISOString()
-                : computeNextRetryIso(row.attempt_count, nowMs),
-              last_error: delivery.lastError,
-              updated_at: new Date().toISOString(),
+              next_retry_at: exhausted ? nowIso : computeNextRetryIso(row.attempt_count, nowMs),
+              last_error: subLookup.error.slice(0, 300),
+              updated_at: nowIso,
             }),
           },
         );
+        continue;
       }
+
+      if (subLookup.subscriptions.length === 0) {
+        const sentLookup = await getDeliveredSubscriptionIdsForOutbox(env, row.id);
+        const alreadySentCount = sentLookup.ok ? sentLookup.ids.size : 0;
+        const noSubStatus: LocalPushOutboxRecord['status'] =
+          alreadySentCount > 0 ? 'partial' : 'skipped';
+        if (alreadySentCount > 0) summary.sent += 1;
+        else summary.skipped += 1;
+        await supabaseAdminFetch(
+          env,
+          `push_notification_outbox?id=eq.${encodeURIComponent(row.id)}`,
+          {
+            method: 'PATCH',
+            headers: { Prefer: 'return=minimal' },
+            body: JSON.stringify({
+              status: noSubStatus,
+              delivered_count: alreadySentCount,
+              last_error:
+                alreadySentCount > 0
+                  ? 'Remaining target devices became inactive'
+                  : 'No active push subscriptions remain',
+              updated_at: nowIso,
+            }),
+          },
+        );
+        continue;
+      }
+
+      const delivery = await deliverToSubscriptions(
+        env,
+        row.id,
+        subLookup.subscriptions,
+        {
+          title: row.title,
+          body: row.body,
+          url: row.target_url,
+          tag: row.tag || row.order_number || row.event_type,
+          orderNumber: row.order_number,
+          eventType: row.event_type,
+        },
+        nowIso,
+        0,
+      );
+
+      const finalStatus = resolveOutboxStatus({
+        totalSubscriptions: subLookup.subscriptions.length,
+        cumulativeDelivered: delivery.cumulativeDelivered,
+        retryableFailureCount: delivery.retryableFailureCount,
+        permanentFailureCount: delivery.permanentFailureCount,
+        exhausted,
+      });
+
+      if (finalStatus === 'pending') {
+        summary.retried += 1;
+      } else if (finalStatus === 'failed') {
+        summary.failed += 1;
+      } else if (finalStatus === 'sent' || finalStatus === 'partial') {
+        summary.sent += 1;
+      } else {
+        summary.skipped += 1;
+      }
+
+      await supabaseAdminFetch(
+        env,
+        `push_notification_outbox?id=eq.${encodeURIComponent(row.id)}`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify({
+            status: finalStatus,
+            delivered_count: delivery.cumulativeDelivered,
+            next_retry_at:
+              finalStatus === 'pending' ? computeNextRetryIso(row.attempt_count, nowMs) : nowIso,
+            last_error: delivery.lastError,
+            sent_at:
+              finalStatus === 'sent' || finalStatus === 'partial' ? nowIso : null,
+            updated_at: nowIso,
+          }),
+        },
+      );
     }
     return summary;
   }
@@ -751,49 +1132,80 @@ export async function processPushOutbox(
     summary.processed += 1;
     row.status = 'processing';
     row.attemptCount += 1;
-    row.updatedAt = new Date(nowMs).toISOString();
+    row.updatedAt = nowIso;
+    const exhausted = row.attemptCount >= row.maxAttempts;
 
-    const subs = await listSubscriptionsForScope(env, {
+    const subLookup = await listSubscriptionsForScope(env, {
       userId: row.audience === 'customer' ? row.targetUserId : null,
       roleScope: row.audience,
       activeOnly: true,
+      revalidateAdminRoles: true,
     });
-    if (subs.length === 0) {
-      row.status = 'skipped';
-      row.lastError = 'No active push subscriptions remain';
-      summary.skipped += 1;
+    if (!subLookup.ok) {
+      row.status = exhausted ? 'failed' : 'pending';
+      row.lastError = subLookup.error;
+      if (exhausted) summary.failed += 1;
+      else {
+        row.nextRetryAt = computeNextRetryIso(row.attemptCount, nowMs);
+        summary.retried += 1;
+      }
+      row.updatedAt = nowIso;
       continue;
     }
 
-    const delivery = await deliverToSubscriptions(env, subs, {
-      title: row.title,
-      body: row.body,
-      url: row.targetUrl,
-      tag: row.tag || row.orderNumber || row.eventType,
-      orderNumber: row.orderNumber,
-      eventType: row.eventType,
+    if (subLookup.subscriptions.length === 0) {
+      if (row.deliveredCount > 0) {
+        row.status = 'partial';
+        row.lastError = 'Remaining target devices became inactive';
+        summary.sent += 1;
+      } else {
+        row.status = 'skipped';
+        row.lastError = 'No active push subscriptions remain';
+        summary.skipped += 1;
+      }
+      row.updatedAt = nowIso;
+      continue;
+    }
+
+    const delivery = await deliverToSubscriptions(
+      env,
+      row.id,
+      subLookup.subscriptions,
+      {
+        title: row.title,
+        body: row.body,
+        url: row.targetUrl,
+        tag: row.tag || row.orderNumber || row.eventType,
+        orderNumber: row.orderNumber,
+        eventType: row.eventType,
+      },
+      nowIso,
+      row.deliveredCount,
+    );
+
+    const finalStatus = resolveOutboxStatus({
+      totalSubscriptions: subLookup.subscriptions.length,
+      cumulativeDelivered: delivery.cumulativeDelivered,
+      retryableFailureCount: delivery.retryableFailureCount,
+      permanentFailureCount: delivery.permanentFailureCount,
+      exhausted,
     });
 
-    if (delivery.retryableFailureCount === 0) {
-      row.status = delivery.sentCount > 0 ? 'sent' : 'skipped';
-      row.deliveredCount = delivery.sentCount;
-      row.lastError = delivery.lastError;
-      row.sentAt = delivery.sentCount > 0 ? new Date(nowMs).toISOString() : null;
-      if (delivery.sentCount > 0) summary.sent += 1;
-      else summary.skipped += 1;
+    row.status = finalStatus;
+    row.deliveredCount = delivery.cumulativeDelivered;
+    row.lastError = delivery.lastError;
+    if (finalStatus === 'pending') {
+      row.nextRetryAt = computeNextRetryIso(row.attemptCount, nowMs);
+      summary.retried += 1;
+    } else if (finalStatus === 'failed') {
+      summary.failed += 1;
+    } else if (finalStatus === 'sent' || finalStatus === 'partial') {
+      row.sentAt = row.sentAt || nowIso;
+      summary.sent += 1;
     } else {
-      const exhausted = row.attemptCount >= row.maxAttempts;
-      row.status = exhausted ? 'failed' : 'pending';
-      row.deliveredCount = delivery.sentCount;
-      row.lastError = delivery.lastError;
-      if (!exhausted) {
-        row.nextRetryAt = computeNextRetryIso(row.attemptCount, nowMs);
-        summary.retried += 1;
-      } else {
-        summary.failed += 1;
-      }
+      summary.skipped += 1;
     }
-    row.updatedAt = new Date(nowMs).toISOString();
+    row.updatedAt = nowIso;
   }
 
   return summary;
@@ -801,7 +1213,7 @@ export async function processPushOutbox(
 
 /**
  * Safe customer push dispatcher for authoritative order lifecycle events.
- * Never throws, never exposes PII or access tokens, and skips non-authenticated guest orders.
+ * Uses Cloudflare `waitUntil` when inside an HTTP request context; never throws or blocks responses.
  */
 export async function dispatchCustomerOrderPush(
   env: Env,
@@ -813,73 +1225,75 @@ export async function dispatchCustomerOrderPush(
     courierName?: string;
   },
 ): Promise<void> {
-  try {
-    const userId = typeof params.userId === 'string' ? params.userId.trim() : '';
-    const orderNumber = params.orderNumber.trim();
-    if (!userId || !orderNumber) return;
+  await schedulePushWork(async () => {
+    try {
+      const userId = typeof params.userId === 'string' ? params.userId.trim() : '';
+      const orderNumber = params.orderNumber.trim();
+      if (!userId || !orderNumber) return;
 
-    const courier =
-      typeof params.courierName === 'string' && params.courierName.trim()
-        ? params.courierName.trim().slice(0, 60)
-        : '';
+      const courier =
+        typeof params.courierName === 'string' && params.courierName.trim()
+          ? params.courierName.trim().slice(0, 60)
+          : '';
 
-    const copy: Record<CustomerOrderPushEvent, { title: string; body: string }> = {
-      order_placed: {
-        title: `Order ${orderNumber} Placed`,
-        body: 'We have received your MK Traders order. Open your account for full details.',
-      },
-      payment_confirmed: {
-        title: `Payment Confirmed (${orderNumber})`,
-        body: 'Your payment has been verified and your order is being prepared.',
-      },
-      order_processing: {
-        title: `Order ${orderNumber} In Preparation`,
-        body: 'Your MK Traders order is confirmed and being packed for dispatch.',
-      },
-      order_shipped: {
-        title: `Order ${orderNumber} Shipped`,
-        body: courier
-          ? `Your order has been dispatched via ${courier}. Open your account to track delivery.`
-          : 'Your order has been dispatched. Open your account to view shipping updates.',
-      },
-      order_delivered: {
-        title: `Order ${orderNumber} Delivered`,
-        body: 'Your MK Traders order has been marked delivered. Thank you for shopping with us.',
-      },
-      order_cancelled: {
-        title: `Order ${orderNumber} Cancelled`,
-        body: 'Your order has been cancelled. Open your account for updated details.',
-      },
-      refund_update: {
-        title: `Refund Update (${orderNumber})`,
-        body: 'A verified refund update has been recorded for your order.',
-      },
-    };
+      const copy: Record<CustomerOrderPushEvent, { title: string; body: string }> = {
+        order_placed: {
+          title: `Order ${orderNumber} Placed`,
+          body: 'We have received your MK Traders order. Open your account for full details.',
+        },
+        payment_confirmed: {
+          title: `Payment Confirmed (${orderNumber})`,
+          body: 'Your payment has been verified and your order is being prepared.',
+        },
+        order_processing: {
+          title: `Order ${orderNumber} In Preparation`,
+          body: 'Your MK Traders order is confirmed and being packed for dispatch.',
+        },
+        order_shipped: {
+          title: `Order ${orderNumber} Shipped`,
+          body: courier
+            ? `Your order has been dispatched via ${courier}. Open your account to track delivery.`
+            : 'Your order has been dispatched. Open your account to view shipping updates.',
+        },
+        order_delivered: {
+          title: `Order ${orderNumber} Delivered`,
+          body: 'Your MK Traders order has been marked delivered. Thank you for shopping with us.',
+        },
+        order_cancelled: {
+          title: `Order ${orderNumber} Cancelled`,
+          body: 'Your order has been cancelled. Open your account for updated details.',
+        },
+        refund_update: {
+          title: `Refund Update (${orderNumber})`,
+          body: 'A verified refund update has been recorded for your order.',
+        },
+      };
 
-    const msg = copy[params.event];
-    const eventKey = params.eventKeySuffix
-      ? `push:cust:${params.event}:${orderNumber}:${params.eventKeySuffix}`.slice(0, 180)
-      : `push:cust:${params.event}:${orderNumber}`.slice(0, 180);
+      const msg = copy[params.event];
+      const eventKey = params.eventKeySuffix
+        ? `push:cust:${params.event}:${orderNumber}:${params.eventKeySuffix}`.slice(0, 180)
+        : `push:cust:${params.event}:${orderNumber}`.slice(0, 180);
 
-    await enqueuePushNotification(env, {
-      eventKey,
-      audience: 'customer',
-      targetUserId: userId,
-      orderNumber,
-      eventType: params.event,
-      title: msg.title,
-      body: msg.body,
-      targetUrl: `/account?tab=orders&order=${encodeURIComponent(orderNumber)}`,
-      tag: `mkt-order-${orderNumber}`,
-    });
-  } catch {
-    // Non-blocking notification failure must never break order/payment state transitions
-  }
+      await enqueuePushNotification(env, {
+        eventKey,
+        audience: 'customer',
+        targetUserId: userId,
+        orderNumber,
+        eventType: params.event,
+        title: msg.title,
+        body: msg.body,
+        targetUrl: `/account?tab=orders&order=${encodeURIComponent(orderNumber)}`,
+        tag: `mkt-order-${orderNumber}`,
+      });
+    } catch {
+      // Non-blocking notification failure must never break order/payment state transitions
+    }
+  });
 }
 
 /**
  * Safe admin alert push dispatcher for authoritative order, bank-proof, dispute, and failure events.
- * Never throws and avoids exposing customer PII in notification payloads.
+ * Uses Cloudflare `waitUntil` when inside an HTTP request context; never throws or blocks responses.
  */
 export async function dispatchAdminAlertPush(
   env: Env,
@@ -891,57 +1305,59 @@ export async function dispatchAdminAlertPush(
     eventKeySuffix?: string;
   },
 ): Promise<void> {
-  try {
-    const orderNumber = params.orderNumber.trim();
-    if (!orderNumber) return;
-    const provider = (params.provider || params.paymentMethod || '').toUpperCase().slice(0, 24);
+  await schedulePushWork(async () => {
+    try {
+      const orderNumber = params.orderNumber.trim();
+      if (!orderNumber) return;
+      const provider = (params.provider || params.paymentMethod || '').toUpperCase().slice(0, 24);
 
-    let title = `Order Alert (${orderNumber})`;
-    let body = `Action or review requested for order ${orderNumber}.`;
-    let targetUrl = '/admin/orders';
+      let title = `Order Alert (${orderNumber})`;
+      let body = `Action or review requested for order ${orderNumber}.`;
+      let targetUrl = '/admin/orders';
 
-    if (params.event === 'admin_new_order') {
-      title = `New Order Placed (${orderNumber})`;
-      body = provider
-        ? `A new ${provider} order (${orderNumber}) is ready in the Admin Orders queue.`
-        : `A new order (${orderNumber}) has been placed.`;
-      targetUrl = '/admin/orders';
-    } else if (params.event === 'admin_bank_transfer_proof') {
-      title = `Bank Proof Uploaded (${orderNumber})`;
-      body = `Payment remittance proof was submitted for ${orderNumber} and awaits verification.`;
-      targetUrl = '/admin/orders';
-    } else if (params.event === 'admin_payment_dispute') {
-      title = `Payment Dispute Alert (${orderNumber})`;
-      body = provider
-        ? `A ${provider} payment dispute update was received for ${orderNumber}.`
-        : `A payment dispute update was received for ${orderNumber}.`;
-      targetUrl = '/admin/payments';
-    } else if (params.event === 'admin_payment_failure') {
-      title = `Payment Failure (${orderNumber})`;
-      body = provider
-        ? `${provider} reported a payment failure for order ${orderNumber}.`
-        : `A payment failure was recorded for order ${orderNumber}.`;
-      targetUrl = '/admin/payments';
+      if (params.event === 'admin_new_order') {
+        title = `New Order Placed (${orderNumber})`;
+        body = provider
+          ? `A new ${provider} order (${orderNumber}) is ready in the Admin Orders queue.`
+          : `A new order (${orderNumber}) has been placed.`;
+        targetUrl = '/admin/orders';
+      } else if (params.event === 'admin_bank_transfer_proof') {
+        title = `Bank Proof Uploaded (${orderNumber})`;
+        body = `Payment remittance proof was submitted for ${orderNumber} and awaits verification.`;
+        targetUrl = '/admin/orders';
+      } else if (params.event === 'admin_payment_dispute') {
+        title = `Payment Dispute Alert (${orderNumber})`;
+        body = provider
+          ? `A ${provider} payment dispute update was received for ${orderNumber}.`
+          : `A payment dispute update was received for ${orderNumber}.`;
+        targetUrl = '/admin/payments';
+      } else if (params.event === 'admin_payment_failure') {
+        title = `Payment Failure (${orderNumber})`;
+        body = provider
+          ? `${provider} reported a payment failure for order ${orderNumber}.`
+          : `A payment failure was recorded for order ${orderNumber}.`;
+        targetUrl = '/admin/payments';
+      }
+
+      const eventKey = params.eventKeySuffix
+        ? `push:admin:${params.event}:${orderNumber}:${params.eventKeySuffix}`.slice(0, 180)
+        : `push:admin:${params.event}:${orderNumber}`.slice(0, 180);
+
+      await enqueuePushNotification(env, {
+        eventKey,
+        audience: 'admin',
+        targetUserId: null,
+        orderNumber,
+        eventType: params.event,
+        title,
+        body,
+        targetUrl,
+        tag: `mkt-admin-${params.event}-${orderNumber}`,
+      });
+    } catch {
+      // Non-blocking notification failure must never break payment/webhook transactions
     }
-
-    const eventKey = params.eventKeySuffix
-      ? `push:admin:${params.event}:${orderNumber}:${params.eventKeySuffix}`.slice(0, 180)
-      : `push:admin:${params.event}:${orderNumber}`.slice(0, 180);
-
-    await enqueuePushNotification(env, {
-      eventKey,
-      audience: 'admin',
-      targetUserId: null,
-      orderNumber,
-      eventType: params.event,
-      title,
-      body,
-      targetUrl,
-      tag: `mkt-admin-${params.event}-${orderNumber}`,
-    });
-  } catch {
-    // Non-blocking notification failure must never break payment/webhook transactions
-  }
+  });
 }
 
 export async function handlePushRoutes(
@@ -959,15 +1375,18 @@ export async function handlePushRoutes(
     const auth = await requireCustomer(request, env);
     if (!auth.authorized) return auth.response;
 
-    const subs = await listSubscriptionsForScope(env, {
+    const subLookup = await listSubscriptionsForScope(env, {
       userId: auth.user.id,
       roleScope: 'customer',
       activeOnly: false,
     });
+    if (!subLookup.ok) {
+      return jsonError(subLookup.error, 503, 'PUSH_SUBSCRIPTIONS_UNAVAILABLE');
+    }
     return jsonResponse({
       ok: true,
       enabled: isVapidConfigured(env),
-      subscriptions: subs.map(toPublicSubscription),
+      subscriptions: subLookup.subscriptions.map(toPublicSubscription),
     });
   }
 
@@ -1067,15 +1486,19 @@ export async function handlePushRoutes(
     const guard = await requireAdmin(request, env, 'dashboard:read');
     if (!guard.authorized) return guard.response;
 
-    const subs = await listSubscriptionsForScope(env, {
+    const subLookup = await listSubscriptionsForScope(env, {
       userId: guard.actor.id,
       roleScope: 'admin',
       activeOnly: false,
+      revalidateAdminRoles: false,
     });
+    if (!subLookup.ok) {
+      return jsonError(subLookup.error, 503, 'PUSH_SUBSCRIPTIONS_UNAVAILABLE');
+    }
     return jsonResponse({
       ok: true,
       enabled: isVapidConfigured(env),
-      subscriptions: subs.map(toPublicSubscription),
+      subscriptions: subLookup.subscriptions.map(toPublicSubscription),
     });
   }
 

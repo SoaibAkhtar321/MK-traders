@@ -645,9 +645,24 @@ export interface OrderRefundRecord {
   refundAmountSubunits?: number;
   idempotencyKey?: string | null;
   reason: string;
-  status: 'pending' | 'processed' | 'failed';
+  status: 'pending' | 'processed' | 'failed' | 'unknown';
+  errorMessage?: string | null;
   actorUserId?: string | null;
   createdAt: string;
+  updatedAt?: string;
+}
+
+export interface OrderReturnRestockItem {
+  orderNumber: string;
+  productId: string;
+  variantId: string;
+  orderedQty: number;
+  restockedQty: number;
+  damagedQty: number;
+  lastCondition: 'restockable' | 'damaged' | null;
+  lastReason?: string | null;
+  actorUserId?: string | null;
+  updatedAt: string;
 }
 
 export interface PaymentDisputeRecord {
@@ -699,6 +714,8 @@ export interface PaymentReconcileResult {
   confirmedPaidCount: number;
   markedAbandonedCount: number;
   releasedReservationsCount: number;
+  reconciledRefundsCount?: number;
+  resolvedWebhooksCount?: number;
   errors: string[];
   ranAt: string;
 }

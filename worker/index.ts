@@ -19,7 +19,12 @@ import {
   reconcilePendingPayments,
 } from './modules/payments';
 import { handleProductRoutes } from './modules/products';
-import { handlePushRoutes, processPushOutbox } from './modules/push';
+import {
+  handlePushRoutes,
+  processPushOutbox,
+  runWithPushExecutionContext,
+  type PushExecutionContext,
+} from './modules/push';
 import { handleR2Routes } from './modules/r2';
 import { getShippingProviderStatus, handleShippingRoutes } from './modules/shipping';
 import { handleStorefrontRoutes } from './modules/storefront';
@@ -36,127 +41,133 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
  * - Guarantees unknown `/api/*` paths return JSON 404 (never falls back to HTML).
  */
 const workerHandler = {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const pathname = url.pathname;
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx?: PushExecutionContext,
+  ): Promise<Response> {
+    return runWithPushExecutionContext(ctx, async () => {
+      const url = new URL(request.url);
+      const pathname = url.pathname;
 
-    if (pathname === '/api' || pathname.startsWith('/api/')) {
-      const isAdminRoute = pathname === '/api/admin' || pathname.startsWith('/api/admin/');
-      const isWebhookRoute = pathname.startsWith('/api/payments/webhook/');
-      const originHeader = request.headers.get('origin')?.trim() || '';
-      const allowedOrigin = resolveAllowedCorsOrigin(request, env);
+      if (pathname === '/api' || pathname.startsWith('/api/')) {
+        const isAdminRoute = pathname === '/api/admin' || pathname.startsWith('/api/admin/');
+        const isWebhookRoute = pathname.startsWith('/api/payments/webhook/');
+        const originHeader = request.headers.get('origin')?.trim() || '';
+        const allowedOrigin = resolveAllowedCorsOrigin(request, env);
 
-      // Strict CORS preflight handling
-      if (request.method === 'OPTIONS') {
-        if (originHeader && !allowedOrigin) {
-          return jsonError('Cross-origin API access is not permitted.', 403, 'CORS_ORIGIN_DENIED');
-        }
-        const preflightHeaders: Record<string, string> = {
-          'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers':
-            'Authorization, Content-Type, Idempotency-Key, X-Order-Token',
-          'Access-Control-Max-Age': '600',
-          Vary: 'Origin',
-        };
-        if (allowedOrigin) {
-          preflightHeaders['Access-Control-Allow-Origin'] = allowedOrigin;
-          preflightHeaders['Access-Control-Allow-Credentials'] = 'true';
-        }
-        return new Response(null, { status: 204, headers: preflightHeaders });
-      }
-
-      // Reject disallowed browser cross-origin mutating calls (webhooks are server-to-server)
-      if (!isWebhookRoute && originHeader && !allowedOrigin && MUTATING_METHODS.has(request.method)) {
-        return jsonError('Cross-origin API request denied.', 403, 'CORS_ORIGIN_DENIED');
-      }
-
-      try {
-        if (pathname === '/api/health' && request.method === 'GET') {
-          const envReport = validateWorkerEnv(env);
-          const gateway = detectGatewayConfig(env);
-          const shipping = getShippingProviderStatus(env);
-
-          const healthResponse = jsonResponse(
-            {
-              status: envReport.ready ? 'ok' : 'degraded',
-              service: 'mk-traders-api',
-              runtime: 'cloudflare-workers',
-              environment: envReport.environment,
-              ready: envReport.ready,
-              timestamp: new Date().toISOString(),
-              missingRequiredCount: envReport.missingRequired.length,
-              missingRequired: envReport.missingRequired,
-              r2BindingConfigured: envReport.configured.r2Binding,
-              supabaseConfigured: envReport.configured.supabase,
-              sessionSecretConfigured: envReport.configured.sessionSecret,
-              turnstileConfigured: envReport.configured.turnstile,
-              adminMfaEnforced: envReport.configured.adminMfaEnforced,
-              emailConfigured: isEmailConfigured(env),
-              webPushConfigured: envReport.configured.webPush,
-              shippingProvider: shipping.activeProvider,
-              paymentMode: gateway.mode,
-              activePaymentProvider: gateway.activeProvider,
-            },
-            envReport.isProduction && !envReport.ready ? 503 : 200,
-          );
-          return applyStrictCorsHeaders(request, env, healthResponse, false);
-        }
-
-        const routeHandlers = [
-          handleAuthRoutes,
-          handleAnalyticsRoutes,
-          handleAdminRoutes,
-          handleCustomerRoutes,
-          handlePushRoutes,
-          handleStorefrontRoutes,
-          handleR2Routes,
-          handleProductRoutes,
-          handlePaymentRoutes,
-          handleOrderRoutes,
-          handleShippingRoutes,
-          handleEnquiryRoutes,
-        ];
-
-        for (const handler of routeHandlers) {
-          const response = await handler(request, env, pathname);
-          if (response) {
-            return applyStrictCorsHeaders(request, env, response, isAdminRoute);
+        // Strict CORS preflight handling
+        if (request.method === 'OPTIONS') {
+          if (originHeader && !allowedOrigin) {
+            return jsonError('Cross-origin API access is not permitted.', 403, 'CORS_ORIGIN_DENIED');
           }
+          const preflightHeaders: Record<string, string> = {
+            'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+            'Access-Control-Allow-Headers':
+              'Authorization, Content-Type, Idempotency-Key, X-Order-Token',
+            'Access-Control-Max-Age': '600',
+            Vary: 'Origin',
+          };
+          if (allowedOrigin) {
+            preflightHeaders['Access-Control-Allow-Origin'] = allowedOrigin;
+            preflightHeaders['Access-Control-Allow-Credentials'] = 'true';
+          }
+          return new Response(null, { status: 204, headers: preflightHeaders });
         }
 
-        return applyStrictCorsHeaders(
-          request,
-          env,
-          jsonError('API endpoint not found.', 404, 'API_NOT_FOUND'),
-          isAdminRoute,
-        );
-      } catch (err) {
-        if (err instanceof MissingSigningSecretError) {
+        // Reject disallowed browser cross-origin mutating calls (webhooks are server-to-server)
+        if (!isWebhookRoute && originHeader && !allowedOrigin && MUTATING_METHODS.has(request.method)) {
+          return jsonError('Cross-origin API request denied.', 403, 'CORS_ORIGIN_DENIED');
+        }
+
+        try {
+          if (pathname === '/api/health' && request.method === 'GET') {
+            const envReport = validateWorkerEnv(env);
+            const gateway = detectGatewayConfig(env);
+            const shipping = getShippingProviderStatus(env);
+
+            const healthResponse = jsonResponse(
+              {
+                status: envReport.ready ? 'ok' : 'degraded',
+                service: 'mk-traders-api',
+                runtime: 'cloudflare-workers',
+                environment: envReport.environment,
+                ready: envReport.ready,
+                timestamp: new Date().toISOString(),
+                missingRequiredCount: envReport.missingRequired.length,
+                missingRequired: envReport.missingRequired,
+                r2BindingConfigured: envReport.configured.r2Binding,
+                supabaseConfigured: envReport.configured.supabase,
+                sessionSecretConfigured: envReport.configured.sessionSecret,
+                turnstileConfigured: envReport.configured.turnstile,
+                adminMfaEnforced: envReport.configured.adminMfaEnforced,
+                emailConfigured: isEmailConfigured(env),
+                webPushConfigured: envReport.configured.webPush,
+                shippingProvider: shipping.activeProvider,
+                paymentMode: gateway.mode,
+                activePaymentProvider: gateway.activeProvider,
+              },
+              envReport.isProduction && !envReport.ready ? 503 : 200,
+            );
+            return applyStrictCorsHeaders(request, env, healthResponse, false);
+          }
+
+          const routeHandlers = [
+            handleAuthRoutes,
+            handleAnalyticsRoutes,
+            handleAdminRoutes,
+            handleCustomerRoutes,
+            handlePushRoutes,
+            handleStorefrontRoutes,
+            handleR2Routes,
+            handleProductRoutes,
+            handlePaymentRoutes,
+            handleOrderRoutes,
+            handleShippingRoutes,
+            handleEnquiryRoutes,
+          ];
+
+          for (const handler of routeHandlers) {
+            const response = await handler(request, env, pathname);
+            if (response) {
+              return applyStrictCorsHeaders(request, env, response, isAdminRoute);
+            }
+          }
+
           return applyStrictCorsHeaders(
             request,
             env,
-            jsonError(
-              'Service temporarily unavailable due to missing server security configuration.',
-              503,
-              'SERVICE_CONFIG_ERROR',
-            ),
+            jsonError('API endpoint not found.', 404, 'API_NOT_FOUND'),
+            isAdminRoute,
+          );
+        } catch (err) {
+          if (err instanceof MissingSigningSecretError) {
+            return applyStrictCorsHeaders(
+              request,
+              env,
+              jsonError(
+                'Service temporarily unavailable due to missing server security configuration.',
+                503,
+                'SERVICE_CONFIG_ERROR',
+              ),
+              isAdminRoute,
+            );
+          }
+          return applyStrictCorsHeaders(
+            request,
+            env,
+            jsonError('An internal server error occurred.', 500, 'INTERNAL_ERROR'),
             isAdminRoute,
           );
         }
-        return applyStrictCorsHeaders(
-          request,
-          env,
-          jsonError('An internal server error occurred.', 500, 'INTERNAL_ERROR'),
-          isAdminRoute,
-        );
       }
-    }
 
-    if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
-    }
+      if (env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
 
-    return jsonError('Static assets binding is not available.', 503, 'ASSETS_UNAVAILABLE');
+      return jsonError('Static assets binding is not available.', 503, 'ASSETS_UNAVAILABLE');
+    });
   },
 
   async scheduled(

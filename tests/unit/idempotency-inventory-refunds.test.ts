@@ -511,6 +511,20 @@ describe('payment refunds, two-phase webhook retries, out-of-order events, and l
     let rzpShouldFail = false;
     let rzpRefundSeq = 0;
     let adjustInventoryCalls = 0;
+    let refundSeq = 0;
+    const dbRefunds: Array<{
+      id: string;
+      order_number: string;
+      provider: string;
+      gateway_refund_id: string | null;
+      amount_inr: number;
+      refund_currency: string;
+      refund_amount_subunits: number;
+      idempotency_key: string;
+      reason: string;
+      status: string;
+      error_message: string | null;
+    }> = [];
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
@@ -560,11 +574,114 @@ describe('payment refunds, two-phase webhook retries, out-of-order events, and l
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (url.includes('/rest/v1/order_refunds')) {
+        return new Response(JSON.stringify(dbRefunds), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/rest/v1/rpc/reserve_order_refund_atomic')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        const dup = dbRefunds.find(
+          (r) => r.order_number === body.p_order_number && r.idempotency_key === body.p_idempotency_key,
+        );
+        if (dup) {
+          return new Response(
+            JSON.stringify([
+              {
+                ok: true,
+                was_duplicate: true,
+                refund_id: dup.id,
+                status: dup.status,
+                gateway_refund_id: dup.gateway_refund_id,
+                refund_currency: dup.refund_currency,
+                refund_amount_subunits: dup.refund_amount_subunits,
+                amount_inr: dup.amount_inr,
+                order_payment_status: storedOrder.paymentStatus,
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        const reservedSubunits = dbRefunds
+          .filter((r) => r.status === 'processed' || r.status === 'pending' || r.status === 'unknown')
+          .reduce((s, r) => s + r.refund_amount_subunits, 0);
+        const reqSubunits = Number(body.p_refund_amount_subunits || 0);
+        if (reservedSubunits + reqSubunits > Number(storedOrder.totalINR) * 100) {
+          return new Response(JSON.stringify([{ ok: false, code: 'EXCEEDS_REFUNDABLE_BALANCE' }]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        refundSeq += 1;
+        const row = {
+          id: `00000000-0000-0000-0000-${String(refundSeq).padStart(12, '0')}`,
+          order_number: String(body.p_order_number),
+          provider: String(body.p_provider),
+          gateway_refund_id: null,
+          amount_inr: Number(body.p_amount_inr),
+          refund_currency: String(body.p_refund_currency),
+          refund_amount_subunits: reqSubunits,
+          idempotency_key: String(body.p_idempotency_key),
+          reason: String(body.p_reason || ''),
+          status: 'pending',
+          error_message: null,
+        };
+        dbRefunds.push(row);
+        return new Response(
+          JSON.stringify([
+            {
+              ok: true,
+              was_duplicate: false,
+              refund_id: row.id,
+              status: 'pending',
+              refund_currency: row.refund_currency,
+              refund_amount_subunits: row.refund_amount_subunits,
+              amount_inr: row.amount_inr,
+              order_payment_status: storedOrder.paymentStatus,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/v1/rpc/finalize_order_refund_atomic')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        const target = dbRefunds.find((r) => r.id === body.p_refund_id);
+        if (target) {
+          target.status = String(body.p_status);
+          target.gateway_refund_id = (body.p_gateway_refund_id as string | null) ?? target.gateway_refund_id;
+          target.error_message = (body.p_error_message as string | null) ?? null;
+        }
+        const processed = dbRefunds.filter((r) => r.status === 'processed');
+        const cumSubunits = processed.reduce((s, r) => s + r.refund_amount_subunits, 0);
+        const cumINR = processed.reduce((s, r) => s + r.amount_inr, 0);
+        const nextStatus =
+          cumINR >= Number(storedOrder.totalINR)
+            ? 'refunded'
+            : cumINR > 0
+              ? 'partially_refunded'
+              : 'paid';
+        storedOrder.paymentStatus = nextStatus;
+        storedOrder.refundedINR = cumINR;
+        return new Response(
+          JSON.stringify([
+            {
+              ok: true,
+              status: target?.status,
+              cumulative_refunded_subunits: cumSubunits,
+              cumulative_refunded_inr: cumINR,
+              order_payment_status: nextStatus,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       if (url.includes('https://api.razorpay.com/v1/payments/pay_rzp_ref_1/refund')) {
         if (rzpShouldFail) {
-          return new Response(JSON.stringify({ error: { description: 'Gateway bank timeout' } }), {
-            status: 502,
-          });
+          return new Response(
+            JSON.stringify({ error: { code: 'BAD_REQUEST_ERROR', description: 'Gateway bank rejected refund' } }),
+            { status: 400 },
+          );
         }
         rzpRefundSeq += 1;
         return new Response(JSON.stringify({ id: `rfnd_live_${rzpRefundSeq}` }), { status: 200 });

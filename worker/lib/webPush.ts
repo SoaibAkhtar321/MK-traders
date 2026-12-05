@@ -114,8 +114,33 @@ export function isVapidConfigured(env: Env): boolean {
   );
 }
 
+const ALLOWED_EXACT_PUSH_HOSTS = new Set<string>([
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'updates.push.services.mozilla.com',
+  'updates-autopush.stage.mozaws.net',
+  'updates-autopush.dev.mozaws.net',
+  'notify.windows.com',
+  'push.samsungosp.com',
+]);
+
+const ALLOWED_PUSH_HOST_SUFFIXES = [
+  '.fcm.googleapis.com',
+  '.notify.windows.com',
+  '.push.apple.com',
+  '.push.samsungosp.com',
+] as const;
+
+export function isAllowedWebPushHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  if (!host) return false;
+  if (ALLOWED_EXACT_PUSH_HOSTS.has(host)) return true;
+  return ALLOWED_PUSH_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+}
+
 /**
- * Validates that a browser push endpoint is a public HTTPS URL (prevents SSRF against internal IPs/hosts).
+ * Validates that a browser push endpoint is a public HTTPS URL on standard port 443
+ * belonging to an official Web Push service vendor (mitigates SSRF against internal/arbitrary hosts).
  */
 export function isValidPushEndpointUrl(raw: string): boolean {
   if (!raw || typeof raw !== 'string') return false;
@@ -128,6 +153,7 @@ export function isValidPushEndpointUrl(raw: string): boolean {
     return false;
   }
   if (parsed.protocol !== 'https:') return false;
+  if (parsed.port && parsed.port !== '443') return false;
   if (parsed.username || parsed.password) return false;
   const host = parsed.hostname.toLowerCase();
   if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
@@ -140,7 +166,8 @@ export function isValidPushEndpointUrl(raw: string): boolean {
   if (host.startsWith('[') || host.includes(':')) {
     return false;
   }
-  return host.includes('.');
+  if (!host.includes('.')) return false;
+  return isAllowedWebPushHost(host);
 }
 
 export function validatePushSubscriptionKeys(p256dh: string, auth: string): boolean {

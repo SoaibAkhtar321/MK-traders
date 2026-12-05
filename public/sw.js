@@ -73,7 +73,10 @@ self.addEventListener('notificationclick', (event) => {
       for (const client of windowClients) {
         if (client.url.startsWith(self.location.origin) && 'focus' in client) {
           if ('navigate' in client) {
-            return client.navigate(destinationUrl).then(() => client.focus());
+            return client
+              .navigate(destinationUrl)
+              .then((navigatedClient) => (navigatedClient || client).focus())
+              .catch(() => (self.clients.openWindow ? self.clients.openWindow(destinationUrl) : undefined));
           }
           return client.focus();
         }

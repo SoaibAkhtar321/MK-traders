@@ -131,9 +131,13 @@ export interface WebhookProcessingRecord {
   provider: string;
   eventId: string;
   eventType: string | null;
-  status: 'processing' | 'processed' | 'failed';
+  status: 'processing' | 'processed' | 'failed' | 'unresolved';
   attemptCount: number;
   lastError: string | null;
+  nextRetryAt?: string | null;
+  resolvedAt?: string | null;
+  orderNumber?: string | null;
+  payload?: Record<string, unknown> | null;
   startedAt: string;
   processedAt: string | null;
   updatedAt: string;

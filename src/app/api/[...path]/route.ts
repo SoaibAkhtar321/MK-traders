@@ -9,13 +9,21 @@ import {
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-async function resolveCloudflareEnv(): Promise<CloudflareEnvRecord | undefined> {
+async function resolveCloudflareContext(): Promise<{
+  env: CloudflareEnvRecord | undefined;
+  ctx: { waitUntil?: (promise: Promise<unknown>) => void } | undefined;
+}> {
   try {
     const context = await getCloudflareContext({ async: true });
-    return (context?.env as CloudflareEnvRecord | undefined) ?? undefined;
+    return {
+      env: (context?.env as CloudflareEnvRecord | undefined) ?? undefined,
+      ctx:
+        (context?.ctx as { waitUntil?: (promise: Promise<unknown>) => void } | undefined) ??
+        undefined,
+    };
   } catch {
     // Outside OpenNext Cloudflare Worker runtime (e.g. `next dev`, Node tests)
-    return undefined;
+    return { env: undefined, ctx: undefined };
   }
 }
 
@@ -23,10 +31,10 @@ async function resolveCloudflareEnv(): Promise<CloudflareEnvRecord | undefined> 
  * Single-source-of-truth API Bridge for MK Traders.
  *
  * 1. If `API_WORKER_URL` is configured (http/https origin), proxies safely to the dedicated API service.
- * 2. Otherwise invokes `worker/index.ts` directly with Cloudflare bindings (`MEDIA_BUCKET`, `ASSETS`, secrets).
+ * 2. Otherwise invokes `worker/index.ts` directly with Cloudflare bindings (`MEDIA_BUCKET`, `ASSETS`, secrets, `ctx.waitUntil`).
  */
 async function proxyToApiWorker(request: Request): Promise<Response> {
-  const cfEnv = await resolveCloudflareEnv();
+  const { env: cfEnv, ctx: cfCtx } = await resolveCloudflareContext();
 
   // Mode 1: Explicit external API Worker URL (strictly validated http/https origin)
   const configuredApiUrl = (
@@ -52,7 +60,7 @@ async function proxyToApiWorker(request: Request): Promise<Response> {
 
   // Mode 2: Direct in-process invocation of `worker/index.ts` with Cloudflare R2 & env bindings
   const workerEnv = buildWorkerEnv(cfEnv);
-  return workerHandler.fetch(request, workerEnv);
+  return workerHandler.fetch(request, workerEnv, cfCtx);
 }
 
 export async function GET(request: Request): Promise<Response> {

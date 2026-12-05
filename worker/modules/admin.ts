@@ -24,6 +24,7 @@ import {
 import type { Env } from '../types';
 import { requireAdmin } from './auth';
 import { sendLowStockAdminNotification } from './notifications';
+import { revokeAdminPushSubscriptionsForUser } from './push';
 
 const ALLOWED_CATEGORY_SLUGS = new Set([
   'rice',
@@ -1857,6 +1858,15 @@ export async function handleAdminRoutes(
       createdAt: new Date().toISOString(),
     };
 
+    if (role === 'customer') {
+      runtimeState.roleAssignments = runtimeState.roleAssignments.filter(
+        (r) => !(r.userId === targetUserId && (r.role === 'admin' || r.role === 'super_admin')),
+      );
+      await revokeAdminPushSubscriptionsForUser(env, targetUserId, 'Role changed to customer');
+    } else {
+      runtimeState.revokedAdminUserIds.delete(targetUserId);
+    }
+
     const existingIdx = runtimeState.roleAssignments.findIndex(
       (r) => r.userId === targetUserId && r.role === role,
     );
@@ -1902,6 +1912,7 @@ export async function handleAdminRoutes(
       );
     }
 
+    let hasRemainingElevatedRole = false;
     if (isSupabaseConfigured(env)) {
       const delRes = await supabaseAdminFetch(
         env,
@@ -1915,11 +1926,33 @@ export async function handleAdminRoutes(
           'ROLE_REVOKE_REJECTED',
         );
       }
+      const remRes = await supabaseAdminFetch(
+        env,
+        `user_roles?user_id=eq.${encodeURIComponent(targetUserId)}&role=in.(admin,super_admin)&select=role&limit=1`,
+        { method: 'GET' },
+      );
+      if (remRes && remRes.ok) {
+        const remRows = (await remRes.json()) as { role?: string }[];
+        hasRemainingElevatedRole = remRows.length > 0;
+      }
     }
 
     runtimeState.roleAssignments = runtimeState.roleAssignments.filter(
       (r) => !(r.userId === targetUserId && r.role === roleToRevoke),
     );
+    if (!isSupabaseConfigured(env)) {
+      hasRemainingElevatedRole = runtimeState.roleAssignments.some(
+        (r) => r.userId === targetUserId && (r.role === 'admin' || r.role === 'super_admin'),
+      );
+    }
+
+    if (!hasRemainingElevatedRole) {
+      await revokeAdminPushSubscriptionsForUser(
+        env,
+        targetUserId,
+        `Admin role revoked (${roleToRevoke})`,
+      );
+    }
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,

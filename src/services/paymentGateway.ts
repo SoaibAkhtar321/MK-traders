@@ -10,6 +10,7 @@ import {
   FulfillmentStatus,
   OrderInternalNote,
   OrderRefundRecord,
+  OrderReturnRestockItem,
   OrderTimelineEvent,
   PaginationMeta,
   PaymentDisputeRecord,
@@ -1282,6 +1283,7 @@ export async function fetchAdminOrderDetails(
       notes: OrderInternalNote[];
       refunds: OrderRefundRecord[];
       disputes: PaymentDisputeRecord[];
+      returnRestocks: OrderReturnRestockItem[];
     }
   | { ok: false; error: string }
 > {
@@ -1298,6 +1300,9 @@ export async function fetchAdminOrderDetails(
       notes: Array.isArray(data.notes) ? (data.notes as OrderInternalNote[]) : [],
       refunds: Array.isArray(data.refunds) ? (data.refunds as OrderRefundRecord[]) : [],
       disputes: Array.isArray(data.disputes) ? (data.disputes as PaymentDisputeRecord[]) : [],
+      returnRestocks: Array.isArray(data.returnRestocks)
+        ? (data.returnRestocks as OrderReturnRestockItem[])
+        : [],
     };
   } catch {
     return { ok: false, error: 'Network error while loading order timeline.' };
@@ -1389,7 +1394,18 @@ export async function processAdminOrderRefund(
 export async function approveAdminOrderReturnRestock(
   token: string,
   orderNumber: string,
-  payload: { condition: 'restockable' | 'damaged'; reason?: string },
+  payload: {
+    condition: 'restockable' | 'damaged';
+    reason?: string;
+    items?: Array<{
+      productId: string;
+      variantId?: string;
+      quantity?: number;
+      condition?: 'restockable' | 'damaged';
+      restockedQty?: number;
+      damagedQty?: number;
+    }>;
+  },
 ): Promise<{ ok: true; order: DemoOrderRecord } | { ok: false; error: string }> {
   try {
     const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderNumber)}/return-restock`, {

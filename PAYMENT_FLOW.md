@@ -49,7 +49,7 @@ Webhook endpoints:
 
 Security guarantees:
 - Invalid or missing signatures are rejected with **HTTP 401** (or **HTTP 503** if the webhook secret is not configured).
-- Every webhook event ID is tracked in `runtimeState.processedWebhookIds` so duplicate webhook deliveries are safely acknowledged as idempotent without double-updating orders or audit logs.
+- Every webhook event ID goes through three-state idempotent tracking in `processed_webhooks` (`begin_webhook_processing` → `complete_webhook_processing` / `defer_webhook_processing` / `fail_webhook_processing`). Already-processed webhooks return idempotent `200`, while verified webhooks arriving before an order exists are deferred as `'unresolved'` (HTTP `202`) and replayed automatically by `reconcilePendingPayments`.
 
 ## 4. Sandbox vs Live Mode Transparency
 
@@ -71,7 +71,11 @@ Security guarantees:
 4. **International Bank Transfer / SWIFT Proof Upload & Manual Verification**:
    - Buyers upload transfer proof (`POST /api/orders/:orderNumber/payment-proof`) with customer JWT or guest order token; magic bytes (PDF/JPG/PNG/WebP) are validated and stored privately under `payment-proofs/` in R2. Uploading proof **never** marks an order as paid.
    - Admins review proof via `GET /api/admin/orders/:orderNumber/payment-proof` and confirm settlement via `POST /api/admin/orders/:orderNumber/verify-bank-transfer`.
-5. **Cross-Provider Webhook Isolation, Disputes & Refunds**:
+5. **Cross-Provider Webhook Isolation, Disputes, Durable Refunds & Partial Returns**:
    - All webhooks verify provider ownership (`409 WEBHOOK_PROVIDER_MISMATCH` if a webhook targets an order owned by a different provider) and exact currency + subunit amounts.
    - Chargeback/dispute webhooks (`payment.dispute.*` on Razorpay, `CUSTOMER.DISPUTE.*` on PayPal) are recorded in `payment_disputes` and reflected on the order's `dispute_status`.
-   - Partial and full refunds (`POST /api/admin/orders/:orderNumber/refund`) enforce currency consistency (`400 REFUND_CURRENCY_MISMATCH`), support `Idempotency-Key` replay safety, execute against Razorpay/PayPal/Stripe in exact subunits, and never auto-restock returned items without admin QC approval.
+   - Partial and full refunds (`POST /api/admin/orders/:orderNumber/refund`) follow a durable three-phase lifecycle:
+     1. `reserve_order_refund_atomic` validates locked order currency + remaining refundable balance (`'processed' + 'pending' + 'unknown'`) and inserts a `'pending'` row with `idempotency_key` before calling the gateway.
+     2. Gateway call executes in exact locked subunits with stable idempotency header/receipt where supported.
+     3. `finalize_order_refund_atomic` transitions the row to `'processed'`, `'failed'` (on definitive 4xx/validation decline, releasing balance), or `'unknown'` (on 5xx/timeout/network ambiguity, holding balance until reconciled via `reconcilePendingPayments`).
+   - Return restocks (`POST /api/admin/orders/:orderNumber/approve-return-restock`) support idempotent item-level partial or full QC inspection (`order_return_restocks` + `approve_return_restock_atomic`) without double-restocking damaged or already-inspected quantities.

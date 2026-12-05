@@ -1077,6 +1077,82 @@ describe('International SWIFT / Bank Transfer proof upload, admin verification &
           headers: { 'Content-Type': 'application/json' },
         });
       }
+      if (url.includes('/rest/v1/rpc/reserve_order_refund_atomic')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        const dup = recordedDbRefunds.find(
+          (r) => r.order_number === body.p_order_number && r.idempotency_key === body.p_idempotency_key,
+        );
+        if (dup) {
+          return new Response(
+            JSON.stringify([
+              {
+                ok: true,
+                was_duplicate: true,
+                refund_id: dup.id,
+                status: dup.status,
+                gateway_refund_id: dup.gateway_refund_id,
+                refund_currency: dup.refund_currency,
+                refund_amount_subunits: dup.refund_amount_subunits,
+                amount_inr: dup.amount_inr,
+                order_payment_status: savedOrderRow.payment_status,
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        const row = {
+          id: `00000000-0000-0000-0000-${String(recordedDbRefunds.length + 1).padStart(12, '0')}`,
+          order_number: body.p_order_number,
+          provider: body.p_provider,
+          gateway_refund_id: null,
+          amount_inr: Number(body.p_amount_inr || 0),
+          refund_currency: String(body.p_refund_currency || 'USD'),
+          refund_amount_subunits: Number(body.p_refund_amount_subunits || 0),
+          idempotency_key: body.p_idempotency_key,
+          status: 'pending',
+        };
+        recordedDbRefunds.push(row);
+        return new Response(
+          JSON.stringify([
+            {
+              ok: true,
+              was_duplicate: false,
+              refund_id: row.id,
+              status: 'pending',
+              refund_currency: row.refund_currency,
+              refund_amount_subunits: row.refund_amount_subunits,
+              amount_inr: row.amount_inr,
+              order_payment_status: savedOrderRow.payment_status,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/v1/rpc/finalize_order_refund_atomic')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        const target = recordedDbRefunds.find((r) => r.id === body.p_refund_id);
+        if (target) {
+          target.status = String(body.p_status || 'processed');
+          target.gateway_refund_id = body.p_gateway_refund_id ?? target.gateway_refund_id;
+        }
+        const processed = recordedDbRefunds.filter((r) => r.status === 'processed');
+        const cumSub = processed.reduce((s, r) => s + Number(r.refund_amount_subunits || 0), 0);
+        const cumInr = processed.reduce((s, r) => s + Number(r.amount_inr || 0), 0);
+        const nextStatus = cumSub >= 6840 ? 'refunded' : cumSub > 0 ? 'partially_refunded' : 'paid';
+        savedOrderRow.payment_status = nextStatus;
+        return new Response(
+          JSON.stringify([
+            {
+              ok: true,
+              status: target?.status || 'processed',
+              cumulative_refunded_subunits: cumSub,
+              cumulative_refunded_inr: cumInr,
+              order_payment_status: nextStatus,
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       if (url.includes('/v1/payments/pay_usd_123/refund')) {
         razorpayRefundCalls += 1;
         return new Response(JSON.stringify({ id: 'rfnd_usd_001', status: 'processed' }), {

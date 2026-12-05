@@ -1,3 +1,5 @@
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const SUPABASE_TEST_URL = process.env.SUPABASE_TEST_URL?.trim() || '';
@@ -15,6 +17,36 @@ async function restCall(path: string, init?: RequestInit) {
     },
   });
 }
+
+describe('SQL migration chain static integrity (0001-0017)', () => {
+  it('maintains sequential forward-only migrations 0001..0017 with durable 0017 tables, RPCs, and service_role grants', () => {
+    const migrationsDir = join(process.cwd(), 'supabase', 'migrations');
+    expect(existsSync(migrationsDir)).toBe(true);
+    const files = readdirSync(migrationsDir)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
+    expect(files.length).toBeGreaterThanOrEqual(17);
+    expect(files.some((f) => f.startsWith('0016_'))).toBe(true);
+    expect(files.some((f) => f.startsWith('0017_'))).toBe(true);
+
+    const sql17File = files.find((f) => f.startsWith('0017_'))!;
+    const sql17 = readFileSync(join(migrationsDir, sql17File), 'utf8');
+
+    expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.reserve_order_refund_atomic');
+    expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.finalize_order_refund_atomic');
+    expect(sql17).toContain('CREATE TABLE IF NOT EXISTS public.order_return_restocks');
+    expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.approve_return_restock_atomic');
+    expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.defer_webhook_processing');
+    expect(sql17).toContain("'unresolved'");
+    expect(sql17).toContain("'unknown'");
+    expect(sql17).toContain('CREATE TABLE IF NOT EXISTS public.push_notification_deliveries');
+    expect(sql17).toContain('uq_push_deliveries_outbox_sub');
+    expect(sql17).toContain('REVOKE ALL ON TABLE public.push_notification_deliveries FROM PUBLIC, anon, authenticated');
+    expect(sql17).toContain('GRANT EXECUTE ON FUNCTION public.reserve_order_refund_atomic');
+    expect(sql17).toContain('GRANT EXECUTE ON FUNCTION public.finalize_order_refund_atomic');
+    expect(sql17).toContain('GRANT EXECUTE ON FUNCTION public.defer_webhook_processing');
+  });
+});
 
 describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (staging DB)', () => {
   it('enforces adjust_inventory_atomic signature (p_actor_user_id) and stable return contract', async () => {
@@ -283,5 +315,56 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (stagi
         method: 'DELETE',
       });
     }
+  });
+
+  it('supports unresolved webhook deferral and replay lifecycle via defer_webhook_processing', async () => {
+    const eventId = `evt_defer_int_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    const begin1 = await restCall('rpc/begin_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: 'razorpay',
+        p_event_id: eventId,
+        p_event_type: 'payment.captured',
+        p_payload: { test: true },
+      }),
+    });
+    expect(begin1.ok).toBe(true);
+    const b1Rows = (await begin1.json()) as Array<{ outcome?: string }>;
+    expect(b1Rows[0]?.outcome).toBe('claimed');
+
+    const deferRes = await restCall('rpc/defer_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: 'razorpay',
+        p_event_id: eventId,
+        p_error: 'Order missing — deferred',
+        p_next_retry_at: new Date(Date.now() - 1000).toISOString(),
+        p_order_number: 'MKT-INT-MISSING',
+      }),
+    });
+    expect(deferRes.ok).toBe(true);
+
+    const begin2 = await restCall('rpc/begin_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: 'razorpay',
+        p_event_id: eventId,
+        p_event_type: 'payment.captured',
+        p_payload: { test: true },
+      }),
+    });
+    expect(begin2.ok).toBe(true);
+    const b2Rows = (await begin2.json()) as Array<{ outcome?: string }>;
+    expect(b2Rows[0]?.outcome).toBe('claimed');
+
+    const completeRes = await restCall('rpc/complete_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: 'razorpay',
+        p_event_id: eventId,
+      }),
+    });
+    expect(completeRes.ok).toBe(true);
   });
 });

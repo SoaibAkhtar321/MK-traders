@@ -129,8 +129,16 @@ export function AdminPaymentsTab({
       return;
     }
     setLastReconcile(res.result);
+    const extraParts = [
+      typeof res.result.reconciledRefundsCount === 'number'
+        ? `${res.result.reconciledRefundsCount} refund(s) reconciled`
+        : null,
+      typeof res.result.resolvedWebhooksCount === 'number'
+        ? `${res.result.resolvedWebhooksCount} webhook(s) replayed`
+        : null,
+    ].filter(Boolean);
     showToast(
-      `Reconciled ${res.result.checkedCount} pending order(s): ${res.result.confirmedPaidCount} confirmed, ${res.result.markedAbandonedCount} closed, ${res.result.releasedReservationsCount} stock holds released.`,
+      `Reconciled ${res.result.checkedCount} pending order(s): ${res.result.confirmedPaidCount} confirmed, ${res.result.markedAbandonedCount} closed, ${res.result.releasedReservationsCount} stock holds released${extraParts.length ? `, ${extraParts.join(', ')}` : ''}.`,
     );
   };
 
@@ -230,7 +238,7 @@ export function AdminPaymentsTab({
               Test / Setup Mode Active — Live Online Payment Keys Not Configured
             </p>
             <p className="mt-0.5 leading-relaxed">
-              No live Razorpay, Stripe, or Cashfree secret pair is active on the server. Shoppers can still place Cash on Delivery and Bank Transfer orders, while online UPI/Card orders cannot be marked paid until live gateway credentials and webhooks are configured.
+              No live Razorpay, PayPal, Stripe, or Cashfree secret pair is active on the server. Shoppers can still place Cash on Delivery and Bank Transfer orders, while online UPI/Card/PayPal orders cannot be marked paid until live gateway credentials and webhooks are configured.
             </p>
           </div>
         </div>
@@ -331,7 +339,7 @@ export function AdminPaymentsTab({
               <h3 className="text-sm font-bold text-[#141914]">Pending Payment Reconciler</h3>
             </div>
             <p className="text-xs text-[#2E352D] leading-relaxed">
-              Cloudflare Cron runs every 15 minutes to check stuck pending online orders (&gt;15 min old) against Razorpay/Stripe/Cashfree, confirm captured payments, mark failed/abandoned sessions (&gt;60 min), and release expired stock holds.
+              Cloudflare Cron runs every 15 minutes to check stuck pending online orders (&gt;15 min old) against Razorpay/PayPal/Stripe/Cashfree, confirm captured payments, reconcile unknown/pending refunds, replay delayed unresolved webhooks, mark abandoned sessions (&gt;60 min), and release expired stock holds.
             </p>
 
             {lastReconcile && (
@@ -347,6 +355,14 @@ export function AdminPaymentsTab({
                   Failed/Abandoned: <strong>{lastReconcile.markedAbandonedCount}</strong> · Holds
                   Released: <strong>{lastReconcile.releasedReservationsCount}</strong>
                 </p>
+                {(typeof lastReconcile.reconciledRefundsCount === 'number' ||
+                  typeof lastReconcile.resolvedWebhooksCount === 'number') && (
+                  <p className="text-[#2E352D]">
+                    Refunds Reconciled:{' '}
+                    <strong>{lastReconcile.reconciledRefundsCount ?? 0}</strong> · Webhooks
+                    Resolved: <strong>{lastReconcile.resolvedWebhooksCount ?? 0}</strong>
+                  </p>
+                )}
               </div>
             )}
           </div>
