@@ -1749,6 +1749,8 @@ async function recordProcessedWebhookRefund(
 ): Promise<{
   alreadyRecorded: boolean;
   terminalConflict: boolean;
+  ignoredInvalidAmount: boolean;
+  code?: string;
   cumulativeRefundedSubunits: number;
   cumulativeRefundedINR: number;
   isFull: boolean;
@@ -1777,12 +1779,22 @@ async function recordProcessedWebhookRefund(
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(refundRecordId.trim());
   let alreadyRecorded = false;
   let terminalConflict = false;
+  let ignoredInvalidAmount = false;
+  let resultCode: string | undefined;
   let cumulativeSubunits = 0;
   let cumulativeINR = 0;
 
+  const ZERO_AMOUNT_IGNORE_CODES = new Set([
+    'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED',
+    'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED',
+    'INVALID_ZERO_AMOUNT_IGNORED',
+  ]);
+
   if (isSupabaseConfigured(env)) {
-    if (persistProcessedRow && refundId.length > 0 && (refundSubunits > 0 || targetStatus === 'failed')) {
-      // F11 + F12: Route webhook refund persistence through atomic advisory-locked Postgres RPC
+    if (persistProcessedRow && refundId.length > 0) {
+      // D2 + F11 + F12: Always route persistent webhook refund events (including zero-amount
+      // processed/failed events) through the advisory-locked Postgres RPC so DB guards enforce
+      // amount_inr > 0 while still allowing gateway_refund_id matching for failed refunds.
       const rpcRes = await supabaseAdminFetch(env, 'rpc/record_webhook_refund_atomic', {
         method: 'POST',
         body: JSON.stringify({
@@ -1814,6 +1826,7 @@ async function recordProcessedWebhookRefund(
       if (!row) {
         throw new Error('record_webhook_refund_atomic returned empty result');
       }
+      resultCode = typeof row.code === 'string' ? row.code : undefined;
       if (row.ok !== true) {
         if (row.code === 'TERMINAL_STATE_CONFLICT') {
           terminalConflict = true;
@@ -1823,8 +1836,13 @@ async function recordProcessedWebhookRefund(
         } else {
           throw new Error(`Webhook refund persistence failed (${row.code || 'UNKNOWN'})`);
         }
+      } else if (resultCode && ZERO_AMOUNT_IGNORE_CODES.has(resultCode)) {
+        ignoredInvalidAmount = true;
+        alreadyRecorded = false;
+        cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
+        cumulativeINR = Number(row.cumulative_refunded_inr || 0);
       } else {
-        alreadyRecorded = Boolean(row.was_existing && row.status === targetStatus);
+        alreadyRecorded = resultCode === 'UNCHANGED';
         cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
         cumulativeINR = Number(row.cumulative_refunded_inr || 0);
       }
@@ -1866,20 +1884,23 @@ async function recordProcessedWebhookRefund(
         (r) => r.provider === provider && r.gatewayRefundId === refundId && refundId.length > 0,
       );
 
-      if (persistProcessedRow && refundId.length > 0 && (refundSubunits > 0 || targetStatus === 'failed')) {
+      if (persistProcessedRow && refundId.length > 0) {
+        const hasPositiveAmount = refundSubunits > 0 && refundInrEquivalent > 0;
         const matchedRow =
           existingWithId ||
           (refundRecordId ? rows.find((r) => r.id === refundRecordId) : undefined) ||
-          rows
-            .filter(
-              (r) =>
-                r.provider === provider &&
-                (r.status === 'pending' || r.status === 'unknown') &&
-                !r.gatewayRefundId &&
-                Number(r.refundAmountSubunits || 0) === refundSubunits &&
-                String(r.refundCurrency || expectedCurrency).toUpperCase() === refundCurrency,
-            )
-            .sort((a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || ''))[0];
+          (hasPositiveAmount
+            ? rows
+                .filter(
+                  (r) =>
+                    r.provider === provider &&
+                    (r.status === 'pending' || r.status === 'unknown') &&
+                    !r.gatewayRefundId &&
+                    Number(r.refundAmountSubunits || 0) === refundSubunits &&
+                    String(r.refundCurrency || expectedCurrency).toUpperCase() === refundCurrency,
+                )
+                .sort((a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || ''))[0]
+            : undefined);
 
         if (matchedRow) {
           if (
@@ -1888,15 +1909,29 @@ async function recordProcessedWebhookRefund(
           ) {
             terminalConflict = true;
             alreadyRecorded = true;
+            resultCode = 'TERMINAL_STATE_CONFLICT';
+          } else if (targetStatus === 'processed' && !hasPositiveAmount) {
+            // D2: Never finalize or mutate a matched refund from a zero/negative-amount 'processed' event
+            ignoredInvalidAmount = true;
+            resultCode = 'INVALID_ZERO_AMOUNT_IGNORED';
           } else {
             alreadyRecorded = matchedRow.status === targetStatus && matchedRow.gatewayRefundId === refundId;
+            resultCode = alreadyRecorded ? 'UNCHANGED' : 'UPDATED';
             matchedRow.status = targetStatus;
             matchedRow.gatewayRefundId = matchedRow.gatewayRefundId || refundId;
             matchedRow.errorMessage =
               targetStatus === 'processed' ? null : errorMessage || matchedRow.errorMessage || 'Gateway refund failed';
             matchedRow.updatedAt = nowIso;
           }
+        } else if (!hasPositiveAmount) {
+          // D2: Never insert an invalid zero/negative-amount refund row
+          ignoredInvalidAmount = true;
+          resultCode =
+            targetStatus === 'failed'
+              ? 'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED'
+              : 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED';
         } else {
+          resultCode = 'CREATED';
           runtimeState.orderRefunds.unshift({
             id: `rfnd_${Date.now()}_${randomHex(3)}`,
             orderNumber,
@@ -1950,6 +1985,8 @@ async function recordProcessedWebhookRefund(
   return {
     alreadyRecorded,
     terminalConflict,
+    ignoredInvalidAmount,
+    code: resultCode,
     cumulativeRefundedSubunits,
     cumulativeRefundedINR,
     isFull,
@@ -2288,7 +2325,9 @@ async function processVerifiedWebhookEvent(
         const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
         const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
         const refundINR =
-          refundCurrency === 'INR'
+          refundSubunits <= 0
+            ? 0
+            : refundCurrency === 'INR'
             ? Math.round(refundSubunits / 100)
             : expectedSubunits > 0 && refundSubunits >= expectedSubunits
             ? remainingRefundableINR
@@ -2301,7 +2340,8 @@ async function processVerifiedWebhookEvent(
           typeof refundNotes.refund_record_id === 'string' ? refundNotes.refund_record_id.trim() : null;
 
         if (eventType === 'refund.failed') {
-          // F11: Transition matching pending/unknown refund to 'failed' so reserved balance is released cleanly
+          // F11 + D2: Transition matching pending/unknown refund to 'failed' so reserved balance is released cleanly;
+          // acknowledge permanently invalid/unmatched zero-amount events without corrupting ledger state.
           const failTotals = await recordProcessedWebhookRefund(env, {
             orderNumber: String(match.orderNumber),
             provider: 'razorpay',
@@ -2322,6 +2362,43 @@ async function processVerifiedWebhookEvent(
                 ? refundEntity.error_description.trim()
                 : 'Razorpay reported refund failure via webhook.',
           });
+
+          if (failTotals.ignoredInvalidAmount) {
+            console.warn('[webhook] Ignored unmatched zero-amount refund event', {
+              provider: 'razorpay',
+              eventId,
+              eventType,
+              orderNumber: String(match.orderNumber),
+              refundId,
+              reason: failTotals.code,
+            });
+            await recordOrderEvent(env, {
+              orderNumber: String(match.orderNumber),
+              eventType: 'webhook_refund_ignored',
+              title: 'Razorpay zero-amount failed refund webhook ignored',
+              details: {
+                provider: 'razorpay',
+                eventId,
+                eventType,
+                refundId,
+                refundCurrency,
+                refundSubunits,
+                reason: failTotals.code || 'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED',
+              },
+              actorRole: 'system',
+            });
+            await completeWebhookProcessing(env, 'razorpay', eventId);
+            return {
+              kind: 'processed',
+              response: jsonResponse({
+                received: true,
+                ignored: true,
+                reason: failTotals.code || 'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED',
+                eventId,
+                eventType,
+              }),
+            };
+          }
 
           const accurateLedgerStatus = failTotals.isFull
             ? 'fully_refunded'
@@ -2382,6 +2459,43 @@ async function processVerifiedWebhookEvent(
             targetStatus: 'processed',
             refundRecordId: refundRecordIdHint,
           });
+
+          if (totals.ignoredInvalidAmount) {
+            console.warn('[webhook] Ignored invalid zero-amount refund event', {
+              provider: 'razorpay',
+              eventId,
+              eventType,
+              orderNumber: String(match.orderNumber),
+              refundId,
+              reason: totals.code,
+            });
+            await recordOrderEvent(env, {
+              orderNumber: String(match.orderNumber),
+              eventType: 'webhook_refund_ignored',
+              title: 'Razorpay zero-amount refund webhook ignored',
+              details: {
+                provider: 'razorpay',
+                eventId,
+                eventType,
+                refundId,
+                refundCurrency,
+                refundSubunits,
+                reason: totals.code || 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED',
+              },
+              actorRole: 'system',
+            });
+            await completeWebhookProcessing(env, 'razorpay', eventId);
+            return {
+              kind: 'processed',
+              response: jsonResponse({
+                received: true,
+                ignored: true,
+                reason: totals.code || 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED',
+                eventId,
+                eventType,
+              }),
+            };
+          }
 
           const nextPaymentLedgerStatus =
             eventType === 'refund.created'
@@ -2730,7 +2844,9 @@ async function processVerifiedWebhookEvent(
         const orderTotalINR = Number(match.totalINR) || 0;
         const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
         const refundInrEquivalent =
-          refundCurrency === 'INR'
+          refundSubunits <= 0
+            ? 0
+            : refundCurrency === 'INR'
             ? Math.round(refundSubunits / 100)
             : expectedSubunits > 0
             ? Math.max(1, Math.round((refundSubunits / expectedSubunits) * orderTotalINR))
@@ -2758,6 +2874,44 @@ async function processVerifiedWebhookEvent(
               ? String(piObj?.failure_reason || `Stripe refund ${stripeStatus}`)
               : null,
         });
+
+        if (totals.ignoredInvalidAmount) {
+          console.warn('[webhook] Ignored invalid/unmatched zero-amount refund event', {
+            provider: 'stripe',
+            eventId,
+            eventType,
+            orderNumber: String(match.orderNumber),
+            refundId: stripeRefundId,
+            reason: totals.code,
+          });
+          await recordOrderEvent(env, {
+            orderNumber: String(match.orderNumber),
+            eventType: 'webhook_refund_ignored',
+            title: `Stripe zero-amount ${targetStatus} refund webhook ignored`,
+            details: {
+              provider: 'stripe',
+              eventId,
+              eventType,
+              refundId: stripeRefundId,
+              stripeStatus,
+              refundCurrency,
+              refundSubunits,
+              reason: totals.code || 'INVALID_ZERO_AMOUNT_IGNORED',
+            },
+            actorRole: 'system',
+          });
+          await completeWebhookProcessing(env, 'stripe', eventId);
+          return {
+            kind: 'processed',
+            response: jsonResponse({
+              received: true,
+              ignored: true,
+              reason: totals.code || 'INVALID_ZERO_AMOUNT_IGNORED',
+              eventId,
+              eventType,
+            }),
+          };
+        }
 
         const accurateLedgerStatus = totals.isFull
           ? 'fully_refunded'
@@ -2995,7 +3149,7 @@ async function processVerifiedWebhookEvent(
           refundId: cfRefundId,
           refundCurrency,
           refundSubunits,
-          refundInrEquivalent: Math.round(refundAmountMajor),
+          refundInrEquivalent: refundSubunits <= 0 ? 0 : Math.round(refundAmountMajor),
           expectedCurrency,
           expectedSubunits,
           orderTotalINR,
@@ -3008,6 +3162,44 @@ async function processVerifiedWebhookEvent(
               ? String(refundObj.status_description || `Cashfree refund ${cfRefundStatus}`)
               : null,
         });
+
+        if (totals.ignoredInvalidAmount) {
+          console.warn('[webhook] Ignored invalid/unmatched zero-amount refund event', {
+            provider: 'cashfree',
+            eventId,
+            eventType,
+            orderNumber: String(match.orderNumber),
+            refundId: cfRefundId,
+            reason: totals.code,
+          });
+          await recordOrderEvent(env, {
+            orderNumber: String(match.orderNumber),
+            eventType: 'webhook_refund_ignored',
+            title: `Cashfree zero-amount ${targetStatus} refund webhook ignored`,
+            details: {
+              provider: 'cashfree',
+              eventId,
+              eventType,
+              refundId: cfRefundId,
+              cfRefundStatus,
+              refundCurrency,
+              refundSubunits,
+              reason: totals.code || 'INVALID_ZERO_AMOUNT_IGNORED',
+            },
+            actorRole: 'system',
+          });
+          await completeWebhookProcessing(env, 'cashfree', eventId);
+          return {
+            kind: 'processed',
+            response: jsonResponse({
+              received: true,
+              ignored: true,
+              reason: totals.code || 'INVALID_ZERO_AMOUNT_IGNORED',
+              eventId,
+              eventType,
+            }),
+          };
+        }
 
         const accurateLedgerStatus = totals.isFull
           ? 'fully_refunded'
@@ -3288,7 +3480,9 @@ async function processVerifiedWebhookEvent(
       const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
       const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
       const refundInrEquivalent =
-        expectedSubunits > 0 && refundSubunits >= expectedSubunits
+        refundSubunits <= 0
+          ? 0
+          : expectedSubunits > 0 && refundSubunits >= expectedSubunits
           ? remainingRefundableINR
           : expectedSubunits > 0
           ? Math.max(1, Math.round((refundSubunits / expectedSubunits) * orderTotalINR))
@@ -3308,6 +3502,43 @@ async function processVerifiedWebhookEvent(
         persistProcessedRow: true,
         reason: 'PayPal refund webhook',
       });
+
+      if (totals.ignoredInvalidAmount) {
+        console.warn('[webhook] Ignored invalid zero-amount refund event', {
+          provider: 'paypal',
+          eventId,
+          eventType,
+          orderNumber: String(match.orderNumber),
+          refundId,
+          reason: totals.code,
+        });
+        await recordOrderEvent(env, {
+          orderNumber: String(match.orderNumber),
+          eventType: 'webhook_refund_ignored',
+          title: 'PayPal zero-amount refund webhook ignored',
+          details: {
+            provider: 'paypal',
+            eventId,
+            eventType,
+            refundId,
+            refundCurrency,
+            refundSubunits,
+            reason: totals.code || 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED',
+          },
+          actorRole: 'system',
+        });
+        await completeWebhookProcessing(env, 'paypal', eventId);
+        return {
+          kind: 'processed',
+          response: jsonResponse({
+            received: true,
+            ignored: true,
+            reason: totals.code || 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED',
+            eventId,
+            eventType,
+          }),
+        };
+      }
 
       await upsertPaymentLedger(env, {
         orderId: typeof match.id === 'string' ? match.id : null,

@@ -171,7 +171,7 @@ const workerHandler = {
   },
 
   async scheduled(
-    _controller: { cron: string; scheduledTime: number },
+    controller: { cron: string; scheduledTime: number },
     env: Env,
     ctx: { waitUntil(promise: Promise<unknown>): void },
   ): Promise<void> {
@@ -180,7 +180,28 @@ const workerHandler = {
         reconcilePendingPayments(env),
         processEmailOutbox(env),
         processPushOutbox(env),
-      ]),
+      ]).then(([paymentsRes, emailRes, pushRes]) => {
+        console.info('[cron] scheduled flush complete', {
+          cron: controller.cron,
+          payments:
+            paymentsRes.status === 'fulfilled'
+              ? paymentsRes.value
+              : { error: 'reconcile_failed' },
+          email:
+            emailRes.status === 'fulfilled' ? emailRes.value : { error: 'email_flush_failed' },
+          push:
+            pushRes.status === 'fulfilled'
+              ? {
+                  processed: pushRes.value.processed,
+                  sent: pushRes.value.sent,
+                  partial: pushRes.value.partial,
+                  retried: pushRes.value.retried,
+                  failed: pushRes.value.failed,
+                  skipped: pushRes.value.skipped,
+                }
+              : { error: 'push_flush_failed' },
+        });
+      }),
     );
   },
 };

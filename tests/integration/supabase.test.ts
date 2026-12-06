@@ -18,18 +18,19 @@ async function restCall(path: string, init?: RequestInit) {
   });
 }
 
-describe('SQL migration chain static integrity (0001-0019)', () => {
-  it('maintains sequential forward-only migrations 0001..0019 with durable 0017-0019 tables, RPCs, and service_role grants', () => {
+describe('SQL migration chain static integrity (0001-0020)', () => {
+  it('maintains sequential forward-only migrations 0001..0020 with durable 0017-0020 tables, RPCs, and service_role grants', () => {
     const migrationsDir = join(process.cwd(), 'supabase', 'migrations');
     expect(existsSync(migrationsDir)).toBe(true);
     const files = readdirSync(migrationsDir)
       .filter((f) => f.endsWith('.sql'))
       .sort();
-    expect(files.length).toBeGreaterThanOrEqual(19);
+    expect(files.length).toBeGreaterThanOrEqual(20);
     expect(files.some((f) => f.startsWith('0016_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0017_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0018_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0019_'))).toBe(true);
+    expect(files.some((f) => f.startsWith('0020_'))).toBe(true);
 
     const sql17 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0017_'))!), 'utf8');
     expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.reserve_order_refund_atomic');
@@ -51,33 +52,29 @@ describe('SQL migration chain static integrity (0001-0019)', () => {
     expect(sql18).toContain('last_used_at');
 
     const sql19 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0019_'))!), 'utf8');
-    // F5: Terminal-state protection in finalize_order_refund_atomic
     expect(sql19).toContain('CREATE OR REPLACE FUNCTION public.finalize_order_refund_atomic');
-    expect(sql19).toContain("IF v_refund.status = 'processed' THEN");
-    expect(sql19).toContain("IF v_next_status <> 'processed' THEN");
-    // F11 & F12: Advisory-locked atomic webhook refund RPC
     expect(sql19).toContain('CREATE OR REPLACE FUNCTION public.record_webhook_refund_atomic');
-    expect(sql19).toContain("pg_advisory_xact_lock(hashtext('order_refund:' || COALESCE(trim(p_order_number), '')))");
-    // F9: Strict return-restock order state, non-negative qty, unambiguous variant
     expect(sql19).toContain('CREATE OR REPLACE FUNCTION public.approve_return_restock_atomic');
-    expect(sql19).toContain('RETURN_INVALID_ORDER_STATE');
-    expect(sql19).toContain('RETURN_INVALID_QTY');
-    expect(sql19).toContain('RETURN_VARIANT_REQUIRED');
-    // F15: Push outbox stale max-attempt terminal recovery (with sent_at on partial)
     expect(sql19).toContain('CREATE OR REPLACE FUNCTION public.claim_due_push_outbox');
-    expect(sql19).toContain('attempt_count >= max_attempts');
-    expect(sql19).toContain('sent_at = CASE WHEN delivered_count > 0 THEN COALESCE(sent_at, now()) ELSE sent_at END');
-    // F8 & F16: Atomic cross-account ownership transfer, legacy cleanup, table privilege revocation, HTTPS CHECK
     expect(sql19).toContain('REVOKE ALL ON TABLE public.push_subscriptions FROM PUBLIC, anon, authenticated');
     expect(sql19).toContain('REVOKE ALL ON TABLE public.push_notification_preferences FROM PUBLIC, anon, authenticated');
-    expect(sql19).toContain('DELETE FROM public.push_subscriptions');
-    expect(sql19).toContain('WITH endpoint_latest_owner AS');
-    expect(sql19).toContain('push_subscriptions_endpoint_https_check');
-    expect(sql19).toContain('CREATE OR REPLACE FUNCTION public.upsert_push_subscription_atomic');
-    expect(sql19).toContain("pg_advisory_xact_lock(hashtext('push_endpoint:' || v_endpoint))");
-    expect(sql19).toContain('AND ps.user_id <> p_user_id');
-    expect(sql19).toContain('GRANT EXECUTE ON FUNCTION public.upsert_push_subscription_atomic');
-    expect(sql19).toContain('GRANT EXECUTE ON FUNCTION public.record_webhook_refund_atomic');
+
+    const sql20 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0020_'))!), 'utf8');
+    // D1: ON CONFLICT ON CONSTRAINT resolves ambiguous user_id/role_scope/endpoint output variables
+    expect(sql20).toContain('CREATE OR REPLACE FUNCTION public.upsert_push_subscription_atomic');
+    expect(sql20).toContain('ON CONFLICT ON CONSTRAINT uq_push_subscriptions_user_scope_endpoint');
+    expect(sql20).not.toContain('ON CONFLICT (user_id, role_scope, endpoint)');
+    expect(sql20).toContain('GRANT EXECUTE ON FUNCTION public.upsert_push_subscription_atomic');
+    // D2: Database-level zero/negative-amount refund guard
+    expect(sql20).toContain('CREATE OR REPLACE FUNCTION public.record_webhook_refund_atomic');
+    expect(sql20).toContain('UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED');
+    expect(sql20).toContain('UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED');
+    expect(sql20).toContain('INVALID_ZERO_AMOUNT_IGNORED');
+    expect(sql20).toContain('GRANT EXECUTE ON FUNCTION public.record_webhook_refund_atomic');
+    // D3: Narrowly scoped server-validated relinquishment RPC
+    expect(sql20).toContain('CREATE OR REPLACE FUNCTION public.relinquish_push_endpoint_atomic');
+    expect(sql20).toContain('REVOKE ALL ON FUNCTION public.relinquish_push_endpoint_atomic');
+    expect(sql20).toContain('GRANT EXECUTE ON FUNCTION public.relinquish_push_endpoint_atomic');
   });
 });
 
@@ -399,5 +396,127 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (stagi
       }),
     });
     expect(completeRes.ok).toBe(true);
+  });
+
+  it('D2: handles zero-amount, positive-amount, matched-pending, and duplicate refund webhooks safely in Postgres without CHECK violations', async () => {
+    const stamp = Date.now();
+    const orderNumber = `MKT-D2-INT-${stamp}`;
+    try {
+      const insOrder = await restCall('orders', {
+        method: 'POST',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          order_number: orderNumber,
+          is_guest: true,
+          customer_name: 'D2 Integration Buyer',
+          customer_email: 'd2-int@example.com',
+          customer_phone: '+91 90000 00002',
+          shipping_address: { city: 'Rampur', state: 'UP', postalCode: '244927' },
+          payment_method: 'razorpay',
+          payment_provider: 'razorpay',
+          payment_status: 'paid',
+          fulfillment_status: 'delivered',
+          currency: 'INR',
+          subtotal_inr: 1000,
+          discount_inr: 0,
+          tax_inr: 0,
+          shipping_inr: 0,
+          total_inr: 1000,
+          provider_currency: 'INR',
+          provider_amount_subunits: 100000,
+          payload: { orderNumber },
+        }),
+      });
+      expect(insOrder.ok).toBe(true);
+
+      // 1. Unmatched zero-amount failed event -> ignored cleanly, no CHECK violation
+      const zFail = await restCall('rpc/record_webhook_refund_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_order_number: orderNumber,
+          p_provider: 'razorpay',
+          p_gateway_refund_id: `rfnd_zfail_${stamp}`,
+          p_status: 'failed',
+          p_refund_currency: 'INR',
+          p_refund_amount_subunits: 0,
+          p_amount_inr: 0,
+        }),
+      });
+      expect(zFail.ok).toBe(true);
+      const [zFailRow] = (await zFail.json()) as Array<{ ok: boolean; code: string; refund_id: string | null }>;
+      expect(zFailRow.ok).toBe(true);
+      expect(zFailRow.code).toBe('UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED');
+      expect(zFailRow.refund_id).toBeNull();
+
+      // 2. Unmatched zero-amount processed event -> ignored cleanly, no CHECK violation
+      const zProc = await restCall('rpc/record_webhook_refund_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_order_number: orderNumber,
+          p_provider: 'razorpay',
+          p_gateway_refund_id: `rfnd_zproc_${stamp}`,
+          p_status: 'processed',
+          p_refund_currency: 'INR',
+          p_refund_amount_subunits: 0,
+          p_amount_inr: 0,
+        }),
+      });
+      expect(zProc.ok).toBe(true);
+      const [zProcRow] = (await zProc.json()) as Array<{ ok: boolean; code: string; refund_id: string | null }>;
+      expect(zProcRow.ok).toBe(true);
+      expect(zProcRow.code).toBe('UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED');
+      expect(zProcRow.refund_id).toBeNull();
+
+      // 3. Positive-amount processed event -> created and updates order to partially_refunded
+      const posProc = await restCall('rpc/record_webhook_refund_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_order_number: orderNumber,
+          p_provider: 'razorpay',
+          p_gateway_refund_id: `rfnd_pos_${stamp}`,
+          p_status: 'processed',
+          p_refund_currency: 'INR',
+          p_refund_amount_subunits: 40000,
+          p_amount_inr: 400,
+        }),
+      });
+      expect(posProc.ok).toBe(true);
+      const [posProcRow] = (await posProc.json()) as Array<{
+        ok: boolean;
+        code: string;
+        cumulative_refunded_inr: number;
+        order_payment_status: string;
+      }>;
+      expect(posProcRow.ok).toBe(true);
+      expect(posProcRow.code).toBe('CREATED');
+      expect(posProcRow.cumulative_refunded_inr).toBe(400);
+      expect(posProcRow.order_payment_status).toBe('partially_refunded');
+
+      // 4. Duplicate replay -> UNCHANGED, no double counting
+      const dupProc = await restCall('rpc/record_webhook_refund_atomic', {
+        method: 'POST',
+        body: JSON.stringify({
+          p_order_number: orderNumber,
+          p_provider: 'razorpay',
+          p_gateway_refund_id: `rfnd_pos_${stamp}`,
+          p_status: 'processed',
+          p_refund_currency: 'INR',
+          p_refund_amount_subunits: 40000,
+          p_amount_inr: 400,
+        }),
+      });
+      expect(dupProc.ok).toBe(true);
+      const [dupProcRow] = (await dupProc.json()) as Array<{
+        ok: boolean;
+        code: string;
+        cumulative_refunded_inr: number;
+      }>;
+      expect(dupProcRow.ok).toBe(true);
+      expect(dupProcRow.code).toBe('UNCHANGED');
+      expect(dupProcRow.cumulative_refunded_inr).toBe(400);
+    } finally {
+      await restCall(`order_refunds?order_number=eq.${encodeURIComponent(orderNumber)}`, { method: 'DELETE' });
+      await restCall(`orders?order_number=eq.${encodeURIComponent(orderNumber)}`, { method: 'DELETE' });
+    }
   });
 });

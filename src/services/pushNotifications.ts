@@ -161,6 +161,39 @@ export async function fetchPublicPushConfig(): Promise<{
   }
 }
 
+export const PUSH_OWNER_STORAGE_KEY = 'mkt_push_owner_uid';
+
+export function getStoredPushOwnerUserId(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(PUSH_OWNER_STORAGE_KEY);
+    const trimmed = raw ? raw.trim() : '';
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredPushOwnerUserId(userId: string | null | undefined): void {
+  if (typeof window === 'undefined') return;
+  const trimmed = typeof userId === 'string' ? userId.trim() : '';
+  if (!trimmed) return;
+  try {
+    window.localStorage.setItem(PUSH_OWNER_STORAGE_KEY, trimmed);
+  } catch {
+    // Storage unavailable (e.g. private browsing quota); fail gracefully
+  }
+}
+
+export function clearStoredPushOwnerUserId(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(PUSH_OWNER_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
 export async function getCurrentBrowserPushSubscription(): Promise<PushSubscription | null> {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
     return null;
@@ -172,6 +205,96 @@ export async function getCurrentBrowserPushSubscription(): Promise<PushSubscript
   } catch {
     return null;
   }
+}
+
+export async function relinquishForeignBrowserPushEndpoint(params: {
+  accessToken: string;
+  endpoint: string;
+}): Promise<{ ok: boolean; relinquished: boolean; error?: string }> {
+  try {
+    const res = await fetch('/api/push/relinquish-device', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+      body: JSON.stringify({ endpoint: params.endpoint }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const error = data?.error || 'Could not relinquish previous browser push endpoint.';
+      console.error('[push] Failed to relinquish previous account push endpoint:', {
+        status: res.status,
+        error,
+      });
+      return { ok: false, relinquished: false, error };
+    }
+    return {
+      ok: true,
+      relinquished: Boolean(data?.relinquished),
+    };
+  } catch (err) {
+    const error =
+      err instanceof Error
+        ? err.message
+        : 'Network error relinquishing previous account push endpoint.';
+    console.error('[push] Network error relinquishing previous account push endpoint:', error);
+    return { ok: false, relinquished: false, error };
+  }
+}
+
+export async function cleanupPushOnAccountSwitch(params: {
+  accessToken?: string | null;
+}): Promise<{
+  ok: boolean;
+  unsubscribed: boolean;
+  relinquished: boolean;
+  error?: string;
+}> {
+  const current = await getCurrentBrowserPushSubscription();
+  if (!current) {
+    clearStoredPushOwnerUserId();
+    return { ok: true, unsubscribed: false, relinquished: false };
+  }
+
+  let serverOk = true;
+  let relinquished = false;
+  let serverError: string | undefined;
+
+  if (params.accessToken && current.endpoint) {
+    const relRes = await relinquishForeignBrowserPushEndpoint({
+      accessToken: params.accessToken,
+      endpoint: current.endpoint,
+    });
+    serverOk = relRes.ok;
+    relinquished = relRes.relinquished;
+    serverError = relRes.error;
+  }
+
+  let unsubscribed = false;
+  let unsubError: string | undefined;
+  try {
+    unsubscribed = await current.unsubscribe();
+    if (!unsubscribed) {
+      unsubError = 'Browser push subscription unsubscribe returned false.';
+      console.error('[push] Failed to unsubscribe local browser push subscription on account switch.');
+    }
+  } catch (err) {
+    unsubError = err instanceof Error ? err.message : 'Browser push unsubscribe threw an error.';
+    console.error('[push] Error unsubscribing local browser push subscription on account switch:', unsubError);
+  }
+
+  if (unsubscribed) {
+    clearStoredPushOwnerUserId();
+  }
+
+  const ok = serverOk && unsubscribed;
+  return {
+    ok,
+    unsubscribed,
+    relinquished,
+    error: serverError || unsubError,
+  };
 }
 
 export async function fetchServerPushSubscriptions(
@@ -222,6 +345,7 @@ export async function enablePushForCurrentDevice(params: {
   accessToken: string;
   roleScope: PushRoleScope;
   deviceLabel?: string;
+  userId?: string | null;
 }): Promise<
   | { ok: true; subscription: ServerPushSubscriptionSummary; endpoint: string }
   | { ok: false; error: string; permission?: NotificationPermission | 'unsupported' }
@@ -305,6 +429,10 @@ export async function enablePushForCurrentDevice(params: {
       };
     }
 
+    if (params.userId) {
+      setStoredPushOwnerUserId(params.userId);
+    }
+
     return {
       ok: true,
       subscription: data.subscription as ServerPushSubscriptionSummary,
@@ -321,20 +449,40 @@ export async function enablePushForCurrentDevice(params: {
   }
 }
 
+function parseRemainingActiveScopes(data: unknown): PushRoleScope[] | null | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const raw = (data as Record<string, unknown>).remainingActiveScopes;
+  if (raw === null) return null;
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter((s): s is PushRoleScope => s === 'customer' || s === 'admin');
+}
+
+function shouldUnsubscribeLocally(
+  remainingActiveScopes: PushRoleScope[] | null | undefined,
+  skipLocalUnsubscribe?: boolean,
+): boolean {
+  if (skipLocalUnsubscribe) return false;
+  // If server returned null (could not verify other scopes), fail safe by NOT breaking the other scope.
+  if (remainingActiveScopes === null) return false;
+  if (Array.isArray(remainingActiveScopes)) {
+    return remainingActiveScopes.length === 0;
+  }
+  return true;
+}
+
 export async function removePushSubscriptionById(params: {
   accessToken: string;
   roleScope: PushRoleScope;
   subscriptionId: string;
   endpointToUnsubscribeLocally?: string | null;
-}): Promise<{ ok: boolean; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  localUnsubscribed?: boolean;
+  remainingActiveScopes?: PushRoleScope[] | null;
+  error?: string;
+}> {
   try {
-    if (params.endpointToUnsubscribeLocally) {
-      const current = await getCurrentBrowserPushSubscription();
-      if (current && current.endpoint === params.endpointToUnsubscribeLocally) {
-        await current.unsubscribe().catch(() => false);
-      }
-    }
-
+    // D4: Delete on server FIRST so server returns authoritative remainingActiveScopes for this endpoint.
     const res = await fetch(
       `${getPushApiBase(params.roleScope)}/${encodeURIComponent(params.subscriptionId)}`,
       {
@@ -344,11 +492,29 @@ export async function removePushSubscriptionById(params: {
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      return { ok: false, error: data?.error || 'Could not remove this device.' };
+      return { ok: false, localUnsubscribed: false, error: data?.error || 'Could not remove this device.' };
     }
-    return { ok: true };
+
+    const remainingActiveScopes = parseRemainingActiveScopes(data);
+    const deletedEndpoint =
+      typeof data?.deletedEndpoint === 'string' && data.deletedEndpoint.trim()
+        ? data.deletedEndpoint.trim()
+        : params.endpointToUnsubscribeLocally || null;
+
+    let localUnsubscribed = false;
+    if (deletedEndpoint && shouldUnsubscribeLocally(remainingActiveScopes, false)) {
+      const current = await getCurrentBrowserPushSubscription();
+      if (current && current.endpoint === deletedEndpoint) {
+        localUnsubscribed = await current.unsubscribe().catch(() => false);
+        if (localUnsubscribed) {
+          clearStoredPushOwnerUserId();
+        }
+      }
+    }
+
+    return { ok: true, localUnsubscribed, remainingActiveScopes };
   } catch {
-    return { ok: false, error: 'Network error while removing device.' };
+    return { ok: false, localUnsubscribed: false, error: 'Network error while removing device.' };
   }
 }
 
@@ -357,22 +523,20 @@ export async function disablePushOnCurrentDevice(params: {
   roleScope: PushRoleScope;
   fallbackEndpoint?: string | null;
   skipLocalUnsubscribe?: boolean;
-}): Promise<{ ok: boolean; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  localUnsubscribed?: boolean;
+  remainingActiveScopes?: PushRoleScope[] | null;
+  error?: string;
+}> {
   try {
-    const current = params.fallbackEndpoint
-      ? null
-      : await getCurrentBrowserPushSubscription();
+    const current = await getCurrentBrowserPushSubscription();
     const endpoint = params.fallbackEndpoint || current?.endpoint || null;
-    if (!params.skipLocalUnsubscribe) {
-      const subToClear = current || (await getCurrentBrowserPushSubscription());
-      if (subToClear) {
-        await subToClear.unsubscribe().catch(() => false);
-      }
-    }
     if (!endpoint) {
-      return { ok: true };
+      return { ok: true, localUnsubscribed: false, remainingActiveScopes: [] };
     }
 
+    // D4: Remove scope on server FIRST and only unsubscribe browser locally if NO active scope remains.
     const res = await fetch(
       `${getPushApiBase(params.roleScope)}?endpoint=${encodeURIComponent(endpoint)}`,
       {
@@ -382,34 +546,76 @@ export async function disablePushOnCurrentDevice(params: {
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      return { ok: false, error: data?.error || 'Could not disable notifications on this device.' };
+      return {
+        ok: false,
+        localUnsubscribed: false,
+        error: data?.error || 'Could not disable notifications on this device.',
+      };
     }
-    return { ok: true };
+
+    const remainingActiveScopes = parseRemainingActiveScopes(data);
+    let localUnsubscribed = false;
+    if (shouldUnsubscribeLocally(remainingActiveScopes, params.skipLocalUnsubscribe)) {
+      if (current && current.endpoint === endpoint) {
+        localUnsubscribed = await current.unsubscribe().catch(() => false);
+        if (localUnsubscribed) {
+          clearStoredPushOwnerUserId();
+        }
+      }
+    }
+
+    return { ok: true, localUnsubscribed, remainingActiveScopes };
   } catch {
-    return { ok: false, error: 'Network error disabling push notifications.' };
+    return { ok: false, localUnsubscribed: false, error: 'Network error disabling push notifications.' };
   }
 }
 
 export async function disableAllPushDevices(params: {
   accessToken: string;
   roleScope: PushRoleScope;
-}): Promise<{ ok: boolean; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  localUnsubscribed?: boolean;
+  remainingActiveScopes?: PushRoleScope[] | null;
+  error?: string;
+}> {
   try {
     const current = await getCurrentBrowserPushSubscription();
-    if (current) {
-      await current.unsubscribe().catch(() => false);
-    }
-    const res = await fetch(getPushApiBase(params.roleScope), {
+    const checkParam = current?.endpoint
+      ? `?checkEndpoint=${encodeURIComponent(current.endpoint)}`
+      : '';
+
+    // D4: Delete all devices in this scope on server FIRST, passing checkEndpoint so the server
+    // authoritatively confirms whether the other scope (customer/admin) still needs this browser endpoint.
+    const res = await fetch(`${getPushApiBase(params.roleScope)}${checkParam}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${params.accessToken}` },
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      return { ok: false, error: data?.error || 'Could not disable push notifications.' };
+      return {
+        ok: false,
+        localUnsubscribed: false,
+        error: data?.error || 'Could not disable push notifications.',
+      };
     }
-    return { ok: true };
+
+    const remainingActiveScopes = parseRemainingActiveScopes(data);
+    let localUnsubscribed = false;
+    if (current && shouldUnsubscribeLocally(remainingActiveScopes, false)) {
+      localUnsubscribed = await current.unsubscribe().catch(() => false);
+      if (localUnsubscribed) {
+        clearStoredPushOwnerUserId();
+      }
+    }
+
+    return { ok: true, localUnsubscribed, remainingActiveScopes };
   } catch {
-    return { ok: false, error: 'Network error disabling all notification devices.' };
+    return {
+      ok: false,
+      localUnsubscribed: false,
+      error: 'Network error disabling all notification devices.',
+    };
   }
 }
 

@@ -1192,7 +1192,8 @@ describe('F15 — Push outbox stale max-attempt terminal recovery', () => {
 
     const summary = await processPushOutbox(env, 10);
     expect(summary.processed).toBe(1);
-    expect(summary.sent).toBe(1);
+    expect(summary.sent).toBe(0);
+    expect(summary.partial).toBe(1);
     expect(summary.failed).toBe(0);
     expect(patchedBodies).toHaveLength(1);
     expect(patchedBodies[0]?.status).toBe('partial');

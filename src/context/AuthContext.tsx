@@ -5,8 +5,13 @@ import type { Session } from '@supabase/supabase-js';
 import { isSupabaseClientConfigured, supabase } from '../lib/supabaseClient';
 import { authService, type AuthUserProfile, type UserRole } from '../services/authService';
 import {
+  cleanupPushOnAccountSwitch,
+  clearStoredPushOwnerUserId,
   disablePushOnCurrentDevice,
   getCurrentBrowserPushSubscription,
+  getStoredPushOwnerUserId,
+  relinquishForeignBrowserPushEndpoint,
+  setStoredPushOwnerUserId,
 } from '../services/pushNotifications';
 
 interface AuthContextValue {
@@ -29,12 +34,95 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [isLoading, setIsLoading] = useState<boolean>(isSupabaseClientConfigured);
   const activeUserIdRef = useRef<string | null>(null);
   const activeRoleRef = useRef<UserRole>('guest');
+  const pushSyncChainRef = useRef<Promise<void>>(Promise.resolve());
 
-  const clearLocalBrowserPushSubscription = useCallback(() => {
-    return getCurrentBrowserPushSubscription()
-      .then((sub) => (sub ? sub.unsubscribe() : false))
-      .catch(() => false);
+  const enqueuePushSync = useCallback((task: () => Promise<void>): Promise<void> => {
+    const next = pushSyncChainRef.current.then(task, task);
+    pushSyncChainRef.current = next.catch((err) => {
+      console.error('[push] Auth push cleanup task failed:', err);
+    });
+    return next;
   }, []);
+
+  const clearLocalBrowserPushSubscription = useCallback(async () => {
+    try {
+      const sub = await getCurrentBrowserPushSubscription();
+      if (sub) {
+        const unsubscribed = await sub.unsubscribe();
+        if (!unsubscribed) {
+          console.error('[push] Failed to unsubscribe orphaned browser push subscription.');
+          return false;
+        }
+      }
+      clearStoredPushOwnerUserId();
+      return true;
+    } catch (err) {
+      console.error('[push] Error clearing local browser push subscription:', err);
+      return false;
+    }
+  }, []);
+
+  const reconcilePushIdentity = useCallback(
+    async (
+      nextUserId: string | null,
+      accessToken?: string | null,
+      forceClear = false,
+    ): Promise<void> => {
+      await enqueuePushSync(async () => {
+        const prevMemUserId = activeUserIdRef.current;
+        const storedOwnerId = getStoredPushOwnerUserId();
+        const priorOwnerId = prevMemUserId || storedOwnerId;
+
+        if (!nextUserId || forceClear) {
+          await clearLocalBrowserPushSubscription();
+          activeUserIdRef.current = null;
+          activeRoleRef.current = 'guest';
+          return;
+        }
+
+        // D3: Detect account switch both in-memory AND across hard reloads / OAuth callbacks.
+        if (priorOwnerId && priorOwnerId !== nextUserId) {
+          const cleanupRes = await cleanupPushOnAccountSwitch({ accessToken });
+          if (!cleanupRes.ok) {
+            console.error('[push] Account-switch push cleanup completed with errors:', cleanupRes.error);
+          }
+          activeRoleRef.current = 'guest';
+          activeUserIdRef.current = nextUserId;
+          return;
+        }
+
+        // Same-account reload OR first load on a browser with an existing PushSubscription:
+        // Never unsubscribe unnecessarily for the same user, but verify ownership if no stored
+        // owner ID existed yet (e.g. legacy browser before persistent owner tracking).
+        const currentSub = await getCurrentBrowserPushSubscription();
+        if (currentSub) {
+          if (!priorOwnerId && accessToken) {
+            const relRes = await relinquishForeignBrowserPushEndpoint({
+              accessToken,
+              endpoint: currentSub.endpoint,
+            });
+            if (relRes.ok && relRes.relinquished) {
+              // Endpoint belonged to a different account before persistent tracking existed —
+              // clear locally and never auto-subscribe the new account.
+              const unsubOk = await currentSub.unsubscribe().catch(() => false);
+              if (unsubOk) {
+                clearStoredPushOwnerUserId();
+              } else {
+                console.error('[push] Failed to unsubscribe relinquished legacy push endpoint.');
+              }
+            } else if (relRes.ok) {
+              setStoredPushOwnerUserId(nextUserId);
+            }
+          } else {
+            setStoredPushOwnerUserId(nextUserId);
+          }
+        }
+
+        activeUserIdRef.current = nextUserId;
+      });
+    },
+    [clearLocalBrowserPushSubscription, enqueuePushSync],
+  );
 
   const syncProfileWithRoleTransition = useCallback(
     async (user: NonNullable<Session['user']>, accessToken?: string | null) => {
@@ -44,7 +132,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       activeRoleRef.current = nextRole;
       setProfile(userProfile);
 
-      // F8: If the same signed-in user lost admin privileges, deactivate their admin-scoped
+      // F8 + D4: If the same signed-in user lost admin privileges, deactivate their admin-scoped
       // server push subscription without destroying their customer browser subscription.
       const wasAdmin = prevRole === 'admin' || prevRole === 'super_admin';
       const isNowAdmin = nextRole === 'admin' || nextRole === 'super_admin';
@@ -77,96 +165,91 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const { session: activeSession, user } = await authService.getSession();
       setSession(activeSession);
       if (user) {
-        if (activeUserIdRef.current && activeUserIdRef.current !== user.id) {
-          await clearLocalBrowserPushSubscription();
-        }
-        activeUserIdRef.current = user.id;
+        await reconcilePushIdentity(user.id, activeSession?.access_token);
         await syncProfileWithRoleTransition(user, activeSession?.access_token);
       } else {
-        // F8: No active authenticated session (including after session expiry while tab was closed)
+        // F8 + D3: No active authenticated session (including after session expiry while tab was closed)
         // — clear any orphaned browser PushSubscription so prior account notifications cannot persist.
-        await clearLocalBrowserPushSubscription();
-        activeUserIdRef.current = null;
-        activeRoleRef.current = 'guest';
+        await reconcilePushIdentity(null, null, true);
         setProfile(null);
       }
     } finally {
       setIsLoading(false);
     }
-  }, [clearLocalBrowserPushSubscription, syncProfileWithRoleTransition]);
+  }, [reconcilePushIdentity, syncProfileWithRoleTransition]);
 
   useEffect(() => {
-    loadSessionProfile();
+    void loadSessionProfile();
 
     if (!supabase) return;
     const { data: listener } = supabase.auth.onAuthStateChange((event, nextSession) => {
       const nextUserId = nextSession?.user?.id || null;
-      const prevUserId = activeUserIdRef.current;
       const isSignedOutOrExpired =
-        event === 'SIGNED_OUT' || (Boolean(prevUserId) && !nextUserId);
-      const isAccountSwitched =
-        Boolean(prevUserId) && Boolean(nextUserId) && prevUserId !== nextUserId;
+        event === 'SIGNED_OUT' || !nextUserId;
 
-      if (isSignedOutOrExpired || isAccountSwitched) {
-        // F8: Forced logout, session expiry, or account switch in same browser —
-        // always clear the browser PushSubscription immediately.
-        void clearLocalBrowserPushSubscription();
-      }
-
-      if (isSignedOutOrExpired || isAccountSwitched) {
-        activeRoleRef.current = 'guest';
-      }
-      activeUserIdRef.current = nextUserId;
       setSession(nextSession);
-      if (nextSession?.user) {
-        syncProfileWithRoleTransition(nextSession.user, nextSession.access_token).catch(() => {
-          activeRoleRef.current = 'guest';
-          setProfile(null);
-        });
-      } else {
+
+      void reconcilePushIdentity(
+        nextUserId,
+        nextSession?.access_token,
+        isSignedOutOrExpired,
+      ).then(() => {
+        if (nextSession?.user) {
+          return syncProfileWithRoleTransition(nextSession.user, nextSession.access_token).catch(() => {
+            activeRoleRef.current = 'guest';
+            setProfile(null);
+          });
+        }
         activeRoleRef.current = 'guest';
         setProfile(null);
-      }
+        return undefined;
+      });
       setIsLoading(false);
     });
 
     return () => {
       listener.subscription.unsubscribe();
     };
-  }, [clearLocalBrowserPushSubscription, loadSessionProfile, syncProfileWithRoleTransition]);
+  }, [loadSessionProfile, reconcilePushIdentity, syncProfileWithRoleTransition]);
 
   const signOut = useCallback(async () => {
-    const token = session?.access_token || null;
-    const currentSub = await getCurrentBrowserPushSubscription().catch(() => null);
-    const currentEndpoint = currentSub?.endpoint || null;
+    await enqueuePushSync(async () => {
+      const token = session?.access_token || null;
+      const currentSub = await getCurrentBrowserPushSubscription().catch(() => null);
+      const currentEndpoint = currentSub?.endpoint || null;
 
-    if (token && currentEndpoint) {
-      // Read endpoint once before unsubscribing so BOTH customer and admin server DELETEs receive it.
-      await Promise.allSettled([
-        disablePushOnCurrentDevice({
-          accessToken: token,
-          roleScope: 'customer',
-          fallbackEndpoint: currentEndpoint,
-          skipLocalUnsubscribe: true,
-        }),
-        disablePushOnCurrentDevice({
-          accessToken: token,
-          roleScope: 'admin',
-          fallbackEndpoint: currentEndpoint,
-          skipLocalUnsubscribe: true,
-        }),
-      ]);
-    }
-    if (currentSub) {
-      await currentSub.unsubscribe().catch(() => false);
-    }
+      if (token && currentEndpoint) {
+        // Read endpoint once before unsubscribing so BOTH customer and admin server DELETEs receive it.
+        await Promise.allSettled([
+          disablePushOnCurrentDevice({
+            accessToken: token,
+            roleScope: 'customer',
+            fallbackEndpoint: currentEndpoint,
+            skipLocalUnsubscribe: true,
+          }),
+          disablePushOnCurrentDevice({
+            accessToken: token,
+            roleScope: 'admin',
+            fallbackEndpoint: currentEndpoint,
+            skipLocalUnsubscribe: true,
+          }),
+        ]);
+      }
+      if (currentSub) {
+        const unsubOk = await currentSub.unsubscribe().catch(() => false);
+        if (!unsubOk) {
+          console.error('[push] Failed to unsubscribe local browser push during sign-out.');
+        }
+      }
+      clearStoredPushOwnerUserId();
+    });
 
     await authService.logout();
     activeUserIdRef.current = null;
     activeRoleRef.current = 'guest';
     setSession(null);
     setProfile(null);
-  }, [session]);
+  }, [enqueuePushSync, session]);
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -192,4 +275,8 @@ export function useAuth(): AuthContextValue {
     throw new Error('useAuth must be used inside AuthProvider');
   }
   return ctx;
+}
+
+export function useOptionalAuth(): AuthContextValue | undefined {
+  return useContext(AuthContext);
 }

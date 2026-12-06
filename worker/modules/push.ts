@@ -202,6 +202,7 @@ export function getRequiredAdminPermissionForPushEvent(eventType: string): Admin
 export interface PushOutboxFlushSummary {
   processed: number;
   sent: number;
+  partial: number;
   retried: number;
   failed: number;
   skipped: number;
@@ -775,12 +776,102 @@ async function upsertSubscriptionForUser(
   });
 }
 
+async function listActiveScopesForUserEndpoint(
+  env: Env,
+  userId: string,
+  endpoint: string,
+): Promise<{ ok: true; scopes: Array<'customer' | 'admin'> } | { ok: false; scopes: Array<'customer' | 'admin'> }> {
+  const trimmedEndpoint = endpoint.trim();
+  if (!trimmedEndpoint) {
+    return { ok: true, scopes: [] };
+  }
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      `push_subscriptions?user_id=eq.${encodeURIComponent(userId)}&endpoint=eq.${encodeURIComponent(trimmedEndpoint)}&is_active=eq.true&select=role_scope`,
+      { method: 'GET' },
+    );
+    if (!res || !res.ok) {
+      return { ok: false, scopes: [] };
+    }
+    const rows = (await res.json().catch(() => [])) as Array<{ role_scope?: string }>;
+    const scopeSet = new Set<'customer' | 'admin'>();
+    for (const row of rows) {
+      if (row.role_scope === 'admin' || row.role_scope === 'customer') {
+        scopeSet.add(row.role_scope);
+      }
+    }
+    return { ok: true, scopes: Array.from(scopeSet) };
+  }
+
+  const scopeSet = new Set<'customer' | 'admin'>();
+  for (const sub of runtimeState.pushSubscriptions) {
+    if (sub.userId === userId && sub.endpoint === trimmedEndpoint && sub.isActive) {
+      scopeSet.add(sub.roleScope);
+    }
+  }
+  return { ok: true, scopes: Array.from(scopeSet) };
+}
+
+async function relinquishForeignPushEndpoint(
+  env: Env,
+  params: { callingUserId: string; endpoint: string },
+): Promise<{ ok: true; deactivatedCount: number } | { ok: false; error: string }> {
+  const endpoint = params.endpoint.trim();
+
+  if (isSupabaseConfigured(env)) {
+    const rpcRes = await supabaseAdminFetch(env, 'rpc/relinquish_push_endpoint_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_calling_user_id: params.callingUserId,
+        p_endpoint: endpoint,
+      }),
+    });
+    if (!rpcRes || !rpcRes.ok) {
+      const errMsg = rpcRes
+        ? (
+            await inspectSupabaseError(
+              'push_relinquish_endpoint',
+              rpcRes,
+              'Could not relinquish prior browser push subscription.',
+            )
+          ).safeMessage
+        : 'Database unavailable.';
+      return { ok: false, error: errMsg };
+    }
+    const rows = (await rpcRes.json().catch(() => [])) as Array<{
+      ok?: boolean;
+      deactivated_count?: number;
+    }>;
+    const first = Array.isArray(rows) ? rows[0] : rows;
+    return {
+      ok: true,
+      deactivatedCount: Math.max(0, Number(first?.deactivated_count || 0)),
+    };
+  }
+
+  return withKeyLock(`push_endpoint:${endpoint}`, async () => {
+    const nowIso = new Date().toISOString();
+    let deactivatedCount = 0;
+    for (const sub of runtimeState.pushSubscriptions) {
+      if (sub.endpoint === endpoint && sub.userId !== params.callingUserId && sub.isActive) {
+        sub.isActive = false;
+        sub.lastError = 'Endpoint relinquished after browser account switch';
+        sub.updatedAt = nowIso;
+        deactivatedCount += 1;
+      }
+    }
+    return { ok: true, deactivatedCount };
+  });
+}
+
 async function deleteSubscriptionForUser(
   env: Env,
   params: { userId: string; roleScope: 'customer' | 'admin'; id?: string; endpoint?: string },
-): Promise<{ ok: boolean; deletedCount: number; error?: string }> {
+): Promise<{ ok: boolean; deletedCount: number; deletedEndpoints: string[]; error?: string }> {
   if (params.id && !UUID_REGEX.test(params.id) && isSupabaseConfigured(env)) {
-    return { ok: false, deletedCount: 0, error: 'Invalid subscription ID format.' };
+    return { ok: false, deletedCount: 0, deletedEndpoints: [], error: 'Invalid subscription ID format.' };
   }
 
   if (isSupabaseConfigured(env)) {
@@ -800,20 +891,33 @@ async function deleteSubscriptionForUser(
         ? (await inspectSupabaseError('push_unsubscribe', res, 'Failed to remove push subscription.'))
             .safeMessage
         : 'Database unavailable.';
-      return { ok: false, deletedCount: 0, error: errMsg };
+      return { ok: false, deletedCount: 0, deletedEndpoints: [], error: errMsg };
     }
-    const deleted = (await res.json()) as unknown[];
-    return { ok: true, deletedCount: deleted.length };
+    const deleted = (await res.json()) as Array<{ endpoint?: string }>;
+    const deletedEndpoints = Array.from(
+      new Set(
+        deleted
+          .map((row) => (typeof row?.endpoint === 'string' ? row.endpoint.trim() : ''))
+          .filter(Boolean),
+      ),
+    );
+    return { ok: true, deletedCount: deleted.length, deletedEndpoints };
   }
 
+  const removedEndpoints = new Set<string>();
   const before = runtimeState.pushSubscriptions.length;
   runtimeState.pushSubscriptions = runtimeState.pushSubscriptions.filter((s) => {
     if (s.userId !== params.userId || s.roleScope !== params.roleScope) return true;
     if (params.id && s.id !== params.id) return true;
     if (params.endpoint && s.endpoint !== params.endpoint) return true;
+    removedEndpoints.add(s.endpoint);
     return false;
   });
-  return { ok: true, deletedCount: before - runtimeState.pushSubscriptions.length };
+  return {
+    ok: true,
+    deletedCount: before - runtimeState.pushSubscriptions.length,
+    deletedEndpoints: Array.from(removedEndpoints),
+  };
 }
 
 async function removeExpiredSubscriptionById(env: Env, subscriptionId: string): Promise<void> {
@@ -1325,6 +1429,7 @@ export async function processPushOutbox(
   const summary: PushOutboxFlushSummary = {
     processed: 0,
     sent: 0,
+    partial: 0,
     retried: 0,
     failed: 0,
     skipped: 0,
@@ -1382,7 +1487,7 @@ export async function processPushOutbox(
           priorDeliveredCount = sentLookup.ok ? sentLookup.ids.size : 0;
           if (priorDeliveredCount > 0) {
             finalLookupStatus = 'partial';
-            summary.sent += 1;
+            summary.partial += 1;
           } else {
             summary.failed += 1;
           }
@@ -1424,7 +1529,7 @@ export async function processPushOutbox(
         const alreadySentCount = sentLookup.ok ? sentLookup.ids.size : 0;
         const noSubStatus: LocalPushOutboxRecord['status'] =
           alreadySentCount > 0 ? 'partial' : 'skipped';
-        if (alreadySentCount > 0) summary.sent += 1;
+        if (alreadySentCount > 0) summary.partial += 1;
         else summary.skipped += 1;
         await supabaseAdminFetch(
           env,
@@ -1475,8 +1580,10 @@ export async function processPushOutbox(
         summary.retried += 1;
       } else if (finalStatus === 'failed') {
         summary.failed += 1;
-      } else if (finalStatus === 'sent' || finalStatus === 'partial') {
+      } else if (finalStatus === 'sent') {
         summary.sent += 1;
+      } else if (finalStatus === 'partial') {
+        summary.partial += 1;
       } else {
         summary.skipped += 1;
       }
@@ -1518,7 +1625,7 @@ export async function processPushOutbox(
       row.lastError =
         row.lastError || 'Exceeded maximum push delivery attempts after stale worker claim.';
       row.updatedAt = nowIso;
-      if (row.status === 'partial') summary.sent += 1;
+      if (row.status === 'partial') summary.partial += 1;
       else summary.failed += 1;
     } else if (isStaleProcessing && row.attemptCount < row.maxAttempts) {
       row.status = 'pending';
@@ -1554,7 +1661,7 @@ export async function processPushOutbox(
       if (exhausted && row.deliveredCount > 0) {
         row.status = 'partial';
         row.sentAt = row.sentAt || nowIso;
-        summary.sent += 1;
+        summary.partial += 1;
       } else if (exhausted) {
         row.status = 'failed';
         summary.failed += 1;
@@ -1580,7 +1687,7 @@ export async function processPushOutbox(
         row.status = 'partial';
         row.sentAt = row.sentAt || nowIso;
         row.lastError = 'Remaining target devices became inactive';
-        summary.sent += 1;
+        summary.partial += 1;
       } else {
         row.status = 'skipped';
         row.lastError = 'No active push subscriptions remain';
@@ -1622,9 +1729,12 @@ export async function processPushOutbox(
       summary.retried += 1;
     } else if (finalStatus === 'failed') {
       summary.failed += 1;
-    } else if (finalStatus === 'sent' || finalStatus === 'partial') {
+    } else if (finalStatus === 'sent') {
       row.sentAt = row.sentAt || nowIso;
       summary.sent += 1;
+    } else if (finalStatus === 'partial') {
+      row.sentAt = row.sentAt || nowIso;
+      summary.partial += 1;
     } else {
       summary.skipped += 1;
     }
@@ -1845,6 +1955,48 @@ export async function handlePushRoutes(
     return jsonResponse(getPublicPushConfig(env));
   }
 
+  // 1b. D3: Narrowly scoped server-validated relinquishment of a browser push endpoint
+  // previously owned by a DIFFERENT account after account switch / hard-reload OAuth login.
+  // Never deletes unrelated devices, never modifies caller's own subscriptions, and never auto-subscribes.
+  if (pathname === '/api/push/relinquish-device' && request.method === 'POST') {
+    const auth = await requireCustomer(request, env);
+    if (!auth.authorized) return auth.response;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'push_relinquish_device',
+      limit: 20,
+      windowSeconds: 300,
+      identifier: auth.user.id,
+      identifierLimit: 20,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 4096);
+    if (!parsed.ok) return parsed.response;
+
+    const rawEndpoint = typeof parsed.data.endpoint === 'string' ? parsed.data.endpoint.trim() : '';
+    if (!rawEndpoint || !isValidPushEndpointUrl(rawEndpoint)) {
+      return jsonError(
+        'A valid browser push subscription endpoint is required.',
+        400,
+        'INVALID_PUSH_ENDPOINT',
+      );
+    }
+
+    const result = await relinquishForeignPushEndpoint(env, {
+      callingUserId: auth.user.id,
+      endpoint: rawEndpoint,
+    });
+    if (!result.ok) {
+      return jsonError(result.error, 503, 'PUSH_RELINQUISH_FAILED');
+    }
+
+    return jsonResponse({
+      ok: true,
+      relinquished: result.deactivatedCount > 0,
+    });
+  }
+
   // 2. Customer Push Subscriptions (`requireCustomer`)
   if (pathname === '/api/customer/push/subscriptions' && request.method === 'GET') {
     const auth = await requireCustomer(request, env);
@@ -1917,6 +2069,7 @@ export async function handlePushRoutes(
 
     const url = new URL(request.url);
     const endpointParam = url.searchParams.get('endpoint')?.trim() || undefined;
+    const checkEndpointParam = url.searchParams.get('checkEndpoint')?.trim() || undefined;
     const res = await deleteSubscriptionForUser(env, {
       userId: auth.user.id,
       roleScope: 'customer',
@@ -1925,7 +2078,16 @@ export async function handlePushRoutes(
     if (!res.ok) {
       return jsonError(res.error || 'Could not remove push subscriptions.', 400, 'PUSH_DELETE_FAILED');
     }
-    return jsonResponse({ ok: true, deletedCount: res.deletedCount });
+    const targetEndpoint = endpointParam || checkEndpointParam;
+    const remainingLookup = targetEndpoint
+      ? await listActiveScopesForUserEndpoint(env, auth.user.id, targetEndpoint)
+      : { ok: true as const, scopes: [] as Array<'customer' | 'admin'> };
+    return jsonResponse({
+      ok: true,
+      deletedCount: res.deletedCount,
+      deletedEndpoint: res.deletedEndpoints[0] ?? null,
+      remainingActiveScopes: remainingLookup.ok ? remainingLookup.scopes : null,
+    });
   }
 
   if (
@@ -1953,7 +2115,16 @@ export async function handlePushRoutes(
     if (res.deletedCount === 0) {
       return jsonError('Push subscription not found.', 404, 'PUSH_SUBSCRIPTION_NOT_FOUND');
     }
-    return jsonResponse({ ok: true, deletedCount: res.deletedCount });
+    const deletedEndpoint = res.deletedEndpoints[0] ?? null;
+    const remainingLookup = deletedEndpoint
+      ? await listActiveScopesForUserEndpoint(env, auth.user.id, deletedEndpoint)
+      : { ok: true as const, scopes: [] as Array<'customer' | 'admin'> };
+    return jsonResponse({
+      ok: true,
+      deletedCount: res.deletedCount,
+      deletedEndpoint,
+      remainingActiveScopes: remainingLookup.ok ? remainingLookup.scopes : null,
+    });
   }
 
   // 2b. Customer Push Notification Preferences (`requireCustomer`)
@@ -2082,6 +2253,7 @@ export async function handlePushRoutes(
 
     const url = new URL(request.url);
     const endpointParam = url.searchParams.get('endpoint')?.trim() || undefined;
+    const checkEndpointParam = url.searchParams.get('checkEndpoint')?.trim() || undefined;
     const res = await deleteSubscriptionForUser(env, {
       userId: guard.actor.id,
       roleScope: 'admin',
@@ -2090,7 +2262,16 @@ export async function handlePushRoutes(
     if (!res.ok) {
       return jsonError(res.error || 'Could not remove admin push subscriptions.', 400, 'PUSH_DELETE_FAILED');
     }
-    return jsonResponse({ ok: true, deletedCount: res.deletedCount });
+    const targetEndpoint = endpointParam || checkEndpointParam;
+    const remainingLookup = targetEndpoint
+      ? await listActiveScopesForUserEndpoint(env, guard.actor.id, targetEndpoint)
+      : { ok: true as const, scopes: [] as Array<'customer' | 'admin'> };
+    return jsonResponse({
+      ok: true,
+      deletedCount: res.deletedCount,
+      deletedEndpoint: res.deletedEndpoints[0] ?? null,
+      remainingActiveScopes: remainingLookup.ok ? remainingLookup.scopes : null,
+    });
   }
 
   if (
@@ -2118,7 +2299,16 @@ export async function handlePushRoutes(
     if (res.deletedCount === 0) {
       return jsonError('Admin push subscription not found.', 404, 'PUSH_SUBSCRIPTION_NOT_FOUND');
     }
-    return jsonResponse({ ok: true, deletedCount: res.deletedCount });
+    const deletedEndpoint = res.deletedEndpoints[0] ?? null;
+    const remainingLookup = deletedEndpoint
+      ? await listActiveScopesForUserEndpoint(env, guard.actor.id, deletedEndpoint)
+      : { ok: true as const, scopes: [] as Array<'customer' | 'admin'> };
+    return jsonResponse({
+      ok: true,
+      deletedCount: res.deletedCount,
+      deletedEndpoint,
+      remainingActiveScopes: remainingLookup.ok ? remainingLookup.scopes : null,
+    });
   }
 
   // 3b. Admin Push Notification Preferences (`requireAdmin` with `dashboard:read`)

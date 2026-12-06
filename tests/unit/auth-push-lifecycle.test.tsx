@@ -13,6 +13,9 @@ const mocks = vi.hoisted(() => ({
   logout: vi.fn(),
   getCurrentBrowserPushSubscription: vi.fn(),
   disablePushOnCurrentDevice: vi.fn(),
+  relinquishForeignBrowserPushEndpoint: vi.fn(),
+  cleanupPushOnAccountSwitch: vi.fn(),
+  storedOwnerId: null as string | null,
 }));
 
 vi.mock('../../src/lib/supabaseClient', () => ({
@@ -39,6 +42,16 @@ vi.mock('../../src/services/pushNotifications', () => ({
   getCurrentBrowserPushSubscription: (...args: unknown[]) =>
     mocks.getCurrentBrowserPushSubscription(...args),
   disablePushOnCurrentDevice: (...args: unknown[]) => mocks.disablePushOnCurrentDevice(...args),
+  relinquishForeignBrowserPushEndpoint: (...args: unknown[]) =>
+    mocks.relinquishForeignBrowserPushEndpoint(...args),
+  cleanupPushOnAccountSwitch: (...args: unknown[]) => mocks.cleanupPushOnAccountSwitch(...args),
+  getStoredPushOwnerUserId: () => mocks.storedOwnerId,
+  setStoredPushOwnerUserId: (id: string | null | undefined) => {
+    mocks.storedOwnerId = id ? id.trim() : null;
+  },
+  clearStoredPushOwnerUserId: () => {
+    mocks.storedOwnerId = null;
+  },
 }));
 
 import { AuthProvider, useAuth } from '../../src/context/AuthContext';
@@ -64,13 +77,21 @@ describe('F8 — AuthContext push subscription lifecycle cleanup', () => {
 
   beforeEach(() => {
     mocks.authCallback = null;
+    mocks.storedOwnerId = null;
     latestAuth = null;
     unsubscribeSpy = vi.fn(async () => true);
     mocks.getCurrentBrowserPushSubscription.mockResolvedValue({
       endpoint: 'https://fcm.googleapis.com/fcm/send/browser-sub-f8',
       unsubscribe: unsubscribeSpy,
     });
-    mocks.disablePushOnCurrentDevice.mockResolvedValue({ ok: true });
+    mocks.disablePushOnCurrentDevice.mockResolvedValue({ ok: true, localUnsubscribed: false });
+    mocks.relinquishForeignBrowserPushEndpoint.mockResolvedValue({ ok: true, relinquished: false });
+    mocks.cleanupPushOnAccountSwitch.mockImplementation(async () => {
+      const sub = await mocks.getCurrentBrowserPushSubscription();
+      if (sub) await sub.unsubscribe();
+      mocks.storedOwnerId = null;
+      return { ok: true, unsubscribed: true, relinquished: true };
+    });
     mocks.logout.mockResolvedValue(undefined);
     mocks.getSession.mockResolvedValue({
       session: makeSession('user-a', 'tok-a'),

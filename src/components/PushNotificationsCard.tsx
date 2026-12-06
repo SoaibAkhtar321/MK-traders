@@ -32,17 +32,24 @@ import {
   type ServerPushSubscriptionSummary,
 } from '../services/pushNotifications';
 
+import { useOptionalAuth } from '../context/AuthContext';
+
 interface PushNotificationsCardProps {
   roleScope: PushRoleScope;
   accessToken: string | null;
+  userId?: string | null;
   id?: string;
 }
 
 export function PushNotificationsCard({
   roleScope,
   accessToken,
+  userId,
   id,
 }: PushNotificationsCardProps) {
+  const optionalAuth = useOptionalAuth();
+  const effectiveUserId =
+    userId ?? optionalAuth?.profile?.id ?? optionalAuth?.session?.user?.id ?? null;
   const [support, setSupport] = useState<BrowserPushSupportState>(() => ({
     supported: true,
     secureContext: true,
@@ -77,6 +84,11 @@ export function PushNotificationsCard({
 
     if (!accessToken) {
       setSubscriptions([]);
+      setPreferences(
+        roleScope === 'admin'
+          ? { ...DEFAULT_ADMIN_PUSH_PREFERENCES }
+          : { ...DEFAULT_CUSTOMER_PUSH_PREFERENCES },
+      );
       return;
     }
 
@@ -162,7 +174,11 @@ export function PushNotificationsCard({
     if (!accessToken) return;
     setFeedback(null);
     setMutating(true);
-    const res = await enablePushForCurrentDevice({ accessToken, roleScope });
+    const res = await enablePushForCurrentDevice({
+      accessToken,
+      roleScope,
+      userId: effectiveUserId,
+    });
     setMutating(false);
 
     setSupport(detectWebPushSupport());
@@ -197,7 +213,9 @@ export function PushNotificationsCard({
       setFeedback({ type: 'error', text: res.error || 'Could not disable notifications.' });
       return;
     }
-    setLocalEndpoint(null);
+    if (res.localUnsubscribed) {
+      setLocalEndpoint(null);
+    }
     setFeedback({ type: 'success', text: 'Push notifications disabled for this browser.' });
     await loadState();
   };
@@ -218,7 +236,7 @@ export function PushNotificationsCard({
       setFeedback({ type: 'error', text: res.error || 'Could not remove device.' });
       return;
     }
-    if (localEndpoint && localEndpoint === sub.endpoint) {
+    if (res.localUnsubscribed && localEndpoint && localEndpoint === sub.endpoint) {
       setLocalEndpoint(null);
     }
     setFeedback({ type: 'success', text: `Removed "${sub.deviceLabel}" from notifications.` });
@@ -236,7 +254,9 @@ export function PushNotificationsCard({
       setFeedback({ type: 'error', text: res.error || 'Could not disable all devices.' });
       return;
     }
-    setLocalEndpoint(null);
+    if (res.localUnsubscribed) {
+      setLocalEndpoint(null);
+    }
     setFeedback({ type: 'success', text: 'Push notifications disabled across all devices.' });
     await loadState();
   };
