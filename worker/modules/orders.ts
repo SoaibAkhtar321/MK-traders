@@ -31,11 +31,13 @@ import {
   isSupabaseConfigured,
   listPaymentsForOrder,
   loadPersistedGatewayPrefs,
+  quarantineWebhookProcessing,
   recordAuditLog,
   recordOrderEvent,
   recordStockMovement,
   runtimeState,
   supabaseAdminFetch,
+  upsertFinancialReconciliationRecord,
   upsertPaymentLedger,
   upsertRuntimeOrder,
   withKeyLock,
@@ -3565,25 +3567,37 @@ export async function handleOrderRoutes(
     let refundSubunits: number;
     let requestedAmountINR: number;
     if (parsed.data.amountSubunits !== undefined && parsed.data.amountSubunits !== null) {
-      const parsedSubunitsNum = Number(parsed.data.amountSubunits);
+      const rawSubunits = parsed.data.amountSubunits;
       if (
-        !Number.isFinite(parsedSubunitsNum) ||
-        !Number.isInteger(parsedSubunitsNum) ||
-        parsedSubunitsNum <= 0
+        typeof rawSubunits !== 'number' ||
+        !Number.isSafeInteger(rawSubunits) ||
+        rawSubunits <= 0
       ) {
         return jsonError(
-          'Refund amount in minor units must be a positive integer.',
+          'Refund amount in minor units must be a positive safe integer.',
           400,
           'INVALID_REFUND_AMOUNT',
         );
       }
-      refundSubunits = parsedSubunitsNum;
+      refundSubunits = rawSubunits;
       if (remainingRefundableSubunits > 0 && refundSubunits >= remainingRefundableSubunits) {
         requestedAmountINR = remainingRefundableINR;
       } else if (orderCurrency === 'INR') {
         requestedAmountINR = Number((refundSubunits / 100).toFixed(2));
       } else if (orderTotalSubunits > 0) {
-        requestedAmountINR = Number(((refundSubunits / orderTotalSubunits) * orderTotal).toFixed(2));
+        const proportionalINR = Number(((refundSubunits / orderTotalSubunits) * orderTotal).toFixed(2));
+        if (
+          remainingRefundableSubunits > 0 &&
+          refundSubunits < remainingRefundableSubunits &&
+          remainingRefundableINR >= 0.02
+        ) {
+          requestedAmountINR = Math.min(
+            proportionalINR,
+            Number((remainingRefundableINR - 0.01).toFixed(2)),
+          );
+        } else {
+          requestedAmountINR = proportionalINR;
+        }
       } else {
         requestedAmountINR = 0;
       }
@@ -3602,6 +3616,19 @@ export async function handleOrderRoutes(
         refundSubunits = Math.round(requestedAmountINR * 100);
       } else if (orderTotal > 0) {
         refundSubunits = Math.round((requestedAmountINR / orderTotal) * orderTotalSubunits);
+        if (remainingRefundableSubunits > 1 && refundSubunits >= remainingRefundableSubunits) {
+          refundSubunits = remainingRefundableSubunits - 1;
+        }
+        if (
+          remainingRefundableSubunits > 0 &&
+          refundSubunits < remainingRefundableSubunits &&
+          remainingRefundableINR >= 0.02
+        ) {
+          requestedAmountINR = Math.min(
+            requestedAmountINR,
+            Number((remainingRefundableINR - 0.01).toFixed(2)),
+          );
+        }
       } else {
         refundSubunits = 0;
       }
@@ -4145,8 +4172,69 @@ export async function handleOrderRoutes(
         order_payment_status?: string;
       }>;
       const finRow = Array.isArray(finRows) ? finRows[0] : finRows;
+      const finCode = finRow?.code || finRow?.status;
       if (!finRow || finRow.ok !== true) {
-        if (finRow?.code === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT') {
+        if (finCode === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT') {
+          if (gatewayRefundId) {
+            await quarantineWebhookProcessing(
+              env,
+              provider,
+              `admin_refund_conflict:${orderNumber}:${gatewayRefundId}`,
+              'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+              `Admin refund ${reservedRefundId} returned gateway refund ID ${gatewayRefundId} already belonging to another order.`,
+              orderNumber,
+              true,
+            );
+          }
+          await upsertFinancialReconciliationRecord(env, {
+            dedupKey: `cross_order_refund:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`,
+            recordType: 'cross_order_refund_conflict',
+            orderNumber,
+            provider,
+            gatewayRefundId,
+            refundId: reservedRefundId,
+            currency: orderCurrency,
+            minorUnits: refundSubunits,
+            observedINR: requestedAmountINR,
+            details: {
+              source: 'admin_refund_phase3',
+              gatewayOutcome,
+            },
+          });
+          await recordOrderEvent(env, {
+            orderNumber,
+            eventType: 'cross_order_refund_conflict',
+            title: `Cross-order gateway refund ID conflict (${gatewayRefundId || reservedRefundId})`,
+            details: {
+              refundId: reservedRefundId,
+              provider,
+              gatewayRefundId,
+              amountSubunits: refundSubunits,
+              currency: orderCurrency,
+            },
+            actorUserId: guard.actor.id,
+            actorRole: guard.actor.role,
+          });
+          await recordAuditLog(env, {
+            actorUserId: guard.actor.id,
+            actorRole: guard.actor.role,
+            action: 'cross_order_refund_conflict',
+            entityType: 'payment',
+            entityId: orderNumber,
+            changes: {
+              refundId: reservedRefundId,
+              provider,
+              gatewayRefundId,
+              amountSubunits: refundSubunits,
+              currency: orderCurrency,
+            },
+          });
+          await dispatchAdminAlertPush(env, {
+            event: 'admin_refund_action',
+            orderNumber,
+            provider,
+            eventKeySuffix: `cross_order_conflict:${gatewayRefundId || reservedRefundId}`,
+          });
           return jsonError(
             'Gateway refund ID belongs to a different order; refund finalization aborted.',
             409,
@@ -4154,9 +4242,9 @@ export async function handleOrderRoutes(
           );
         }
         return jsonError(
-          `Refund finalization was rejected by database state protection (current status: ${finRow?.status || 'unknown'}). Run reconciliation to verify final state.`,
+          `Refund finalization was rejected by database state protection (current status: ${finRow?.status || finCode || 'unknown'}). Run reconciliation to verify final state.`,
           409,
-          finRow?.code || 'REFUND_FINALIZE_CONFLICT',
+          finCode || 'REFUND_FINALIZE_CONFLICT',
         );
       }
       cumulativeRefundedSubunits = Number(finRow.cumulative_refunded_subunits || 0);
@@ -4167,9 +4255,16 @@ export async function handleOrderRoutes(
     } else {
       let localTerminalConflict = false;
       let localCrossOrderConflict = false;
+      let conflictingOrderNumber: string | null = null;
       let localConflictStatus = 'unknown';
       await withKeyLock(`order_refund:${orderNumber}`, async () => {
         const target = runtimeState.orderRefunds.find((r) => r.id === reservedRefundId);
+        const preProcessedINR = Number(
+          runtimeState.orderRefunds
+            .filter((r) => r.orderNumber === orderNumber && r.status === 'processed')
+            .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0)
+            .toFixed(2),
+        );
         if (target) {
           if (gatewayRefundId) {
             const crossOrderDup = runtimeState.orderRefunds.find(
@@ -4181,6 +4276,7 @@ export async function handleOrderRoutes(
             );
             if (crossOrderDup) {
               localCrossOrderConflict = true;
+              conflictingOrderNumber = crossOrderDup.orderNumber;
               return;
             }
           }
@@ -4205,25 +4301,102 @@ export async function handleOrderRoutes(
             (r) => String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
           )
           .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
+        const postProcessedINR = Number(
+          processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0).toFixed(2),
+        );
+        const deltaINR = Number(Math.max(0, postProcessedINR - preProcessedINR).toFixed(2));
         cumulativeRefundedINR = Number(
-          Math.min(
-            orderTotal,
-            processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0),
+          Math.max(
+            legacyRefundedINR,
+            Math.min(orderTotal, Math.max(legacyRefundedINR + deltaINR, postProcessedINR)),
           ).toFixed(2),
         );
-        if (cumulativeRefundedSubunits <= 0) {
+        if (
+          orderTotalSubunits > 0 &&
+          cumulativeRefundedSubunits >= orderTotalSubunits &&
+          orderTotal > cumulativeRefundedINR &&
+          orderTotal - cumulativeRefundedINR <= 1.0
+        ) {
+          cumulativeRefundedINR = Number(Math.max(legacyRefundedINR, orderTotal).toFixed(2));
+        }
+        if (cumulativeRefundedSubunits <= 0 && cumulativeRefundedINR <= 0) {
           cumulativeRefundedINR = Number(legacyRefundedINR.toFixed(2));
           nextPaymentStatus = (existing.paymentStatus as PaymentStatusValue) || 'paid';
+        } else if (existing.paymentStatus === 'refunded') {
+          nextPaymentStatus = 'refunded';
         } else if (
-          cumulativeRefundedSubunits >= orderTotalSubunits ||
-          (orderTotal > 0 && cumulativeRefundedINR >= orderTotal)
+          (orderTotalSubunits > 0 && cumulativeRefundedSubunits >= orderTotalSubunits) ||
+          (orderTotalSubunits <= 0 && orderTotal > 0 && cumulativeRefundedINR >= orderTotal)
         ) {
           nextPaymentStatus = 'refunded';
-        } else {
+        } else if (cumulativeRefundedSubunits > 0 || cumulativeRefundedINR > 0) {
           nextPaymentStatus = 'partially_refunded';
         }
       });
       if (localCrossOrderConflict) {
+        if (gatewayRefundId) {
+          await quarantineWebhookProcessing(
+            env,
+            provider,
+            `admin_refund_conflict:${orderNumber}:${gatewayRefundId}`,
+            'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+            `Admin refund ${reservedRefundId} returned gateway refund ID ${gatewayRefundId} already belonging to order ${conflictingOrderNumber || 'unknown'}.`,
+            orderNumber,
+            true,
+          );
+        }
+        await upsertFinancialReconciliationRecord(env, {
+          dedupKey: `cross_order_refund:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`,
+          recordType: 'cross_order_refund_conflict',
+          orderNumber,
+          relatedOrderNumber: conflictingOrderNumber,
+          provider,
+          gatewayRefundId,
+          refundId: reservedRefundId,
+          currency: orderCurrency,
+          minorUnits: refundSubunits,
+          observedINR: requestedAmountINR,
+          details: {
+            source: 'admin_refund_phase3_local',
+            gatewayOutcome,
+          },
+        });
+        await recordOrderEvent(env, {
+          orderNumber,
+          eventType: 'cross_order_refund_conflict',
+          title: `Cross-order gateway refund ID conflict (${gatewayRefundId || reservedRefundId})`,
+          details: {
+            refundId: reservedRefundId,
+            provider,
+            gatewayRefundId,
+            conflictingOrderNumber,
+            amountSubunits: refundSubunits,
+            currency: orderCurrency,
+          },
+          actorUserId: guard.actor.id,
+          actorRole: guard.actor.role,
+        });
+        await recordAuditLog(env, {
+          actorUserId: guard.actor.id,
+          actorRole: guard.actor.role,
+          action: 'cross_order_refund_conflict',
+          entityType: 'payment',
+          entityId: orderNumber,
+          changes: {
+            refundId: reservedRefundId,
+            provider,
+            gatewayRefundId,
+            conflictingOrderNumber,
+            amountSubunits: refundSubunits,
+            currency: orderCurrency,
+          },
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_refund_action',
+          orderNumber,
+          provider,
+          eventKeySuffix: `cross_order_conflict:${gatewayRefundId || reservedRefundId}`,
+        });
         return jsonError(
           'Gateway refund ID belongs to a different order; refund finalization aborted.',
           409,

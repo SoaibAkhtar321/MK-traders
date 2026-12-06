@@ -388,7 +388,9 @@ function createSupabaseBackendMock(options: {
       if (orFilter.includes('review_required.is.true')) {
         rows = rows.filter((r) => Boolean(r.reviewRequired) || r.status !== 'processed');
       }
-      if (orFilter.includes('status.eq.processed')) {
+      if (parsed.searchParams.get('resolved_action') === 'not.is.null') {
+        rows = rows.filter((r) => r.status === 'processed' && Boolean(r.resolvedAction));
+      } else if (orFilter.includes('status.eq.processed')) {
         rows = rows.filter((r) => r.status === 'processed' || Boolean(r.resolvedAt));
       }
       const mapped = rows.map((r) => ({
@@ -428,6 +430,11 @@ function createSupabaseBackendMock(options: {
           status: 200,
         });
       }
+      if (cur && cur.reviewRequired && body.p_allow_quarantined_retry !== true) {
+        return new Response(JSON.stringify([{ outcome: 'quarantined', attempt_count: cur.attemptCount }]), {
+          status: 200,
+        });
+      }
       const nextCount = (cur?.attemptCount || 0) + 1;
       if (cur) {
         cur.status = 'processing';
@@ -453,10 +460,18 @@ function createSupabaseBackendMock(options: {
       const key = `${body.p_provider}:${body.p_event_id}`;
       const cur = webhooks.get(key);
       if (cur) {
+        const nowIso = new Date().toISOString();
         cur.status = 'processed';
         cur.reviewRequired = false;
-        cur.processedAt = new Date().toISOString();
-        cur.updatedAt = new Date().toISOString();
+        cur.processedAt = nowIso;
+        cur.updatedAt = nowIso;
+        if (body.p_resolved_action) {
+          cur.resolvedAction = String(body.p_resolved_action);
+          cur.resolvedAt = cur.resolvedAt || nowIso;
+          if (body.p_actor_user_id) {
+            cur.resolvedBy = String(body.p_actor_user_id);
+          }
+        }
       }
       return new Response(null, { status: 204 });
     }

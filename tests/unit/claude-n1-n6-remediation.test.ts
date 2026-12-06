@@ -486,7 +486,7 @@ describe('N2 — Positive-subunit refunds & non-fabricated INR conversion across
     ).toHaveLength(1); // No duplicate order timeline spam on retry
   });
 
-  it('reconciles a deferred tiny-positive refund once a matching pending refund record exists, preserving stored positive INR amount', async () => {
+  it('skips cron retries for quarantined tiny-positive refunds and reconciles via explicit admin retry preserving stored positive INR', async () => {
     const env = makeEnv();
     runtimeState.orders.push(
       makeStoredOrder({
@@ -507,7 +507,7 @@ describe('N2 — Positive-subunit refunds & non-fabricated INR conversion across
       }),
     );
 
-    // 1. Tiny positive webhook arrives while unmatched -> deferred as unresolved
+    // 1. Tiny positive webhook arrives while unmatched -> durably quarantined (not scheduled for cron retries)
     const firstRes = await sendSignedStripeWebhook(env, {
       id: 'evt_stripe_rec_1',
       type: 'refund.updated',
@@ -523,44 +523,207 @@ describe('N2 — Positive-subunit refunds & non-fabricated INR conversion across
       },
     });
     expect(firstRes.status).toBe(202);
-    expect(runtimeState.webhookEvents.get('stripe:evt_stripe_rec_1')?.status).toBe('unresolved');
+    const whAfterFirst = runtimeState.webhookEvents.get('stripe:evt_stripe_rec_1');
+    expect(whAfterFirst?.status).toBe('unresolved');
+    expect(whAfterFirst?.reviewRequired).toBe(true);
+    expect(whAfterFirst?.quarantineReason).toBe('POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED');
+    expect(whAfterFirst?.nextRetryAt).toBeNull();
 
-    // 2. Admin / reconciliation system creates the authoritative pending refund record
-    //    matching (provider, currency, refundAmountSubunits = 1) with an authoritative 0.01 INR floor
-    runtimeState.orderRefunds.push({
-      id: 'rfnd_pending_rec_1',
-      orderNumber: 'MKT-N2-RECONCILE-001',
-      provider: 'stripe',
-      gatewayRefundId: null,
-      amountINR: 0.01,
-      refundCurrency: 'JPY',
-      refundAmountSubunits: 1,
-      idempotencyKey: 'admin:rec:1',
-      reason: 'Reviewed micro-refund reconciliation',
-      status: 'pending',
-      errorMessage: null,
-      createdAt: new Date(Date.now() - 60_000).toISOString(),
-      updatedAt: new Date(Date.now() - 60_000).toISOString(),
+    // Durable open financial reconciliation record preserves original currency and minor units without fabricating INR
+    const openRecon = runtimeState.financialReconciliationRecords.find(
+      (r) => r.orderNumber === 'MKT-N2-RECONCILE-001' && r.recordType === 'tiny_positive_zero_inr_refund',
+    );
+    expect(openRecon).toBeTruthy();
+    expect(openRecon?.status).toBe('open');
+    expect(openRecon?.currency).toBe('JPY');
+    expect(openRecon?.minorUnits).toBe(1);
+
+    // 2. Cron reconcilePendingPayments must NOT keep retrying quarantined review_required events
+    const recSummary = await reconcilePendingPayments(env);
+    expect(recSummary.resolvedWebhooksCount).toBe(0);
+    expect(runtimeState.webhookEvents.get('stripe:evt_stripe_rec_1')?.status).toBe('unresolved');
+    expect(runtimeState.webhookEvents.get('stripe:evt_stripe_rec_1')?.attemptCount).toBe(1);
+
+    // 3. Admin creates the authoritative pending refund record matching (provider, currency, 1 JPY) with 0.01 INR
+    //    and explicitly triggers POST /api/admin/payments/unresolved-webhooks/stripe/evt_stripe_rec_1/retry
+    const supaEnv = makeEnv({
+      SUPABASE_URL: 'https://supa-n2.supabase.co',
+      SUPABASE_ANON_KEY: 'anon-n2',
+      SUPABASE_SERVICE_ROLE_KEY: 'srv-n2',
+    });
+    const storedWh = runtimeState.webhookEvents.get('stripe:evt_stripe_rec_1')!;
+    const dbOrders = [...runtimeState.orders];
+    const dbRefunds: Array<Record<string, unknown>> = [
+      {
+        id: 'rfnd_pending_rec_1',
+        order_number: 'MKT-N2-RECONCILE-001',
+        provider: 'stripe',
+        gateway_refund_id: null,
+        amount_inr: 0.01,
+        refund_currency: 'JPY',
+        refund_amount_subunits: 1,
+        idempotency_key: 'admin:rec:1',
+        reason: 'Reviewed micro-refund reconciliation',
+        status: 'pending',
+        error_message: null,
+        created_at: new Date(Date.now() - 60_000).toISOString(),
+        updated_at: new Date(Date.now() - 60_000).toISOString(),
+      },
+    ];
+    const dbRecon: Array<Record<string, unknown>> = [
+      {
+        id: openRecon!.id,
+        dedup_key: openRecon!.dedupKey,
+        record_type: openRecon!.recordType,
+        status: 'open',
+        order_number: openRecon!.orderNumber,
+        currency: 'JPY',
+        minor_units: 1,
+        details: openRecon!.details,
+      },
+    ];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.endsWith('/auth/v1/user')) {
+        return new Response(
+          JSON.stringify({ id: '00000000-0000-0000-0000-000000000099', email: 'admin@mktraders.in' }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/rest/v1/user_roles')) {
+        return new Response(JSON.stringify([{ role: 'super_admin' }]), { status: 200 });
+      }
+      if (url.includes('/rest/v1/revoked_admin_sessions')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes('/rest/v1/processed_webhooks')) {
+        return new Response(
+          JSON.stringify([
+            {
+              provider: storedWh.provider,
+              event_id: storedWh.eventId,
+              event_type: storedWh.eventType,
+              status: storedWh.status,
+              attempt_count: storedWh.attemptCount,
+              review_required: storedWh.reviewRequired,
+              quarantine_reason: storedWh.quarantineReason,
+              last_error: storedWh.lastError,
+              next_retry_at: storedWh.nextRetryAt,
+              order_number: storedWh.orderNumber,
+              payload: storedWh.payload,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/rest/v1/rpc/begin_webhook_processing')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        expect(body.p_allow_quarantined_retry).toBe(true);
+        storedWh.status = 'processing';
+        storedWh.attemptCount += 1;
+        return new Response(
+          JSON.stringify([{ outcome: 'claimed', attempt_count: storedWh.attemptCount }]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/rest/v1/orders')) {
+        if (method === 'PATCH') {
+          const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          Object.assign(dbOrders[0], {
+            paymentStatus: patch.payment_status ?? dbOrders[0].paymentStatus,
+            refundedINR: patch.refunded_inr ?? dbOrders[0].refundedINR,
+          });
+          return new Response(null, { status: 204 });
+        }
+        const ord = dbOrders[0];
+        return new Response(
+          JSON.stringify([
+            {
+              id: 'ord-n2-rec-1',
+              order_number: ord.orderNumber,
+              payment_method: ord.paymentMethod,
+              payment_provider: ord.paymentProvider,
+              payment_status: ord.paymentStatus,
+              fulfillment_status: ord.fulfillmentStatus,
+              gateway_order_id: ord.gatewayOrderId,
+              gateway_payment_id: ord.gatewayPaymentId,
+              total_inr: ord.totalINR,
+              refunded_inr: ord.refundedINR || 0,
+              currency: ord.currency,
+              payment_currency: ord.currency,
+              presentment_currency: ord.presentmentCurrency,
+              presentment_amount_subunits: ord.presentmentAmountSubunits,
+              provider_currency: ord.providerCurrency,
+              provider_amount_subunits: ord.providerAmountSubunits,
+              payload: ord,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/rest/v1/order_refunds')) {
+        return new Response(JSON.stringify(dbRefunds), { status: 200 });
+      }
+      if (url.includes('/rest/v1/rpc/record_webhook_refund_atomic')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        const target = dbRefunds[0];
+        target.status = 'processed';
+        target.gateway_refund_id = body.p_gateway_refund_id;
+        dbOrders[0].paymentStatus = 'partially_refunded';
+        dbOrders[0].refundedINR = Number(target.amount_inr);
+        return new Response(
+          JSON.stringify([
+            {
+              ok: true,
+              code: 'UPDATED',
+              refund_id: target.id,
+              refund_status: 'processed',
+              cumulative_refunded_inr: Number(target.amount_inr),
+              cumulative_refunded_subunits: Number(target.refund_amount_subunits),
+              order_payment_status: 'partially_refunded',
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/rest/v1/financial_reconciliation_records') && method === 'PATCH') {
+        const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        dbRecon[0].status = patch.status;
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes('/rest/v1/rpc/complete_webhook_processing')) {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        storedWh.status = 'processed';
+        storedWh.reviewRequired = false;
+        storedWh.resolvedAction = String(body.p_resolved_action || '');
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
     });
 
-    // Make deferred webhook due immediately for reconciliation job
-    const wh = runtimeState.webhookEvents.get('stripe:evt_stripe_rec_1')!;
-    wh.nextRetryAt = new Date(Date.now() - 1000).toISOString();
-
-    const recSummary = await reconcilePendingPayments(env);
-    expect(recSummary.resolvedWebhooksCount).toBe(1);
-    expect(runtimeState.webhookEvents.get('stripe:evt_stripe_rec_1')?.status).toBe('processed');
-
-    // Existing pending refund row was finalized while preserving its stored amountINR & subunits
-    const refunds = getRuntimeOrderRefunds('MKT-N2-RECONCILE-001');
-    expect(refunds).toHaveLength(1);
-    expect(refunds[0].id).toBe('rfnd_pending_rec_1');
-    expect(refunds[0].status).toBe('processed');
-    expect(refunds[0].gatewayRefundId).toBe('re_stripe_rec_1jpy');
-    expect(refunds[0].amountINR).toBe(0.01);
-    expect(refunds[0].refundAmountSubunits).toBe(1);
-    expect(findRuntimeOrder('MKT-N2-RECONCILE-001')!.paymentStatus).toBe('partially_refunded');
-    expect(findRuntimeOrder('MKT-N2-RECONCILE-001')!.refundedINR).toBe(0.01); // F4: exact 2-decimal precision
+    const token = makeFakeJwt('00000000-0000-0000-0000-000000000099', 'admin@mktraders.in');
+    const retryRes = await handlePaymentRoutes(
+      new Request(
+        'https://mktraders.in/api/admin/payments/unresolved-webhooks/stripe/evt_stripe_rec_1/retry',
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` } },
+      ),
+      supaEnv,
+      '/api/admin/payments/unresolved-webhooks/stripe/evt_stripe_rec_1/retry',
+    );
+    expect(retryRes?.status).toBe(200);
+    const retryBody = (await retryRes!.json()) as { ok: boolean; kind: string };
+    expect(retryBody.ok).toBe(true);
+    expect(retryBody.kind).toBe('processed');
+    expect(storedWh.status).toBe('processed');
+    expect(storedWh.resolvedAction).toBe('admin_retried');
+    expect(dbRefunds[0].status).toBe('processed');
+    expect(dbRefunds[0].gateway_refund_id).toBe('re_stripe_rec_1jpy');
+    expect(dbRefunds[0].amount_inr).toBe(0.01);
+    expect(dbOrders[0].paymentStatus).toBe('partially_refunded');
+    expect(dbOrders[0].refundedINR).toBe(0.01);
+    expect(dbRecon[0].status).toBe('resolved');
   });
 
   it('distinguishes genuine zero-subunit refund from tiny-positive refund (PayPal & Razorpay)', async () => {

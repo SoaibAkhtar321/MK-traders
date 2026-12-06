@@ -148,6 +148,41 @@ export interface WebhookProcessingRecord {
   updatedAt: string;
 }
 
+export type FinancialReconciliationRecordType =
+  | 'backfill_legacy_refund_discrepancy'
+  | 'backfill_over_refund_discrepancy'
+  | 'backfill_0022_payload_mismatch'
+  | 'ambiguous_refund_pair'
+  | 'linked_refund_pair'
+  | 'cross_order_refund_conflict'
+  | 'tiny_positive_zero_inr_refund'
+  | 'over_refund_blocked'
+  | 'fx_rounding_residual';
+
+export type FinancialReconciliationStatus = 'open' | 'acknowledged' | 'resolved' | 'dismissed';
+
+export interface FinancialReconciliationRecord {
+  id: string;
+  dedupKey: string;
+  recordType: FinancialReconciliationRecordType;
+  status: FinancialReconciliationStatus;
+  orderNumber: string | null;
+  relatedOrderNumber: string | null;
+  provider: string | null;
+  gatewayRefundId: string | null;
+  refundId: string | null;
+  currency: string | null;
+  minorUnits: number | null;
+  expectedINR: number | null;
+  observedINR: number | null;
+  details: Record<string, unknown>;
+  resolvedAt: string | null;
+  resolvedBy: string | null;
+  resolutionNotes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type EnquiryStatusValue = 'new' | 'contacted' | 'quoted' | 'closed';
 
 export interface Env {

@@ -18,14 +18,14 @@ async function restCall(path: string, init?: RequestInit) {
   });
 }
 
-describe('SQL migration chain static integrity (0001-0022)', () => {
-  it('maintains sequential forward-only migrations 0001..0022 with durable 0017-0022 tables, RPCs, and service_role grants', () => {
+describe('SQL migration chain static integrity (0001-0023)', () => {
+  it('maintains sequential forward-only migrations 0001..0023 with durable 0017-0023 tables, RPCs, and service_role grants', () => {
     const migrationsDir = join(process.cwd(), 'supabase', 'migrations');
     expect(existsSync(migrationsDir)).toBe(true);
     const files = readdirSync(migrationsDir)
       .filter((f) => f.endsWith('.sql'))
       .sort();
-    expect(files.length).toBeGreaterThanOrEqual(22);
+    expect(files.length).toBeGreaterThanOrEqual(23);
     expect(files.some((f) => f.startsWith('0016_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0017_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0018_'))).toBe(true);
@@ -33,6 +33,7 @@ describe('SQL migration chain static integrity (0001-0022)', () => {
     expect(files.some((f) => f.startsWith('0020_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0021_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0022_'))).toBe(true);
+    expect(files.some((f) => f.startsWith('0023_'))).toBe(true);
 
     const sql17 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0017_'))!), 'utf8');
     expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.reserve_order_refund_atomic');
@@ -111,6 +112,31 @@ describe('SQL migration chain static integrity (0001-0022)', () => {
     expect(sql22).toContain('CROSS_ORDER_GATEWAY_REFUND_CONFLICT');
     expect(sql22).toContain('REFUND_CURRENCY_MISMATCH');
     expect(sql22).toContain("UPPER(COALESCE(NULLIF(trim(r.refund_currency), ''), v_order_currency)) = v_order_currency");
+
+    const sql23 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0023_'))!), 'utf8');
+    // F4: Durable financial reconciliation records + strict non-lowering backfill
+    expect(sql23).toContain('CREATE TABLE IF NOT EXISTS public.financial_reconciliation_records');
+    expect(sql23).toContain('REVOKE ALL ON TABLE public.financial_reconciliation_records FROM PUBLIC, anon, authenticated');
+    expect(sql23).toContain('GRANT ALL ON TABLE public.financial_reconciliation_records TO service_role');
+    expect(sql23).toContain('legacy_refund_discrepancy');
+    expect(sql23).toContain('legacy_over_refund');
+    // F5-A / F5-B / F5-C: Webhook lifecycle & quarantine/resolve hardening
+    expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.begin_webhook_processing');
+    expect(sql23).toContain('p_allow_quarantined_retry boolean DEFAULT false');
+    expect(sql23).toContain("'quarantined'");
+    expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.complete_webhook_processing');
+    expect(sql23).toContain('p_resolved_action text DEFAULT NULL');
+    expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.fail_webhook_processing');
+    expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.defer_webhook_processing');
+    expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.resolve_unresolved_webhook_event_atomic');
+    expect(sql23).toContain('UNVERIFIED_ORDER_ASSOCIATION');
+    // F3 & FX/over-refund SQL protection
+    expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.finalize_order_refund_atomic');
+    expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.record_webhook_refund_atomic');
+    expect(sql23).toContain('EXCEPTION WHEN unique_violation');
+    expect(sql23).toContain('OVER_REFUND_BLOCKED');
+    expect(sql23).toContain('GRANT EXECUTE ON FUNCTION public.begin_webhook_processing(text, text, text, jsonb, boolean) TO service_role');
+    expect(sql23).toContain('GRANT EXECUTE ON FUNCTION public.complete_webhook_processing(text, text, text, uuid) TO service_role');
   });
 });
 

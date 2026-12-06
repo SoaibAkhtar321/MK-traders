@@ -1,6 +1,9 @@
 import { isProductionEnv } from './env';
 import type {
   Env,
+  FinancialReconciliationRecord,
+  FinancialReconciliationRecordType,
+  FinancialReconciliationStatus,
   GatewayPrefs,
   IdempotentOrderRecord,
   PaymentDisputeRecord,
@@ -255,6 +258,7 @@ export interface WorkerRuntimeState {
   orderEvents: OrderTimelineEvent[];
   orderNotes: OrderInternalNote[];
   orderRefunds: OrderRefundRecord[];
+  financialReconciliationRecords: FinancialReconciliationRecord[];
   returnRestocks: Map<string, LocalOrderReturnRestockRecord>;
   paymentDisputes: PaymentDisputeRecord[];
   paymentProofs: Map<string, { data: Uint8Array; contentType: string; filename: string; uploadedAt: string }>;
@@ -298,6 +302,7 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     orderEvents: [],
     orderNotes: [],
     orderRefunds: [],
+    financialReconciliationRecords: [],
     returnRestocks: new Map<string, LocalOrderReturnRestockRecord>(),
     paymentDisputes: [],
     paymentProofs: new Map<string, { data: Uint8Array; contentType: string; filename: string; uploadedAt: string }>(),
@@ -609,12 +614,19 @@ export async function revokeAdminSession(
 // TWO-PHASE RETRY-SAFE WEBHOOK LIFECYCLE (Migration 0010)
 // =============================================================================
 
-export type WebhookBeginOutcome = 'claimed' | 'duplicate' | 'in_progress' | 'error';
+export type WebhookBeginOutcome = 'claimed' | 'duplicate' | 'in_progress' | 'quarantined' | 'error';
+
+export interface WebhookCompletionOptions {
+  resolvedAction?: 'auto_replayed' | 'admin_retried' | null;
+  actorUserId?: string | null;
+}
 
 /**
  * Phase 1 of two-phase webhook processing.
  * Marks the event `processing` (never `processed`!) before business logic runs.
  * If a previous attempt failed (or stalled > 5m), allows safe retry.
+ * F5-B: If an event is already quarantined (`reviewRequired = true`), gateway redelivery
+ * returns `quarantined` without mutating or downgrading quarantine state unless `allowQuarantinedRetry` is true.
  */
 export async function beginWebhookProcessing(
   env: Env,
@@ -622,10 +634,12 @@ export async function beginWebhookProcessing(
   eventId: string,
   eventType?: string | null,
   payload?: Record<string, unknown> | null,
+  options?: { allowQuarantinedRetry?: boolean },
 ): Promise<{ outcome: WebhookBeginOutcome; attemptCount: number }> {
   const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
   const normalizedEventId = eventId.trim().slice(0, 200);
   const memKey = `${normalizedProvider}:${normalizedEventId}`;
+  const allowQuarantinedRetry = Boolean(options?.allowQuarantinedRetry);
 
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(env, 'rpc/begin_webhook_processing', {
@@ -635,6 +649,7 @@ export async function beginWebhookProcessing(
         p_event_id: normalizedEventId,
         p_event_type: eventType || null,
         p_payload: payload ? sanitizeWebhookPayload(payload) : null,
+        p_allow_quarantined_retry: allowQuarantinedRetry,
       }),
     });
 
@@ -689,6 +704,10 @@ export async function beginWebhookProcessing(
       return { outcome: 'duplicate' as const, attemptCount: existing.attemptCount };
     }
 
+    if (existing.reviewRequired && !allowQuarantinedRetry) {
+      return { outcome: 'quarantined' as const, attemptCount: existing.attemptCount };
+    }
+
     const updatedMs = new Date(existing.updatedAt).getTime() || 0;
     if (existing.status === 'processing' && Date.now() - updatedMs < 5 * 60 * 1000) {
       return { outcome: 'in_progress' as const, attemptCount: existing.attemptCount };
@@ -700,7 +719,7 @@ export async function beginWebhookProcessing(
       eventType: eventType || existing.eventType,
       status: 'processing',
       attemptCount: nextAttempt,
-      lastError: null,
+      lastError: existing.reviewRequired ? existing.lastError : null,
       nextRetryAt: null,
       payload: payload
         ? (sanitizeWebhookPayload(payload) as Record<string, unknown>)
@@ -714,16 +733,27 @@ export async function beginWebhookProcessing(
 
 /**
  * Phase 2a: Mark webhook event permanently `processed` ONLY after all DB writes succeeded.
+ * F5-A: Leaves `resolvedAt`, `resolvedAction`, and `resolvedBy` NULL for normal webhook completions;
+ * populates them only when explicitly replayed (`'auto_replayed'`) or retried by an admin (`'admin_retried'`).
  */
 export async function completeWebhookProcessing(
   env: Env,
   provider: string,
   eventId: string,
+  options?: WebhookCompletionOptions,
 ): Promise<boolean> {
   const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
   const normalizedEventId = eventId.trim().slice(0, 200);
   const memKey = `${normalizedProvider}:${normalizedEventId}`;
   const nowIso = new Date().toISOString();
+  const resolvedAction =
+    options?.resolvedAction === 'auto_replayed' || options?.resolvedAction === 'admin_retried'
+      ? options.resolvedAction
+      : null;
+  const actorUserId = options?.actorUserId || null;
+  const isUuid =
+    typeof actorUserId === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actorUserId);
 
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(env, 'rpc/complete_webhook_processing', {
@@ -731,6 +761,8 @@ export async function completeWebhookProcessing(
       body: JSON.stringify({
         p_provider: normalizedProvider,
         p_event_id: normalizedEventId,
+        p_resolved_action: resolvedAction,
+        p_actor_user_id: resolvedAction === 'admin_retried' && isUuid ? actorUserId : null,
       }),
     });
     if (!res || !res.ok) return false;
@@ -746,8 +778,10 @@ export async function completeWebhookProcessing(
       lastError: null,
       nextRetryAt: null,
       processedAt: nowIso,
-      resolvedAt: existing.resolvedAt || nowIso,
-      resolvedAction: existing.resolvedAction || 'auto_replayed',
+      resolvedAt: existing.resolvedAt || (resolvedAction ? nowIso : null),
+      resolvedAction: existing.resolvedAction || resolvedAction,
+      resolvedBy:
+        existing.resolvedBy || (resolvedAction === 'admin_retried' ? actorUserId : null),
       updatedAt: nowIso,
     });
   }
@@ -756,6 +790,7 @@ export async function completeWebhookProcessing(
 
 /**
  * Phase 2b: Mark webhook event `failed` so gateway retries will re-execute business logic.
+ * Preserves quarantine flags when an admin retry of a quarantined webhook fails.
  */
 export async function failWebhookProcessing(
   env: Env,
@@ -786,8 +821,9 @@ export async function failWebhookProcessing(
   if (existing) {
     runtimeState.webhookEvents.set(memKey, {
       ...existing,
-      status: 'failed',
-      lastError: safeError,
+      status: existing.reviewRequired ? 'unresolved' : 'failed',
+      nextRetryAt: existing.reviewRequired ? null : existing.nextRetryAt || null,
+      lastError: safeError || existing.lastError,
       processedAt: null,
       updatedAt: nowIso,
     });
@@ -797,7 +833,8 @@ export async function failWebhookProcessing(
 
 /**
  * Phase 2c: Defer webhook event as `unresolved` (NOT `processed`) when target order is not yet visible,
- * scheduling future automatic reconciliation or gateway retry.
+ * scheduling future automatic reconciliation or gateway retry. Preserves quarantine flags & NULL retry schedule
+ * when the event is already quarantined for manual review.
  */
 export async function deferWebhookProcessing(
   env: Env,
@@ -834,7 +871,7 @@ export async function deferWebhookProcessing(
       ...existing,
       status: 'unresolved',
       lastError: safeError,
-      nextRetryAt: nextRetryAtIso,
+      nextRetryAt: existing.reviewRequired ? null : nextRetryAtIso,
       orderNumber: orderNumber || existing.orderNumber || null,
       processedAt: null,
       updatedAt: nowIso,
@@ -1166,6 +1203,63 @@ export async function resolveUnresolvedWebhookEvent(
     if (existing.status === 'processed') {
       return { ok: false, code: 'ALREADY_RESOLVED', status: existing.status };
     }
+    const orderNumHint =
+      typeof params.orderNumber === 'string' && params.orderNumber.trim()
+        ? params.orderNumber.trim().slice(0, 64)
+        : null;
+    if (orderNumHint) {
+      if (
+        existing.orderNumber &&
+        existing.orderNumber.trim().toUpperCase() !== orderNumHint.toUpperCase()
+      ) {
+        return { ok: false, code: 'ORDER_ASSOCIATION_MISMATCH', status: existing.status };
+      }
+      const orderMatch = runtimeState.orders.find(
+        (o) => String(o.orderNumber || '') === orderNumHint,
+      );
+      if (!orderMatch) {
+        return { ok: false, code: 'ORDER_NOT_FOUND', status: existing.status };
+      }
+      const orderProv = String(orderMatch.paymentProvider || '').trim().toLowerCase();
+      if (
+        existing.quarantineReason !== 'WEBHOOK_PROVIDER_MISMATCH' &&
+        orderProv &&
+        orderProv !== provider
+      ) {
+        return { ok: false, code: 'ORDER_ASSOCIATION_MISMATCH', status: existing.status };
+      }
+      const payloadText = existing.payload ? JSON.stringify(existing.payload) : '';
+      const gwOrderId = String(orderMatch.gatewayOrderId || '').trim();
+      const gwPaymentId = String(orderMatch.gatewayPaymentId || '').trim();
+      const verified =
+        Boolean(
+          existing.orderNumber &&
+            existing.orderNumber.trim().toUpperCase() === orderNumHint.toUpperCase(),
+        ) ||
+        Boolean(payloadText && payloadText.includes(orderNumHint)) ||
+        Boolean(gwOrderId && payloadText && payloadText.includes(gwOrderId)) ||
+        Boolean(gwPaymentId && payloadText && payloadText.includes(gwPaymentId)) ||
+        runtimeState.paymentLedger.some(
+          (p) =>
+            p.orderNumber === orderNumHint &&
+            (p.webhookEventId === eventId ||
+              Boolean(p.gatewayOrderId && payloadText.includes(p.gatewayOrderId)) ||
+              Boolean(p.gatewayPaymentId && payloadText.includes(p.gatewayPaymentId))),
+        ) ||
+        runtimeState.orderRefunds.some(
+          (r) =>
+            r.orderNumber === orderNumHint &&
+            Boolean(r.gatewayRefundId && payloadText.includes(r.gatewayRefundId)),
+        ) ||
+        runtimeState.paymentDisputes.some(
+          (d) =>
+            d.orderNumber === orderNumHint &&
+            Boolean(d.providerDisputeId && payloadText.includes(d.providerDisputeId)),
+        );
+      if (!verified) {
+        return { ok: false, code: 'UNVERIFIED_ORDER_ASSOCIATION', status: existing.status };
+      }
+    }
     const nowIso = new Date().toISOString();
     runtimeState.processedWebhookIds.add(memKey);
     runtimeState.webhookEvents.set(memKey, {
@@ -1178,7 +1272,7 @@ export async function resolveUnresolvedWebhookEvent(
       resolvedBy: params.actorUserId || existing.resolvedBy || null,
       resolvedAction: params.action,
       resolutionNotes: params.resolutionNotes || existing.resolutionNotes || null,
-      orderNumber: params.orderNumber || existing.orderNumber || null,
+      orderNumber: orderNumHint || existing.orderNumber || null,
       updatedAt: nowIso,
     });
     return {
@@ -1191,6 +1285,321 @@ export async function resolveUnresolvedWebhookEvent(
   });
 }
 
+// =============================================================================
+// FINANCIAL RECONCILIATION RECORDS (`public.financial_reconciliation_records`)
+// =============================================================================
+
+function mapSupabaseReconciliationRow(r: Record<string, unknown>): FinancialReconciliationRecord {
+  return {
+    id: String(r.id || ''),
+    dedupKey: String(r.dedup_key || ''),
+    recordType: String(r.record_type || 'over_refund_blocked') as FinancialReconciliationRecordType,
+    status: (r.status ? String(r.status) : 'open') as FinancialReconciliationStatus,
+    orderNumber: r.order_number ? String(r.order_number) : null,
+    relatedOrderNumber: r.related_order_number ? String(r.related_order_number) : null,
+    provider: r.provider ? String(r.provider) : null,
+    gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
+    refundId: r.refund_id ? String(r.refund_id) : null,
+    currency: r.currency ? String(r.currency) : null,
+    minorUnits:
+      r.minor_units !== null && r.minor_units !== undefined ? Number(r.minor_units) : null,
+    expectedINR:
+      r.expected_inr !== null && r.expected_inr !== undefined ? Number(r.expected_inr) : null,
+    observedINR:
+      r.observed_inr !== null && r.observed_inr !== undefined ? Number(r.observed_inr) : null,
+    details:
+      r.details && typeof r.details === 'object' ? (r.details as Record<string, unknown>) : {},
+    resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+    resolvedBy: r.resolved_by ? String(r.resolved_by) : null,
+    resolutionNotes: r.resolution_notes ? String(r.resolution_notes) : null,
+    createdAt: String(r.created_at || ''),
+    updatedAt: String(r.updated_at || ''),
+  };
+}
+
+export async function upsertFinancialReconciliationRecord(
+  env: Env,
+  input: {
+    dedupKey: string;
+    recordType: FinancialReconciliationRecordType;
+    status?: FinancialReconciliationStatus;
+    orderNumber?: string | null;
+    relatedOrderNumber?: string | null;
+    provider?: string | null;
+    gatewayRefundId?: string | null;
+    refundId?: string | null;
+    currency?: string | null;
+    minorUnits?: number | null;
+    expectedINR?: number | null;
+    observedINR?: number | null;
+    details?: Record<string, unknown>;
+  },
+): Promise<{ ok: boolean; record?: FinancialReconciliationRecord }> {
+  const dedupKey = input.dedupKey.trim().slice(0, 300);
+  const nowIso = new Date().toISOString();
+  const isRefundUuid =
+    typeof input.refundId === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.refundId);
+  const sanitizedDetails = sanitizeAuditValue(input.details || {}) as Record<string, unknown>;
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      'financial_reconciliation_records?on_conflict=dedup_key',
+      {
+        method: 'POST',
+        headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
+        body: JSON.stringify({
+          dedup_key: dedupKey,
+          record_type: input.recordType,
+          status: input.status || 'open',
+          order_number: input.orderNumber || null,
+          related_order_number: input.relatedOrderNumber || null,
+          provider: input.provider ? input.provider.trim().toLowerCase() : null,
+          gateway_refund_id: input.gatewayRefundId || null,
+          refund_id: isRefundUuid ? input.refundId : null,
+          currency: input.currency ? input.currency.trim().toUpperCase() : null,
+          minor_units:
+            typeof input.minorUnits === 'number' && Number.isFinite(input.minorUnits)
+              ? Math.round(input.minorUnits)
+              : null,
+          expected_inr:
+            typeof input.expectedINR === 'number' && Number.isFinite(input.expectedINR)
+              ? Number(input.expectedINR.toFixed(2))
+              : null,
+          observed_inr:
+            typeof input.observedINR === 'number' && Number.isFinite(input.observedINR)
+              ? Number(input.observedINR.toFixed(2))
+              : null,
+          details: sanitizedDetails,
+        }),
+      },
+    );
+    if (!res || !res.ok) {
+      return { ok: false };
+    }
+    const rows = (await res.json().catch(() => [])) as Record<string, unknown>[];
+    if (rows[0]) {
+      return { ok: true, record: mapSupabaseReconciliationRow(rows[0]) };
+    }
+    return { ok: true };
+  }
+
+  if (isProductionEnv(env)) {
+    return { ok: false };
+  }
+
+  const existing = runtimeState.financialReconciliationRecords.find(
+    (r) => r.dedupKey === dedupKey,
+  );
+  if (existing) {
+    return { ok: true, record: existing };
+  }
+
+  const record: FinancialReconciliationRecord = {
+    id: `fin_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    dedupKey,
+    recordType: input.recordType,
+    status: input.status || 'open',
+    orderNumber: input.orderNumber || null,
+    relatedOrderNumber: input.relatedOrderNumber || null,
+    provider: input.provider ? input.provider.trim().toLowerCase() : null,
+    gatewayRefundId: input.gatewayRefundId || null,
+    refundId: input.refundId || null,
+    currency: input.currency ? input.currency.trim().toUpperCase() : null,
+    minorUnits:
+      typeof input.minorUnits === 'number' && Number.isFinite(input.minorUnits)
+        ? Math.round(input.minorUnits)
+        : null,
+    expectedINR:
+      typeof input.expectedINR === 'number' && Number.isFinite(input.expectedINR)
+        ? Number(input.expectedINR.toFixed(2))
+        : null,
+    observedINR:
+      typeof input.observedINR === 'number' && Number.isFinite(input.observedINR)
+        ? Number(input.observedINR.toFixed(2))
+        : null,
+    details: sanitizedDetails,
+    resolvedAt: input.status === 'resolved' ? nowIso : null,
+    resolvedBy: null,
+    resolutionNotes: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  runtimeState.financialReconciliationRecords.unshift(record);
+  return { ok: true, record };
+}
+
+export async function markFinancialReconciliationResolvedByDedupKey(
+  env: Env,
+  dedupKey: string,
+  resolutionNotes?: string | null,
+  actorUserId?: string | null,
+): Promise<boolean> {
+  const key = dedupKey.trim().slice(0, 300);
+  if (!key) return false;
+  const nowIso = new Date().toISOString();
+
+  if (isSupabaseConfigured(env)) {
+    const isUuid =
+      typeof actorUserId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(actorUserId);
+    const res = await supabaseAdminFetch(
+      env,
+      `financial_reconciliation_records?dedup_key=eq.${encodeURIComponent(key)}&status=in.(open,acknowledged)`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          status: 'resolved',
+          resolved_at: nowIso,
+          ...(isUuid ? { resolved_by: actorUserId } : {}),
+          ...(resolutionNotes ? { resolution_notes: resolutionNotes.slice(0, 1000) } : {}),
+          updated_at: nowIso,
+        }),
+      },
+    );
+    return Boolean(res && res.ok);
+  }
+
+  let updated = false;
+  for (const r of runtimeState.financialReconciliationRecords) {
+    if (r.dedupKey === key && (r.status === 'open' || r.status === 'acknowledged')) {
+      r.status = 'resolved';
+      r.resolvedAt = nowIso;
+      if (actorUserId) r.resolvedBy = actorUserId;
+      if (resolutionNotes) r.resolutionNotes = resolutionNotes.slice(0, 1000);
+      r.updatedAt = nowIso;
+      updated = true;
+    }
+  }
+  return updated;
+}
+
+export async function listFinancialReconciliationRecords(
+  env: Env,
+  options: {
+    status?: FinancialReconciliationStatus | 'all';
+    orderNumber?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+): Promise<{
+  ok: boolean;
+  items: FinancialReconciliationRecord[];
+  total: number;
+  source: 'supabase' | 'worker-memory';
+  error?: string;
+}> {
+  const statusFilter = options.status || 'open';
+  const orderFilter = options.orderNumber?.trim() || '';
+  const limit = Math.max(1, Math.min(100, options.limit ?? 25));
+  const offset = Math.max(0, options.offset ?? 0);
+
+  if (isSupabaseConfigured(env)) {
+    const filters: string[] = [];
+    if (statusFilter !== 'all') {
+      filters.push(`status=eq.${encodeURIComponent(statusFilter)}`);
+    }
+    if (orderFilter) {
+      filters.push(`order_number=eq.${encodeURIComponent(orderFilter)}`);
+    }
+    const query = [
+      ...filters,
+      'select=*',
+      'order=created_at.desc',
+      `limit=${limit}`,
+      `offset=${offset}`,
+    ].join('&');
+    const res = await supabaseAdminFetch(env, `financial_reconciliation_records?${query}`, {
+      method: 'GET',
+      headers: { Prefer: 'count=exact' },
+    });
+    if (!res || !res.ok) {
+      const inspected = await inspectSupabaseError(
+        'list_fin_recon',
+        res,
+        'Unable to load financial reconciliation records.',
+      );
+      return { ok: false, items: [], total: 0, source: 'supabase', error: inspected.safeMessage };
+    }
+    const rows = (await res.json().catch(() => [])) as Record<string, unknown>[];
+    const rangeHeader = res.headers.get('content-range') || '';
+    const slashIdx = rangeHeader.indexOf('/');
+    const parsedTotal = slashIdx >= 0 ? Number(rangeHeader.slice(slashIdx + 1)) : rows.length;
+    return {
+      ok: true,
+      items: rows.map(mapSupabaseReconciliationRow),
+      total: Number.isFinite(parsedTotal) ? parsedTotal : rows.length,
+      source: 'supabase',
+    };
+  }
+
+  let items = [...runtimeState.financialReconciliationRecords];
+  if (statusFilter !== 'all') {
+    items = items.filter((r) => r.status === statusFilter);
+  }
+  if (orderFilter) {
+    items = items.filter(
+      (r) => r.orderNumber === orderFilter || r.relatedOrderNumber === orderFilter,
+    );
+  }
+  items.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+  return {
+    ok: true,
+    items: items.slice(offset, offset + limit),
+    total: items.length,
+    source: 'worker-memory',
+  };
+}
+
+export async function resolveFinancialReconciliationRecord(
+  env: Env,
+  params: {
+    id: string;
+    status: Exclude<FinancialReconciliationStatus, 'open'>;
+    actorUserId: string | null;
+    resolutionNotes?: string | null;
+  },
+): Promise<{ ok: boolean; code: string; record?: FinancialReconciliationRecord }> {
+  const nowIso = new Date().toISOString();
+  if (isSupabaseConfigured(env)) {
+    const isUuid =
+      typeof params.actorUserId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(params.actorUserId);
+    const res = await supabaseAdminFetch(
+      env,
+      `financial_reconciliation_records?id=eq.${encodeURIComponent(params.id)}`,
+      {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({
+          status: params.status,
+          resolved_at: params.status === 'acknowledged' ? null : nowIso,
+          resolved_by: isUuid ? params.actorUserId : null,
+          resolution_notes: params.resolutionNotes ? params.resolutionNotes.slice(0, 1000) : null,
+          updated_at: nowIso,
+        }),
+      },
+    );
+    if (!res || !res.ok) {
+      return { ok: false, code: 'RECON_UPDATE_FAILED' };
+    }
+    const rows = (await res.json().catch(() => [])) as Record<string, unknown>[];
+    if (!rows[0]) return { ok: false, code: 'RECON_NOT_FOUND' };
+    return { ok: true, code: 'UPDATED', record: mapSupabaseReconciliationRow(rows[0]) };
+  }
+
+  const found = runtimeState.financialReconciliationRecords.find((r) => r.id === params.id);
+  if (!found) return { ok: false, code: 'RECON_NOT_FOUND' };
+  found.status = params.status;
+  found.resolvedAt = params.status === 'acknowledged' ? null : nowIso;
+  found.resolvedBy = params.actorUserId || null;
+  found.resolutionNotes = params.resolutionNotes ? params.resolutionNotes.slice(0, 1000) : null;
+  found.updatedAt = nowIso;
+  return { ok: true, code: 'UPDATED', record: found };
+}
+
 /**
  * @deprecated Prefer two-phase `beginWebhookProcessing` + `completeWebhookProcessing` / `failWebhookProcessing`.
  */
@@ -1200,7 +1609,7 @@ export async function claimProcessedWebhook(
   eventId: string,
 ): Promise<'claimed' | 'duplicate' | 'error'> {
   const result = await beginWebhookProcessing(env, provider, eventId);
-  if (result.outcome === 'in_progress') return 'duplicate';
+  if (result.outcome === 'in_progress' || result.outcome === 'quarantined') return 'duplicate';
   return result.outcome;
 }
 

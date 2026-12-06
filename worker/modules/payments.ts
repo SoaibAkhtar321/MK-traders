@@ -51,22 +51,27 @@ import {
   getPendingPaymentSession,
   inspectSupabaseError,
   isSupabaseConfigured,
+  listFinancialReconciliationRecords,
   listPaymentsForOrder,
   listUnresolvedWebhooks,
   loadPersistedGatewayPrefs,
   loadPersistedGatewayPrefsWithStatus,
+  markFinancialReconciliationResolvedByDedupKey,
   quarantineWebhookProcessing,
   recordAuditLog,
   recordOrderEvent,
   recordStockMovement,
+  resolveFinancialReconciliationRecord,
   resolveUnresolvedWebhookEvent,
   runtimeState,
   savePendingPaymentSession,
   savePersistedGatewayPrefs,
   supabaseAdminFetch,
+  upsertFinancialReconciliationRecord,
   upsertPaymentLedger,
   withKeyLock,
   type OrderRefundRecord,
+  type WebhookCompletionOptions,
 } from '../lib/state';
 import { verifyTurnstileToken } from '../lib/turnstile';
 import type { DisputeStatusValue, Env, PaymentMethodKey, PaymentStatusValue } from '../types';
@@ -1458,6 +1463,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         wh.eventType || '',
         wh.payload,
         claimed.attemptCount,
+        { completionOptions: { resolvedAction: 'auto_replayed' } },
       );
       if (outcome.kind === 'processed') {
         resolvedWebhooksCount += 1;
@@ -1731,19 +1737,26 @@ export function parseProviderAmountStrict(params: {
   unitMode: 'subunits' | 'major';
   required?: boolean;
 }): ParsedProviderAmountResult {
-  const currencySource =
-    params.rawCurrency !== undefined &&
-    params.rawCurrency !== null &&
-    String(params.rawCurrency).trim() !== ''
-      ? String(params.rawCurrency).trim().toUpperCase()
-      : params.fallbackCurrency
-      ? String(params.fallbackCurrency).trim().toUpperCase()
-      : '';
-
   const hasRawAmount =
     params.rawAmount !== undefined &&
     params.rawAmount !== null &&
     !(typeof params.rawAmount === 'string' && params.rawAmount.trim() === '');
+
+  let currencySource = '';
+  if (params.rawCurrency !== undefined && params.rawCurrency !== null) {
+    if (typeof params.rawCurrency !== 'string') {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_WEBHOOK_CURRENCY',
+        error: 'Webhook currency must be a valid ISO 4217 currency string.',
+        provided: hasRawAmount,
+      };
+    }
+    currencySource = params.rawCurrency.trim().toUpperCase();
+  }
+  if (!currencySource && params.fallbackCurrency) {
+    currencySource = String(params.fallbackCurrency).trim().toUpperCase();
+  }
 
   if (!currencySource || !isSupportedCurrency(currencySource)) {
     return {
@@ -1769,24 +1782,15 @@ export function parseProviderAmountStrict(params: {
 
   const raw = params.rawAmount;
   if (params.unitMode === 'subunits') {
-    if (typeof raw === 'string' && !/^\d+$/.test(raw.trim())) {
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
       return {
         ok: false,
         code: 'MALFORMED_WEBHOOK_AMOUNT',
-        error: `Malformed minor-unit webhook amount "${raw}".`,
+        error: `Webhook minor-unit amount must be a non-negative safe integer; received "${String(raw)}".`,
         provided: true,
       };
     }
-    const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
-    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
-      return {
-        ok: false,
-        code: 'MALFORMED_WEBHOOK_AMOUNT',
-        error: `Webhook minor-unit amount must be a non-negative integer; received "${String(raw)}".`,
-        provided: true,
-      };
-    }
-    return { ok: true, currency, subunits: num, provided: true };
+    return { ok: true, currency, subunits: raw, provided: true };
   }
 
   const str =
@@ -1849,6 +1853,58 @@ async function getCapturedPaymentCurrencyForOrder(
   return captured?.currency ? String(captured.currency).trim().toUpperCase() : null;
 }
 
+async function getProcessedRefundSubunitsForOrder(
+  env: Env,
+  match: Record<string, unknown>,
+  expectedCurrency: string,
+  expectedSubunits: number,
+): Promise<number> {
+  const orderNumber = String(match.orderNumber || '').trim();
+  if (!orderNumber) return 0;
+  let rowsSubunits = 0;
+  let hasProcessedRows = false;
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      `order_refunds?order_number=eq.${encodeURIComponent(
+        orderNumber,
+      )}&status=eq.processed&select=refund_currency,refund_amount_subunits`,
+      { method: 'GET' },
+    );
+    if (res && res.ok) {
+      const rows = (await res.json().catch(() => [])) as Array<Record<string, unknown>>;
+      hasProcessedRows = rows.length > 0;
+      rowsSubunits = rows
+        .filter(
+          (r) => String(r.refund_currency || expectedCurrency).toUpperCase() === expectedCurrency,
+        )
+        .reduce((sum, r) => sum + (Number(r.refund_amount_subunits) || 0), 0);
+    }
+  } else {
+    const rows = runtimeState.orderRefunds.filter(
+      (r) => r.orderNumber === orderNumber && r.status === 'processed',
+    );
+    hasProcessedRows = rows.length > 0;
+    rowsSubunits = rows
+      .filter(
+        (r) => String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency,
+      )
+      .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
+  }
+  if (hasProcessedRows) {
+    return rowsSubunits;
+  }
+  const legacyRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
+  const orderTotalINR = Math.max(0, Number(match.totalINR) || 0);
+  if (legacyRefundedINR > 0 && orderTotalINR > 0 && expectedSubunits > 0) {
+    return Math.min(
+      expectedSubunits,
+      Math.round((legacyRefundedINR / orderTotalINR) * expectedSubunits),
+    );
+  }
+  return 0;
+}
+
 async function quarantineWebhookEvent(
   env: Env,
   params: {
@@ -1862,6 +1918,7 @@ async function quarantineWebhookEvent(
     responseCode?: string;
     auditAction?: string;
     auditDetails?: Record<string, unknown>;
+    responseExtra?: Record<string, unknown>;
   },
 ): Promise<{ kind: 'deferred' | 'rejected'; response: Response }> {
   const persisted = await quarantineWebhookProcessing(
@@ -1947,6 +2004,7 @@ async function quarantineWebhookEvent(
         eventType: params.eventType,
         reason: params.quarantineReason,
         orderNumber: params.orderNumber || null,
+        ...(params.responseExtra || {}),
       },
       202,
     ),
@@ -2058,6 +2116,7 @@ export function computeWebhookRefundInrEquivalent(params: {
   expectedSubunits: number;
   orderTotalINR: number;
   remainingRefundableINR?: number;
+  alreadyRefundedSubunits?: number;
 }): number {
   const refundSubunits = Math.max(0, Math.round(Number(params.refundSubunits) || 0));
   if (refundSubunits <= 0) return 0;
@@ -2065,6 +2124,7 @@ export function computeWebhookRefundInrEquivalent(params: {
   const currency = String(params.refundCurrency || 'INR').trim().toUpperCase();
   const orderTotalINR = Math.max(0, Number(params.orderTotalINR) || 0);
   const expectedSubunits = Math.max(0, Math.round(Number(params.expectedSubunits) || 0));
+  const alreadySubunits = Math.max(0, Math.round(Number(params.alreadyRefundedSubunits) || 0));
 
   if (currency === 'INR') {
     return Number((refundSubunits / 100).toFixed(2));
@@ -2074,7 +2134,11 @@ export function computeWebhookRefundInrEquivalent(params: {
     return 0;
   }
 
-  if (refundSubunits >= expectedSubunits && typeof params.remainingRefundableINR === 'number') {
+  const remainingSubunits = Math.max(0, expectedSubunits - alreadySubunits);
+  if (
+    ((remainingSubunits > 0 && refundSubunits >= remainingSubunits) || refundSubunits >= expectedSubunits) &&
+    typeof params.remainingRefundableINR === 'number'
+  ) {
     return Number(Math.max(0, params.remainingRefundableINR).toFixed(2));
   }
 
@@ -2104,6 +2168,7 @@ async function recordProcessedWebhookRefund(
   alreadyRecorded: boolean;
   terminalConflict: boolean;
   crossOrderConflict: boolean;
+  overRefundBlocked: boolean;
   ignoredInvalidAmount: boolean;
   requiresManualReview: boolean;
   code?: string;
@@ -2136,11 +2201,13 @@ async function recordProcessedWebhookRefund(
   let alreadyRecorded = false;
   let terminalConflict = false;
   let crossOrderConflict = false;
+  let overRefundBlocked = false;
   let ignoredInvalidAmount = false;
   let requiresManualReview = false;
   let resultCode: string | undefined;
   let cumulativeSubunits = 0;
   let cumulativeINR = 0;
+  let isAlreadyRefundedOrder = false;
 
   const ZERO_AMOUNT_IGNORE_CODES = new Set([
     'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED',
@@ -2151,7 +2218,6 @@ async function recordProcessedWebhookRefund(
 
   if (isSupabaseConfigured(env)) {
     if (persistProcessedRow && refundId.length > 0) {
-      // D2 + F11 + F12 + F3: Route persistent webhook refund events through the advisory-locked Postgres RPC
       const rpcRes = await supabaseAdminFetch(env, 'rpc/record_webhook_refund_atomic', {
         method: 'POST',
         body: JSON.stringify({
@@ -2178,12 +2244,14 @@ async function recordProcessedWebhookRefund(
         was_existing?: boolean;
         cumulative_refunded_subunits?: number;
         cumulative_refunded_inr?: number;
+        order_payment_status?: string;
       }>;
       const row = Array.isArray(rpcRows) ? rpcRows[0] : rpcRows;
       if (!row) {
         throw new Error('record_webhook_refund_atomic returned empty result');
       }
       resultCode = typeof row.code === 'string' ? row.code : undefined;
+      isAlreadyRefundedOrder = row.order_payment_status === 'refunded';
       if (row.ok !== true) {
         if (row.code === 'TERMINAL_STATE_CONFLICT') {
           terminalConflict = true;
@@ -2192,6 +2260,10 @@ async function recordProcessedWebhookRefund(
           cumulativeINR = Number(row.cumulative_refunded_inr || 0);
         } else if (row.code === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT') {
           crossOrderConflict = true;
+          cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
+          cumulativeINR = Number(row.cumulative_refunded_inr || 0);
+        } else if (row.code === 'ALREADY_REFUNDED' || row.code === 'EXCEEDS_REFUNDABLE_BALANCE') {
+          overRefundBlocked = true;
           cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
           cumulativeINR = Number(row.cumulative_refunded_inr || 0);
         } else {
@@ -2212,6 +2284,13 @@ async function recordProcessedWebhookRefund(
         alreadyRecorded = resultCode === 'UNCHANGED';
         cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
         cumulativeINR = Number(row.cumulative_refunded_inr || 0);
+        if (resultCode === 'UPDATED' && targetStatus === 'processed') {
+          await markFinancialReconciliationResolvedByDedupKey(
+            env,
+            `tiny_positive:${provider}:${refundId}:${orderNumber}`,
+            'Resolved by finalized refund record',
+          );
+        }
       }
     } else {
       // Informational webhook (e.g. refund.created): read processed totals without mutating
@@ -2226,28 +2305,48 @@ async function recordProcessedWebhookRefund(
         existingRes && existingRes.ok
           ? ((await existingRes.json().catch(() => [])) as Array<Record<string, unknown>>)
           : [];
+      const legacyFloor = Number(Math.max(0, Number(legacyRefundedINR) || 0).toFixed(2));
       if (rows.length > 0) {
         cumulativeSubunits = rows
           .filter(
             (r) => String(r.refund_currency || expectedCurrency).toUpperCase() === expectedCurrency,
           )
           .reduce((sum, r) => sum + (Number(r.refund_amount_subunits) || 0), 0);
-        cumulativeINR = Number(
-          Math.min(
-            orderTotalINR,
-            rows.reduce((sum, r) => sum + (Number(r.amount_inr) || 0), 0),
-          ).toFixed(2),
+        const rowsInr = Number(
+          rows.reduce((sum, r) => sum + (Number(r.amount_inr) || 0), 0).toFixed(2),
         );
-      } else if (legacyRefundedINR > 0 && orderTotalINR > 0) {
+        cumulativeINR = Number(
+          Math.max(legacyFloor, Math.min(orderTotalINR, rowsInr)).toFixed(2),
+        );
+      } else if (legacyFloor > 0 && orderTotalINR > 0) {
         cumulativeSubunits = Math.min(
           expectedSubunits,
-          Math.round((legacyRefundedINR / orderTotalINR) * expectedSubunits),
+          Math.round((legacyFloor / orderTotalINR) * expectedSubunits),
         );
-        cumulativeINR = Number(legacyRefundedINR.toFixed(2));
+        cumulativeINR = legacyFloor;
       }
     }
   } else {
     await withKeyLock(`order_refund:${orderNumber}`, async () => {
+      const legacyFloorINR = Number(Math.max(0, Number(legacyRefundedINR) || 0).toFixed(2));
+      const orderLocal = runtimeState.orders.find((o) => String(o.orderNumber || '') === orderNumber);
+      isAlreadyRefundedOrder = String(orderLocal?.paymentStatus || '') === 'refunded';
+      const preRows = runtimeState.orderRefunds.filter(
+        (r) => r.orderNumber === orderNumber && r.status === 'processed',
+      );
+      const preProcessedSub = preRows
+        .filter((r) => String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency)
+        .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
+      const preProcessedINR = Number(
+        preRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0).toFixed(2),
+      );
+      const effectivePreSub =
+        preProcessedSub > 0
+          ? preProcessedSub
+          : orderTotalINR > 0 && legacyFloorINR > 0 && expectedSubunits > 0
+          ? Math.min(expectedSubunits, Math.round((legacyFloorINR / orderTotalINR) * expectedSubunits))
+          : 0;
+
       const crossOrderOwner =
         persistProcessedRow && refundId.length > 0
           ? runtimeState.orderRefunds.find(
@@ -2261,6 +2360,22 @@ async function recordProcessedWebhookRefund(
       if (crossOrderOwner) {
         crossOrderConflict = true;
         resultCode = 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT';
+        await upsertFinancialReconciliationRecord(env, {
+          dedupKey: `cross_order:${provider}:${refundId}:${orderNumber}`,
+          recordType: 'cross_order_refund_conflict',
+          status: 'open',
+          orderNumber,
+          relatedOrderNumber: crossOrderOwner.orderNumber,
+          provider,
+          gatewayRefundId: refundId,
+          refundId: crossOrderOwner.id,
+          currency: refundCurrency,
+          minorUnits: refundSubunits,
+          details: {
+            source: 'local_record_webhook_refund',
+            owningOrderNumber: crossOrderOwner.orderNumber,
+          },
+        });
       } else {
         const rows = runtimeState.orderRefunds.filter((r) => r.orderNumber === orderNumber);
         const existingWithId = rows.find(
@@ -2296,29 +2411,92 @@ async function recordProcessedWebhookRefund(
               alreadyRecorded = true;
               resultCode = 'TERMINAL_STATE_CONFLICT';
             } else if (targetStatus === 'processed' && !hasPositiveSubunits) {
-              // D2 + N2: Never finalize or mutate a matched refund from a genuine zero/negative-subunit 'processed' event
               ignoredInvalidAmount = true;
               resultCode = 'INVALID_ZERO_AMOUNT_IGNORED';
+            } else if (
+              targetStatus === 'processed' &&
+              matchedRow.status !== 'processed' &&
+              matchedRow.status !== 'pending' &&
+              matchedRow.status !== 'unknown' &&
+              expectedSubunits > 0 &&
+              effectivePreSub + refundSubunits > expectedSubunits
+            ) {
+              overRefundBlocked = true;
+              resultCode =
+                effectivePreSub >= expectedSubunits
+                  ? 'ALREADY_REFUNDED'
+                  : 'EXCEEDS_REFUNDABLE_BALANCE';
+              await upsertFinancialReconciliationRecord(env, {
+                dedupKey: `over_refund:${provider}:${refundId}:${orderNumber}`,
+                recordType: 'over_refund_blocked',
+                status: 'open',
+                orderNumber,
+                provider,
+                gatewayRefundId: refundId,
+                refundId: matchedRow.id,
+                currency: refundCurrency,
+                minorUnits: refundSubunits,
+                expectedINR: orderTotalINR,
+                observedINR: Number((Math.max(legacyFloorINR, preProcessedINR) + normalizedAmountINR).toFixed(2)),
+                details: {
+                  source: 'local_record_webhook_refund',
+                  processedSubunits: effectivePreSub,
+                  incomingSubunits: refundSubunits,
+                  orderTotalSubunits: expectedSubunits,
+                },
+              });
             } else {
-              // N2: Preserves existing row's authoritative amountINR & refundAmountSubunits (never overwritten)
-              alreadyRecorded = matchedRow.status === targetStatus && matchedRow.gatewayRefundId === refundId;
+              alreadyRecorded =
+                matchedRow.status === targetStatus && matchedRow.gatewayRefundId === refundId;
               resultCode = alreadyRecorded ? 'UNCHANGED' : 'UPDATED';
               matchedRow.status = targetStatus;
               matchedRow.gatewayRefundId = matchedRow.gatewayRefundId || refundId;
               matchedRow.errorMessage =
                 targetStatus === 'processed' ? null : errorMessage || matchedRow.errorMessage || 'Gateway refund failed';
               matchedRow.updatedAt = nowIso;
+              if (resultCode === 'UPDATED' && targetStatus === 'processed') {
+                await markFinancialReconciliationResolvedByDedupKey(
+                  env,
+                  `tiny_positive:${provider}:${refundId}:${orderNumber}`,
+                  'Resolved by finalized refund record',
+                );
+              }
             }
           } else if (!hasPositiveSubunits) {
-            // D2 + N2: Genuine zero/negative gateway subunit refund -> safe ignore without DB insert
             ignoredInvalidAmount = true;
             resultCode =
               targetStatus === 'failed'
                 ? 'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED'
                 : 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED';
+          } else if (
+            targetStatus === 'processed' &&
+            (isAlreadyRefundedOrder ||
+              (expectedSubunits > 0 && effectivePreSub + refundSubunits > expectedSubunits))
+          ) {
+            overRefundBlocked = true;
+            resultCode =
+              isAlreadyRefundedOrder || (expectedSubunits > 0 && effectivePreSub >= expectedSubunits)
+                ? 'ALREADY_REFUNDED'
+                : 'EXCEEDS_REFUNDABLE_BALANCE';
+            await upsertFinancialReconciliationRecord(env, {
+              dedupKey: `over_refund:${provider}:${refundId}:${orderNumber}`,
+              recordType: 'over_refund_blocked',
+              status: 'open',
+              orderNumber,
+              provider,
+              gatewayRefundId: refundId,
+              currency: refundCurrency,
+              minorUnits: refundSubunits,
+              expectedINR: orderTotalINR,
+              observedINR: Number((Math.max(legacyFloorINR, preProcessedINR) + normalizedAmountINR).toFixed(2)),
+              details: {
+                source: 'local_record_webhook_refund',
+                processedSubunits: effectivePreSub,
+                incomingSubunits: refundSubunits,
+                orderTotalSubunits: expectedSubunits,
+              },
+            });
           } else if (!hasPositiveInr) {
-            // N2: Genuine positive gateway subunits whose INR equivalent rounds to 0.00 ->
-            // NEVER silently discard, NEVER fabricate INR 1, route to explicit deferred manual-review path.
             requiresManualReview = true;
             resultCode = REVIEW_REQUIRED_CODE;
           } else {
@@ -2352,34 +2530,65 @@ async function recordProcessedWebhookRefund(
               String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency,
           )
           .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
+        const postProcessedINR = Number(
+          processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0).toFixed(2),
+        );
+        const deltaINR = Math.max(0, Number((postProcessedINR - preProcessedINR).toFixed(2)));
         cumulativeINR = Number(
-          Math.min(
-            orderTotalINR,
-            processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0),
+          Math.max(
+            legacyFloorINR,
+            Math.min(orderTotalINR, Math.max(legacyFloorINR + deltaINR, postProcessedINR)),
           ).toFixed(2),
         );
-      } else if (legacyRefundedINR > 0 && orderTotalINR > 0) {
+        if (
+          expectedSubunits > 0 &&
+          cumulativeSubunits >= expectedSubunits &&
+          orderTotalINR > cumulativeINR
+        ) {
+          const residualGap = Number((orderTotalINR - cumulativeINR).toFixed(2));
+          if (residualGap <= 1.0) {
+            cumulativeINR = orderTotalINR;
+          } else {
+            await upsertFinancialReconciliationRecord(env, {
+              dedupKey: `fx_residual:${orderNumber}:${cumulativeSubunits}`,
+              recordType: 'fx_rounding_residual',
+              status: 'open',
+              orderNumber,
+              provider,
+              currency: expectedCurrency,
+              minorUnits: cumulativeSubunits,
+              expectedINR: orderTotalINR,
+              observedINR: cumulativeINR,
+              details: { gapInr: residualGap, source: 'local_record_webhook_refund' },
+            });
+          }
+        }
+      } else if (legacyFloorINR > 0 && orderTotalINR > 0) {
         cumulativeSubunits = Math.min(
           expectedSubunits,
-          Math.round((legacyRefundedINR / orderTotalINR) * expectedSubunits),
+          Math.round((legacyFloorINR / orderTotalINR) * expectedSubunits),
         );
-        cumulativeINR = Number(legacyRefundedINR.toFixed(2));
+        cumulativeINR = legacyFloorINR;
       }
     });
   }
 
-  const cumulativeRefundedSubunits = expectedSubunits > 0
-    ? Math.min(expectedSubunits, cumulativeSubunits)
-    : cumulativeSubunits;
-  const cumulativeRefundedINR = Number(Math.min(orderTotalINR, Math.max(0, cumulativeINR)).toFixed(2));
+  const cumulativeRefundedSubunits =
+    expectedSubunits > 0 ? Math.min(expectedSubunits, cumulativeSubunits) : cumulativeSubunits;
+  const cumulativeRefundedINR = Number(
+    Math.max(Math.max(0, Number(legacyRefundedINR) || 0), Math.min(orderTotalINR, Math.max(0, cumulativeINR))).toFixed(2),
+  );
   const isFull =
-    (expectedSubunits > 0 && cumulativeRefundedSubunits >= expectedSubunits) ||
-    (orderTotalINR > 0 && cumulativeRefundedINR >= orderTotalINR);
+    isAlreadyRefundedOrder ||
+    (expectedSubunits > 0
+      ? cumulativeRefundedSubunits >= expectedSubunits
+      : orderTotalINR > 0 && cumulativeRefundedINR >= orderTotalINR);
 
   return {
     alreadyRecorded,
     terminalConflict,
     crossOrderConflict,
+    overRefundBlocked,
     ignoredInvalidAmount,
     requiresManualReview,
     code: resultCode,
@@ -2427,10 +2636,9 @@ async function deferUnresolvedWebhook(
 }
 
 /**
- * N2: Explicit, visible, idempotent deferred manual-review/reconciliation path for genuine
- * positive-subunit gateway refunds whose INR equivalent rounds to 0.00.
- * Never fabricates INR 1, never silently marks the webhook as `processed`, and preserves
- * full gateway amount/currency/subunit/refundId/order details for admin review & replay.
+ * N2 + 0023: Durably quarantine positive-subunit refunds whose INR equivalent rounds to 0.00.
+ * Never fabricates INR 1 or 0.01 INR, never loops endlessly in automatic cron retries (`reviewRequired = true`,
+ * `nextRetryAt = null`), and persists a `financial_reconciliation_records` row preserving exact minor units & currency.
  */
 async function deferPositiveSubunitZeroInrRefund(
   env: Env,
@@ -2445,7 +2653,7 @@ async function deferPositiveSubunitZeroInrRefund(
     targetStatus: 'processed' | 'failed';
     attemptCount: number;
   },
-): Promise<{ kind: 'deferred'; response: Response }> {
+): Promise<{ kind: 'deferred' | 'rejected'; response: Response }> {
   const {
     provider,
     eventId,
@@ -2462,9 +2670,9 @@ async function deferPositiveSubunitZeroInrRefund(
     refundSubunits,
     isSupportedCurrency(refundCurrency) ? (refundCurrency as SupportedCurrencyCode) : 'INR',
   );
-  const reason = `POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED: ${provider.toUpperCase()} ${targetStatus} refund ${refundId} (${refundSubunits} ${refundCurrency} subunits / ${formattedAmount}) converts to 0.00 INR; deferred for manual review and reconciliation.`;
+  const reason = `POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED: ${provider.toUpperCase()} ${targetStatus} refund ${refundId} (${refundSubunits} ${refundCurrency} subunits / ${formattedAmount}) converts to 0.00 INR; quarantined for manual review and reconciliation.`;
 
-  console.warn('[webhook] Deferred positive-subunit refund with zero rounded INR for manual review', {
+  console.warn('[webhook] Quarantined positive-subunit refund with zero rounded INR for manual review', {
     provider,
     eventId,
     eventType,
@@ -2476,7 +2684,30 @@ async function deferPositiveSubunitZeroInrRefund(
     attemptCount,
   });
 
-  if (attemptCount <= 1) {
+  await upsertFinancialReconciliationRecord(env, {
+    dedupKey: `tiny_positive:${provider}:${refundId}:${orderNumber}`,
+    recordType: 'tiny_positive_zero_inr_refund',
+    status: 'open',
+    orderNumber,
+    provider,
+    gatewayRefundId: refundId,
+    currency: refundCurrency,
+    minorUnits: refundSubunits,
+    expectedINR: 0,
+    observedINR: 0,
+    details: { eventId, eventType, targetStatus, source: 'webhook' },
+  });
+
+  const existingReviewEvent = !isSupabaseConfigured(env)
+    ? runtimeState.orderEvents.some(
+        (e) =>
+          e.orderNumber === orderNumber &&
+          e.eventType === 'webhook_refund_review_required' &&
+          e.details?.eventId === eventId,
+      )
+    : attemptCount > 1;
+
+  if (!existingReviewEvent) {
     await recordOrderEvent(env, {
       orderNumber,
       eventType: 'webhook_refund_review_required',
@@ -2495,22 +2726,17 @@ async function deferPositiveSubunitZeroInrRefund(
     });
   }
 
-  await dispatchAdminAlertPush(env, {
-    event: 'admin_refund_action',
-    orderNumber,
-    provider,
-    eventKeySuffix: `tiny-review:${provider}:${refundId}`,
-  });
-
-  return deferUnresolvedWebhook(
-    env,
+  return quarantineWebhookEvent(env, {
     provider,
     eventId,
     eventType,
-    reason,
-    attemptCount,
+    quarantineReason: 'POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED',
+    errorMessage: reason,
     orderNumber,
-    {
+    httpStatus: 202,
+    auditAction: 'webhook_tiny_refund_quarantined',
+    auditDetails: { refundId, refundCurrency, refundSubunits, targetStatus },
+    responseExtra: {
       manualReviewRequired: true,
       reason: 'POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED',
       orderNumber,
@@ -2518,7 +2744,7 @@ async function deferPositiveSubunitZeroInrRefund(
       refundCurrency,
       refundSubunits,
     },
-  );
+  });
 }
 
 type VerifiedWebhookOutcome =
@@ -2533,6 +2759,7 @@ async function processVerifiedWebhookEvent(
   eventType: string,
   payload: Record<string, unknown>,
   attemptCount = 1,
+  options?: { completionOptions?: WebhookCompletionOptions },
 ): Promise<VerifiedWebhookOutcome> {
   if (provider === 'razorpay') {
     const pObj = (payload.payload || {}) as Record<string, unknown>;
@@ -2896,12 +3123,19 @@ async function processVerifiedWebhookEvent(
         const orderTotalINR = Number(match.totalINR) || 0;
         const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
         const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
+        const alreadyRefundedSubunits = await getProcessedRefundSubunitsForOrder(
+          env,
+          match,
+          expectedCurrency,
+          expectedSubunits,
+        );
         const refundINR = computeWebhookRefundInrEquivalent({
           refundSubunits,
           refundCurrency,
           expectedSubunits,
           orderTotalINR,
           remainingRefundableINR,
+          alreadyRefundedSubunits,
         });
 
         const refundNotes = (refundEntity.notes || {}) as Record<string, unknown>;
@@ -2946,6 +3180,20 @@ async function processVerifiedWebhookEvent(
             });
           }
 
+          if (failTotals.overRefundBlocked) {
+            return quarantineWebhookEvent(env, {
+              provider: 'razorpay',
+              eventId,
+              eventType,
+              quarantineReason: 'OVER_REFUND_DETECTED',
+              errorMessage: `Razorpay refund ${refundId} (${refundSubunits} ${refundCurrency}) exceeds remaining refundable balance for ${String(match.orderNumber)}.`,
+              orderNumber: String(match.orderNumber),
+              httpStatus: 202,
+              auditAction: 'webhook_over_refund_blocked',
+              auditDetails: { refundId, refundSubunits, refundCurrency, code: failTotals.code },
+            });
+          }
+
           if (failTotals.requiresManualReview) {
             return deferPositiveSubunitZeroInrRefund(env, {
               provider: 'razorpay',
@@ -2984,7 +3232,7 @@ async function processVerifiedWebhookEvent(
               },
               actorRole: 'system',
             });
-            await completeWebhookProcessing(env, 'razorpay', eventId);
+            await completeWebhookProcessing(env, 'razorpay', eventId, options?.completionOptions);
             return {
               kind: 'processed',
               response: jsonResponse({
@@ -3071,6 +3319,20 @@ async function processVerifiedWebhookEvent(
             });
           }
 
+          if (totals.overRefundBlocked) {
+            return quarantineWebhookEvent(env, {
+              provider: 'razorpay',
+              eventId,
+              eventType,
+              quarantineReason: 'OVER_REFUND_DETECTED',
+              errorMessage: `Razorpay refund ${refundId} (${refundSubunits} ${refundCurrency}) exceeds remaining refundable balance for ${String(match.orderNumber)}.`,
+              orderNumber: String(match.orderNumber),
+              httpStatus: 202,
+              auditAction: 'webhook_over_refund_blocked',
+              auditDetails: { refundId, refundSubunits, refundCurrency, code: totals.code },
+            });
+          }
+
           if (totals.requiresManualReview) {
             return deferPositiveSubunitZeroInrRefund(env, {
               provider: 'razorpay',
@@ -3109,7 +3371,7 @@ async function processVerifiedWebhookEvent(
               },
               actorRole: 'system',
             });
-            await completeWebhookProcessing(env, 'razorpay', eventId);
+            await completeWebhookProcessing(env, 'razorpay', eventId, options?.completionOptions);
             return {
               kind: 'processed',
               response: jsonResponse({
@@ -3228,16 +3490,28 @@ async function processVerifiedWebhookEvent(
           ? 'under_review'
           : 'open';
 
-      const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
       const parsedDispute = parseProviderAmountStrict({
         rawAmount: disputeEntity?.amount,
         rawCurrency: disputeEntity?.currency,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'subunits',
-        required: false,
+        required: true,
       });
-      const disputeAmount = parsedDispute.ok ? (parsedDispute.subunits ?? expectedSubunits) : expectedSubunits;
-      const disputeCurrency = parsedDispute.ok ? (parsedDispute.currency || expectedCurrency) : expectedCurrency;
+      if (!parsedDispute.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'razorpay',
+          eventId,
+          eventType,
+          quarantineReason: parsedDispute.code || 'MALFORMED_WEBHOOK_AMOUNT',
+          errorMessage:
+            parsedDispute.error || 'Malformed or missing Razorpay dispute amount or currency.',
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_malformed_amount',
+          auditDetails: { disputeId },
+        });
+      }
+      const disputeAmount = parsedDispute.subunits!;
+      const disputeCurrency = parsedDispute.currency!;
 
       await recordPaymentDispute(env, {
         orderId: typeof match.id === 'string' ? match.id : null,
@@ -3280,7 +3554,7 @@ async function processVerifiedWebhookEvent(
       });
     }
 
-    await completeWebhookProcessing(env, 'razorpay', eventId);
+    await completeWebhookProcessing(env, 'razorpay', eventId, options?.completionOptions);
     return { kind: 'processed', response: jsonResponse({ received: true, eventId, eventType }) };
   }
 
@@ -3552,12 +3826,19 @@ async function processVerifiedWebhookEvent(
         const orderTotalINR = Number(match.totalINR) || 0;
         const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
         const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
+        const alreadyRefundedSubunits = await getProcessedRefundSubunitsForOrder(
+          env,
+          match,
+          expectedCurrency,
+          expectedSubunits,
+        );
         const refundInrEquivalent = computeWebhookRefundInrEquivalent({
           refundSubunits,
           refundCurrency,
           expectedSubunits,
           orderTotalINR,
           remainingRefundableINR,
+          alreadyRefundedSubunits,
         });
         const targetStatus: 'processed' | 'failed' =
           stripeStatus === 'succeeded' ? 'processed' : 'failed';
@@ -3594,6 +3875,20 @@ async function processVerifiedWebhookEvent(
             httpStatus: 202,
             auditAction: 'webhook_cross_order_refund_conflict',
             auditDetails: { refundId: stripeRefundId },
+          });
+        }
+
+        if (totals.overRefundBlocked) {
+          return quarantineWebhookEvent(env, {
+            provider: 'stripe',
+            eventId,
+            eventType,
+            quarantineReason: 'OVER_REFUND_DETECTED',
+            errorMessage: `Stripe refund ${stripeRefundId} (${refundSubunits} ${refundCurrency}) exceeds remaining refundable balance for ${String(match.orderNumber)}.`,
+            orderNumber: String(match.orderNumber),
+            httpStatus: 202,
+            auditAction: 'webhook_over_refund_blocked',
+            auditDetails: { refundId: stripeRefundId, refundSubunits, refundCurrency, code: totals.code },
           });
         }
 
@@ -3636,7 +3931,7 @@ async function processVerifiedWebhookEvent(
             },
             actorRole: 'system',
           });
-          await completeWebhookProcessing(env, 'stripe', eventId);
+          await completeWebhookProcessing(env, 'stripe', eventId, options?.completionOptions);
           return {
             kind: 'processed',
             response: jsonResponse({
@@ -3718,7 +4013,7 @@ async function processVerifiedWebhookEvent(
       }
     }
 
-    await completeWebhookProcessing(env, 'stripe', eventId);
+    await completeWebhookProcessing(env, 'stripe', eventId, options?.completionOptions);
     return { kind: 'processed', response: jsonResponse({ received: true, eventId, eventType }) };
   }
 
@@ -3971,12 +4266,19 @@ async function processVerifiedWebhookEvent(
         const orderTotalINR = Number(match.totalINR) || 0;
         const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
         const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
+        const alreadyRefundedSubunits = await getProcessedRefundSubunitsForOrder(
+          env,
+          match,
+          expectedCurrency,
+          expectedSubunits,
+        );
         const refundInrEquivalent = computeWebhookRefundInrEquivalent({
           refundSubunits,
           refundCurrency,
           expectedSubunits,
           orderTotalINR,
           remainingRefundableINR,
+          alreadyRefundedSubunits,
         });
         const targetStatus: 'processed' | 'failed' =
           cfRefundStatus === 'SUCCESS' ? 'processed' : 'failed';
@@ -4012,6 +4314,20 @@ async function processVerifiedWebhookEvent(
             httpStatus: 202,
             auditAction: 'webhook_cross_order_refund_conflict',
             auditDetails: { refundId: cfRefundId },
+          });
+        }
+
+        if (totals.overRefundBlocked) {
+          return quarantineWebhookEvent(env, {
+            provider: 'cashfree',
+            eventId,
+            eventType,
+            quarantineReason: 'OVER_REFUND_DETECTED',
+            errorMessage: `Cashfree refund ${cfRefundId} (${refundSubunits} ${refundCurrency}) exceeds remaining refundable balance for ${String(match.orderNumber)}.`,
+            orderNumber: String(match.orderNumber),
+            httpStatus: 202,
+            auditAction: 'webhook_over_refund_blocked',
+            auditDetails: { refundId: cfRefundId, refundSubunits, refundCurrency, code: totals.code },
           });
         }
 
@@ -4054,7 +4370,7 @@ async function processVerifiedWebhookEvent(
             },
             actorRole: 'system',
           });
-          await completeWebhookProcessing(env, 'cashfree', eventId);
+          await completeWebhookProcessing(env, 'cashfree', eventId, options?.completionOptions);
           return {
             kind: 'processed',
             response: jsonResponse({
@@ -4136,7 +4452,7 @@ async function processVerifiedWebhookEvent(
       }
     }
 
-    await completeWebhookProcessing(env, 'cashfree', eventId);
+    await completeWebhookProcessing(env, 'cashfree', eventId, options?.completionOptions);
     return { kind: 'processed', response: jsonResponse({ received: true, eventId, eventType }) };
   }
 
@@ -4360,9 +4676,8 @@ async function processVerifiedWebhookEvent(
       const parsedPayPalRefund = parseProviderAmountStrict({
         rawAmount: amountObj.value,
         rawCurrency: amountObj.currency_code,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'major',
-        required: false,
+        required: true,
       });
       if (!parsedPayPalRefund.ok) {
         return quarantineWebhookEvent(env, {
@@ -4370,7 +4685,7 @@ async function processVerifiedWebhookEvent(
           eventId,
           eventType,
           quarantineReason: parsedPayPalRefund.code || 'MALFORMED_WEBHOOK_AMOUNT',
-          errorMessage: parsedPayPalRefund.error || 'Malformed PayPal refund amount or currency.',
+          errorMessage: parsedPayPalRefund.error || 'Malformed or missing PayPal refund amount or currency.',
           orderNumber: String(match.orderNumber),
           httpStatus: 202,
           auditAction: 'webhook_malformed_amount',
@@ -4378,9 +4693,7 @@ async function processVerifiedWebhookEvent(
         });
       }
       const refundCurrency = parsedPayPalRefund.currency!;
-      const refundSubunits = parsedPayPalRefund.provided
-        ? parsedPayPalRefund.subunits!
-        : expectedSubunits;
+      const refundSubunits = parsedPayPalRefund.subunits!;
       const capturedCurrency = await getCapturedPaymentCurrencyForOrder(env, match);
       if (refundCurrency !== expectedCurrency || (capturedCurrency && refundCurrency !== capturedCurrency)) {
         return quarantineWebhookEvent(env, {
@@ -4399,12 +4712,19 @@ async function processVerifiedWebhookEvent(
       const orderTotalINR = Number(match.totalINR) || 0;
       const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
       const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
+      const alreadyRefundedSubunits = await getProcessedRefundSubunitsForOrder(
+        env,
+        match,
+        expectedCurrency,
+        expectedSubunits,
+      );
       const refundInrEquivalent = computeWebhookRefundInrEquivalent({
         refundSubunits,
         refundCurrency,
         expectedSubunits,
         orderTotalINR,
         remainingRefundableINR,
+        alreadyRefundedSubunits,
       });
 
       const totals = await recordProcessedWebhookRefund(env, {
@@ -4433,6 +4753,20 @@ async function processVerifiedWebhookEvent(
           httpStatus: 202,
           auditAction: 'webhook_cross_order_refund_conflict',
           auditDetails: { refundId },
+        });
+      }
+
+      if (totals.overRefundBlocked) {
+        return quarantineWebhookEvent(env, {
+          provider: 'paypal',
+          eventId,
+          eventType,
+          quarantineReason: 'OVER_REFUND_DETECTED',
+          errorMessage: `PayPal refund ${refundId} (${refundSubunits} ${refundCurrency}) exceeds remaining refundable balance for ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_over_refund_blocked',
+          auditDetails: { refundId, refundSubunits, refundCurrency, code: totals.code },
         });
       }
 
@@ -4474,7 +4808,7 @@ async function processVerifiedWebhookEvent(
           },
           actorRole: 'system',
         });
-        await completeWebhookProcessing(env, 'paypal', eventId);
+        await completeWebhookProcessing(env, 'paypal', eventId, options?.completionOptions);
         return {
           kind: 'processed',
           response: jsonResponse({
@@ -4553,22 +4887,29 @@ async function processVerifiedWebhookEvent(
       const providerMismatch = await checkWebhookProviderMismatch(env, match, 'paypal', eventId, eventType);
       if (providerMismatch) return { kind: 'rejected', response: providerMismatch };
 
-      const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
       const disputeAmtObj = (resource.dispute_amount || {}) as { currency_code?: string; value?: string };
       const parsedPayPalDispute = parseProviderAmountStrict({
         rawAmount: disputeAmtObj.value,
         rawCurrency: disputeAmtObj.currency_code,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'major',
-        required: false,
+        required: true,
       });
-      const disputeCurrency = parsedPayPalDispute.ok
-        ? parsedPayPalDispute.currency || expectedCurrency
-        : expectedCurrency;
-      const disputeSubunits =
-        parsedPayPalDispute.ok && parsedPayPalDispute.provided
-          ? parsedPayPalDispute.subunits!
-          : expectedSubunits;
+      if (!parsedPayPalDispute.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'paypal',
+          eventId,
+          eventType,
+          quarantineReason: parsedPayPalDispute.code || 'MALFORMED_WEBHOOK_AMOUNT',
+          errorMessage:
+            parsedPayPalDispute.error || 'Malformed or missing PayPal dispute amount or currency.',
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_malformed_amount',
+          auditDetails: { disputeId },
+        });
+      }
+      const disputeCurrency = parsedPayPalDispute.currency!;
+      const disputeSubunits = parsedPayPalDispute.subunits!;
       const nextDisputeStatus: Exclude<DisputeStatusValue, 'none'> =
         eventType === 'CUSTOMER.DISPUTE.RESOLVED' ? 'closed' : 'open';
 
@@ -4604,7 +4945,7 @@ async function processVerifiedWebhookEvent(
       });
     }
 
-    await completeWebhookProcessing(env, 'paypal', eventId);
+    await completeWebhookProcessing(env, 'paypal', eventId, options?.completionOptions);
     return { kind: 'processed', response: jsonResponse({ received: true, eventId, eventType }) };
   }
 
@@ -4877,6 +5218,8 @@ export async function handlePaymentRoutes(
         whProvider,
         whEventId,
         existingRow.eventType || undefined,
+        undefined,
+        { allowQuarantinedRetry: true },
       );
       if (claimed.outcome === 'duplicate') {
         return jsonError('Webhook event is already processed.', 409, 'ALREADY_RESOLVED');
@@ -4896,6 +5239,12 @@ export async function handlePaymentRoutes(
           existingRow.eventType || '',
           existingRow.payload,
           claimed.attemptCount,
+          {
+            completionOptions: {
+              resolvedAction: 'admin_retried',
+              actorUserId: guard.actor.id,
+            },
+          },
         );
         const resultBody = await outcome.response.clone().json().catch(() => ({}));
         await recordAuditLog(env, {
@@ -4969,6 +5318,225 @@ export async function handlePaymentRoutes(
         ? parsedResolve.data.orderNumber.trim().slice(0, 64)
         : null;
 
+    let existingWebhook: {
+      status: string;
+      orderNumber: string | null;
+      quarantineReason: string | null;
+      payload: Record<string, unknown> | null;
+    } | null = null;
+
+    if (isSupabaseConfigured(env)) {
+      const whRes = await supabaseAdminFetch(
+        env,
+        `processed_webhooks?provider=eq.${encodeURIComponent(
+          whProvider,
+        )}&event_id=eq.${encodeURIComponent(
+          whEventId,
+        )}&select=status,order_number,quarantine_reason,payload&limit=1`,
+        { method: 'GET' },
+      );
+      if (!whRes || !whRes.ok) {
+        const inspected = await inspectSupabaseError(
+          'get_webhook_for_resolve',
+          whRes,
+          'Unable to load webhook event.',
+        );
+        return jsonError(inspected.safeMessage, 503, 'WEBHOOK_STORE_UNAVAILABLE');
+      }
+      const rows = (await whRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+      if (rows[0]) {
+        existingWebhook = {
+          status: String(rows[0].status || 'unresolved'),
+          orderNumber: rows[0].order_number ? String(rows[0].order_number) : null,
+          quarantineReason: rows[0].quarantine_reason ? String(rows[0].quarantine_reason) : null,
+          payload:
+            rows[0].payload && typeof rows[0].payload === 'object'
+              ? (rows[0].payload as Record<string, unknown>)
+              : null,
+        };
+      }
+    } else {
+      const memRec = runtimeState.webhookEvents.get(`${whProvider}:${whEventId}`);
+      if (memRec) {
+        existingWebhook = {
+          status: memRec.status,
+          orderNumber: memRec.orderNumber || null,
+          quarantineReason: memRec.quarantineReason || null,
+          payload: memRec.payload || null,
+        };
+      }
+    }
+
+    if (!existingWebhook) {
+      return jsonError('Webhook event record not found.', 404, 'WEBHOOK_NOT_FOUND');
+    }
+    if (existingWebhook.status === 'processed') {
+      return jsonError('Webhook event is already processed.', 409, 'ALREADY_RESOLVED');
+    }
+
+    if (orderNumberHint) {
+      if (
+        existingWebhook.orderNumber &&
+        existingWebhook.orderNumber.trim().toUpperCase() !== orderNumberHint.toUpperCase()
+      ) {
+        await recordAuditLog(env, {
+          actorUserId: guard.actor.id,
+          actorRole: guard.actor.role,
+          action: 'admin_webhook_resolve_rejected',
+          entityType: 'payment',
+          entityId: `${whProvider}:${whEventId}`,
+          changes: {
+            provider: whProvider,
+            eventId: whEventId,
+            suppliedOrderNumber: orderNumberHint,
+            existingOrderNumber: existingWebhook.orderNumber,
+            reason: 'ORDER_ASSOCIATION_MISMATCH',
+          },
+        });
+        return jsonError(
+          'Supplied orderNumber conflicts with existing webhook order association.',
+          422,
+          'ORDER_ASSOCIATION_MISMATCH',
+        );
+      }
+
+      const targetOrder = await findOrderByNumber(env, orderNumberHint);
+      if (!targetOrder) {
+        await recordAuditLog(env, {
+          actorUserId: guard.actor.id,
+          actorRole: guard.actor.role,
+          action: 'admin_webhook_resolve_rejected',
+          entityType: 'payment',
+          entityId: `${whProvider}:${whEventId}`,
+          changes: {
+            provider: whProvider,
+            eventId: whEventId,
+            suppliedOrderNumber: orderNumberHint,
+            reason: 'ORDER_NOT_FOUND',
+          },
+        });
+        return jsonError('Supplied orderNumber does not exist.', 422, 'ORDER_NOT_FOUND');
+      }
+
+      const targetOrderProvider = String(targetOrder.paymentProvider || '').trim().toLowerCase();
+      if (
+        existingWebhook.quarantineReason !== 'WEBHOOK_PROVIDER_MISMATCH' &&
+        targetOrderProvider &&
+        targetOrderProvider !== whProvider
+      ) {
+        await recordAuditLog(env, {
+          actorUserId: guard.actor.id,
+          actorRole: guard.actor.role,
+          action: 'admin_webhook_resolve_rejected',
+          entityType: 'payment',
+          entityId: `${whProvider}:${whEventId}`,
+          changes: {
+            provider: whProvider,
+            eventId: whEventId,
+            suppliedOrderNumber: orderNumberHint,
+            orderProvider: targetOrderProvider,
+            reason: 'ORDER_ASSOCIATION_MISMATCH',
+          },
+        });
+        return jsonError(
+          `Order "${orderNumberHint}" belongs to provider "${targetOrderProvider}", not "${whProvider}".`,
+          422,
+          'ORDER_ASSOCIATION_MISMATCH',
+        );
+      }
+
+      const payloadText = existingWebhook.payload ? JSON.stringify(existingWebhook.payload) : '';
+      const gwOrderId = String(targetOrder.gatewayOrderId || '').trim();
+      const gwPaymentId = String(targetOrder.gatewayPaymentId || '').trim();
+      let evidenceVerified =
+        Boolean(
+          existingWebhook.orderNumber &&
+            existingWebhook.orderNumber.trim().toUpperCase() === orderNumberHint.toUpperCase(),
+        ) ||
+        Boolean(payloadText && payloadText.includes(orderNumberHint)) ||
+        Boolean(gwOrderId && payloadText && payloadText.includes(gwOrderId)) ||
+        Boolean(gwPaymentId && payloadText && payloadText.includes(gwPaymentId));
+
+      if (!evidenceVerified) {
+        const ledgerEntries = await listPaymentsForOrder(
+          env,
+          orderNumberHint,
+          typeof targetOrder.id === 'string' ? targetOrder.id : null,
+        );
+        evidenceVerified = ledgerEntries.some(
+          (p) =>
+            p.webhookEventId === whEventId ||
+            Boolean(p.gatewayOrderId && payloadText && payloadText.includes(p.gatewayOrderId)) ||
+            Boolean(p.gatewayPaymentId && payloadText && payloadText.includes(p.gatewayPaymentId)),
+        );
+      }
+
+      if (!evidenceVerified && payloadText) {
+        if (isSupabaseConfigured(env)) {
+          const [refRes, dispRes] = await Promise.all([
+            supabaseAdminFetch(
+              env,
+              `order_refunds?order_number=eq.${encodeURIComponent(orderNumberHint)}&select=gateway_refund_id`,
+              { method: 'GET' },
+            ),
+            supabaseAdminFetch(
+              env,
+              `payment_disputes?order_number=eq.${encodeURIComponent(orderNumberHint)}&select=provider_dispute_id`,
+              { method: 'GET' },
+            ),
+          ]);
+          const refRows =
+            refRes && refRes.ok
+              ? ((await refRes.json().catch(() => [])) as Array<{ gateway_refund_id?: string }>)
+              : [];
+          const dispRows =
+            dispRes && dispRes.ok
+              ? ((await dispRes.json().catch(() => [])) as Array<{ provider_dispute_id?: string }>)
+              : [];
+          evidenceVerified =
+            refRows.some(
+              (r) => r.gateway_refund_id && payloadText.includes(String(r.gateway_refund_id)),
+            ) ||
+            dispRows.some(
+              (d) => d.provider_dispute_id && payloadText.includes(String(d.provider_dispute_id)),
+            );
+        } else {
+          evidenceVerified =
+            runtimeState.orderRefunds.some(
+              (r) =>
+                r.orderNumber === orderNumberHint &&
+                Boolean(r.gatewayRefundId && payloadText.includes(r.gatewayRefundId)),
+            ) ||
+            runtimeState.paymentDisputes.some(
+              (d) =>
+                d.orderNumber === orderNumberHint &&
+                Boolean(d.providerDisputeId && payloadText.includes(d.providerDisputeId)),
+            );
+        }
+      }
+
+      if (!evidenceVerified) {
+        await recordAuditLog(env, {
+          actorUserId: guard.actor.id,
+          actorRole: guard.actor.role,
+          action: 'admin_webhook_resolve_rejected',
+          entityType: 'payment',
+          entityId: `${whProvider}:${whEventId}`,
+          changes: {
+            provider: whProvider,
+            eventId: whEventId,
+            suppliedOrderNumber: orderNumberHint,
+            reason: 'UNVERIFIED_ORDER_ASSOCIATION',
+          },
+        });
+        return jsonError(
+          'Supplied orderNumber could not be verified against this webhook payload, payment ledger, refund, or dispute record.',
+          422,
+          'UNVERIFIED_ORDER_ASSOCIATION',
+        );
+      }
+    }
+
     const resolveRes = await resolveUnresolvedWebhookEvent(env, {
       provider: whProvider,
       eventId: whEventId,
@@ -4985,6 +5553,20 @@ export async function handlePaymentRoutes(
       if (resolveRes.code === 'ALREADY_RESOLVED') {
         return jsonError('Webhook event is already processed.', 409, 'ALREADY_RESOLVED');
       }
+      if (resolveRes.code === 'WEBHOOK_IN_PROGRESS') {
+        return jsonError('Webhook event is currently being processed.', 409, 'WEBHOOK_IN_PROGRESS');
+      }
+      if (
+        resolveRes.code === 'ORDER_ASSOCIATION_MISMATCH' ||
+        resolveRes.code === 'UNVERIFIED_ORDER_ASSOCIATION' ||
+        resolveRes.code === 'ORDER_NOT_FOUND'
+      ) {
+        return jsonError(
+          'Supplied orderNumber could not be verified against this webhook.',
+          422,
+          resolveRes.code,
+        );
+      }
       return jsonError(
         resolveRes.error || 'Unable to update webhook resolution status.',
         503,
@@ -4992,9 +5574,10 @@ export async function handlePaymentRoutes(
       );
     }
 
-    if (orderNumberHint) {
+    const verifiedOrderNumber = orderNumberHint || existingWebhook.orderNumber || null;
+    if (verifiedOrderNumber) {
       await recordOrderEvent(env, {
-        orderNumber: orderNumberHint,
+        orderNumber: verifiedOrderNumber,
         eventType: 'webhook_manually_resolved',
         title: `${whProvider.toUpperCase()} webhook ${rawAction === 'dismiss' ? 'dismissed' : 'marked resolved'} by admin`,
         details: {
@@ -5013,7 +5596,7 @@ export async function handlePaymentRoutes(
       actorRole: guard.actor.role,
       action: 'admin_webhook_resolved',
       entityType: 'payment',
-      entityId: orderNumberHint || `${whProvider}:${whEventId}`,
+      entityId: verifiedOrderNumber || `${whProvider}:${whEventId}`,
       changes: {
         provider: whProvider,
         eventId: whEventId,
@@ -5030,6 +5613,103 @@ export async function handlePaymentRoutes(
       resolvedAction: resolveRes.resolvedAction || rawAction,
       resolvedAt: resolveRes.resolvedAt,
     });
+  }
+
+  // 2f. Admin Financial Reconciliation Records (`payments:read` / `payments:manage`)
+  if (pathname === '/api/admin/payments/reconciliation-records' && request.method === 'GET') {
+    const guard = await requireAdmin(request, env, 'payments:read');
+    if (!guard.authorized) return guard.response;
+
+    const url = new URL(request.url);
+    const { page, limit, offset } = parsePaginationParams(url, 25, 100);
+    const rawStatus = (url.searchParams.get('status') || 'open').trim().toLowerCase();
+    const statusFilter =
+      rawStatus === 'acknowledged' ||
+      rawStatus === 'resolved' ||
+      rawStatus === 'dismissed' ||
+      rawStatus === 'all'
+        ? rawStatus
+        : 'open';
+    const orderNumberFilter = (url.searchParams.get('orderNumber') || '').trim() || undefined;
+
+    const listRes = await listFinancialReconciliationRecords(env, {
+      status: statusFilter,
+      orderNumber: orderNumberFilter,
+      limit,
+      offset,
+    });
+    if (!listRes.ok) {
+      return jsonError(
+        listRes.error || 'Unable to load financial reconciliation records.',
+        503,
+        'RECONCILIATION_RECORDS_UNAVAILABLE',
+      );
+    }
+
+    return jsonResponse({
+      items: listRes.items,
+      pagination: buildPaginationMeta(page, limit, listRes.total),
+      source: listRes.source,
+    });
+  }
+
+  const reconResolveMatch = pathname.match(
+    /^\/api\/admin\/payments\/reconciliation-records\/([^/]+)\/resolve$/,
+  );
+  if (reconResolveMatch && request.method === 'POST') {
+    const guard = await requireAdmin(request, env, 'payments:manage');
+    if (!guard.authorized) return guard.response;
+
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const reconId = decodeURIComponent(reconResolveMatch[1] || '').trim();
+    if (!reconId) {
+      return jsonError('Invalid reconciliation record ID.', 400, 'INVALID_RECON_ID');
+    }
+    const parsedBody = await parseJsonBody<{ status?: unknown; resolutionNotes?: unknown }>(request);
+    if (!parsedBody.ok) return parsedBody.response;
+
+    const rawStatus =
+      typeof parsedBody.data.status === 'string'
+        ? parsedBody.data.status.trim().toLowerCase()
+        : 'resolved';
+    if (rawStatus !== 'acknowledged' && rawStatus !== 'resolved' && rawStatus !== 'dismissed') {
+      return jsonError(
+        'Status must be "acknowledged", "resolved", or "dismissed".',
+        400,
+        'INVALID_RECON_STATUS',
+      );
+    }
+    const notes =
+      typeof parsedBody.data.resolutionNotes === 'string' && parsedBody.data.resolutionNotes.trim()
+        ? parsedBody.data.resolutionNotes.trim().slice(0, 1000)
+        : null;
+
+    const res = await resolveFinancialReconciliationRecord(env, {
+      id: reconId,
+      status: rawStatus,
+      actorUserId: guard.actor.id,
+      resolutionNotes: notes,
+    });
+    if (!res.ok) {
+      return jsonError(
+        'Financial reconciliation record not found.',
+        res.code === 'RECON_NOT_FOUND' ? 404 : 503,
+        res.code,
+      );
+    }
+
+    await recordAuditLog(env, {
+      actorUserId: guard.actor.id,
+      actorRole: guard.actor.role,
+      action: 'admin_financial_reconciliation_updated',
+      entityType: 'payment',
+      entityId: res.record?.orderNumber || reconId,
+      changes: { id: reconId, status: rawStatus, resolutionNotes: notes },
+    });
+
+    return jsonResponse({ ok: true, record: res.record });
   }
 
   // 3. Create Online Payment Order (live gateways only; persists pending order + payment ledger attempt + reserves stock)
@@ -6400,6 +7080,19 @@ export async function handlePaymentRoutes(
       if (begin.outcome === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true, eventId });
       }
+      if (begin.outcome === 'quarantined') {
+        return jsonResponse(
+          {
+            received: true,
+            deferred: true,
+            quarantined: true,
+            manualReviewRequired: true,
+            status: 'unresolved',
+            eventId,
+          },
+          202,
+        );
+      }
       if (begin.outcome === 'in_progress') {
         return jsonError(
           'Webhook event is currently being processed by another worker.',
@@ -6480,6 +7173,19 @@ export async function handlePaymentRoutes(
       if (begin.outcome === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true, eventId });
       }
+      if (begin.outcome === 'quarantined') {
+        return jsonResponse(
+          {
+            received: true,
+            deferred: true,
+            quarantined: true,
+            manualReviewRequired: true,
+            status: 'unresolved',
+            eventId,
+          },
+          202,
+        );
+      }
       if (begin.outcome === 'in_progress') {
         return jsonError('Webhook event is currently being processed.', 409, 'WEBHOOK_IN_PROGRESS');
       }
@@ -6542,6 +7248,19 @@ export async function handlePaymentRoutes(
       if (begin.outcome === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true, eventId });
       }
+      if (begin.outcome === 'quarantined') {
+        return jsonResponse(
+          {
+            received: true,
+            deferred: true,
+            quarantined: true,
+            manualReviewRequired: true,
+            status: 'unresolved',
+            eventId,
+          },
+          202,
+        );
+      }
       if (begin.outcome === 'in_progress') {
         return jsonError('Webhook event is currently being processed.', 409, 'WEBHOOK_IN_PROGRESS');
       }
@@ -6593,6 +7312,19 @@ export async function handlePaymentRoutes(
       const begin = await beginWebhookProcessing(env, 'paypal', eventId, eventType, payload);
       if (begin.outcome === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true, eventId });
+      }
+      if (begin.outcome === 'quarantined') {
+        return jsonResponse(
+          {
+            received: true,
+            deferred: true,
+            quarantined: true,
+            manualReviewRequired: true,
+            status: 'unresolved',
+            eventId,
+          },
+          202,
+        );
       }
       if (begin.outcome === 'in_progress') {
         return jsonError('Webhook event is currently being processed.', 409, 'WEBHOOK_IN_PROGRESS');
