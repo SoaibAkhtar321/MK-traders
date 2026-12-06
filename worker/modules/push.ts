@@ -206,6 +206,10 @@ export interface PushOutboxFlushSummary {
   retried: number;
   failed: number;
   skipped: number;
+  claimFailed?: boolean;
+  claimError?: string;
+  claimStatus?: number;
+  claimErrorCode?: string;
 }
 
 export interface PushSubscriptionPublicItem {
@@ -1442,14 +1446,60 @@ export async function processPushOutbox(
   const nowIso = new Date(nowMs).toISOString();
 
   if (isSupabaseConfigured(env)) {
-    const claimRes = await supabaseAdminFetch(env, 'rpc/claim_due_push_outbox', {
-      method: 'POST',
-      body: JSON.stringify({ p_limit: Math.max(1, Math.min(limit, 50)) }),
-    });
-    if (!claimRes || !claimRes.ok) {
+    let claimRes: Response | null = null;
+    try {
+      claimRes = await supabaseAdminFetch(env, 'rpc/claim_due_push_outbox', {
+        method: 'POST',
+        body: JSON.stringify({ p_limit: Math.max(1, Math.min(limit, 50)) }),
+      });
+    } catch {
+      claimRes = null;
+    }
+
+    if (!claimRes) {
+      summary.claimFailed = true;
+      summary.claimStatus = 0;
+      summary.claimError = 'Push outbox claim RPC unreachable (network or transport error).';
+      console.error('[push] claim_due_push_outbox transport failure', {
+        status: 0,
+      });
       return summary;
     }
-    const rows = (await claimRes.json()) as Array<{
+
+    if (!claimRes.ok) {
+      let pgCode: string | undefined;
+      try {
+        const rawText = await claimRes.text();
+        if (rawText) {
+          const parsed = JSON.parse(rawText) as { code?: unknown };
+          if (typeof parsed.code === 'string') {
+            const trimmedCode = parsed.code.trim();
+            if (/^[A-Za-z0-9_]{2,32}$/.test(trimmedCode)) {
+              pgCode = trimmedCode;
+            }
+          }
+        }
+      } catch {
+        // Ignore unparseable error bodies — never log raw payloads, keys, or headers.
+      }
+
+      summary.claimFailed = true;
+      summary.claimStatus = claimRes.status;
+      if (pgCode) {
+        summary.claimErrorCode = pgCode;
+      }
+      summary.claimError = pgCode
+        ? `Push outbox claim RPC failed (HTTP ${claimRes.status}, code ${pgCode}).`
+        : `Push outbox claim RPC failed (HTTP ${claimRes.status}).`;
+
+      console.error('[push] claim_due_push_outbox RPC failed', {
+        status: claimRes.status,
+        code: pgCode ?? null,
+      });
+      return summary;
+    }
+
+    let rows: Array<{
       id: string;
       event_key: string;
       audience: 'customer' | 'admin';
@@ -1463,6 +1513,21 @@ export async function processPushOutbox(
       attempt_count: number;
       max_attempts: number;
     }>;
+    try {
+      const parsed = await claimRes.json();
+      if (!Array.isArray(parsed)) {
+        throw new Error('invalid_push_claim_payload');
+      }
+      rows = parsed;
+    } catch {
+      summary.claimFailed = true;
+      summary.claimStatus = claimRes.status;
+      summary.claimError = 'Push outbox claim RPC returned an invalid response payload.';
+      console.error('[push] claim_due_push_outbox invalid response payload', {
+        status: claimRes.status,
+      });
+      return summary;
+    }
 
     for (const row of rows) {
       summary.processed += 1;

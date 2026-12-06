@@ -242,26 +242,34 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (stagi
         p_request_hash: 'hash-consistent',
         p_order_number: orderNum1,
         p_user_id: null,
-        p_is_guest: true,
         p_customer_name: 'Staging Test Buyer',
         p_customer_email: 'staging@example.com',
         p_customer_phone: '+91 90000 00001',
-        p_shipping_address: { city: 'Rampur', state: 'UP', postalCode: '244927' },
+        p_company_name: null,
+        p_gstin: null,
+        p_delivery_address: 'Rampur, UP 244927',
+        p_delivery_instructions: null,
         p_payment_method: 'cod',
         p_payment_provider: 'cod',
         p_payment_status: 'pending',
         p_fulfillment_status: 'pending',
-        p_currency: 'INR',
+        p_shipping_method: 'domestic_standard',
+        p_shipping_label: 'Standard Domestic Shipping',
+        p_promo_code: null,
         p_subtotal_inr: 1000,
         p_discount_inr: 0,
-        p_tax_inr: 50,
         p_shipping_inr: 0,
         p_total_inr: 1050,
         p_gateway_order_id: null,
         p_gateway_payment_id: null,
         p_transaction_ref: null,
         p_guest_access_token_hash: 'a'.repeat(64),
-        p_payload: { orderNumber: orderNum1 },
+        p_payload: {
+          orderNumber: orderNum1,
+          currency: 'INR',
+          taxINR: 50,
+          customer: { city: 'Rampur', state: 'UP', postalCode: '244927' },
+        },
         p_items: [
           {
             productId: prodId,
@@ -269,6 +277,7 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (stagi
             sku: 'SKU-INT-1',
             productName: 'Integration Test Product',
             variantLabel: '1 kg',
+            sellingUnit: 'per kg',
             categoryName: 'Rice',
             quantity: 1,
             unitPriceINR: 1000,
@@ -276,6 +285,16 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (stagi
           },
         ],
         p_inventory_mode: 'deduct_now',
+      };
+
+      const raceBody = {
+        ...baseBody,
+        p_idempotency_key: `${idemKey}-race`,
+        p_order_number: orderNum2,
+        p_payload: {
+          ...baseBody.p_payload,
+          orderNumber: orderNum2,
+        },
       };
 
       // Race 2 different orders for the single unit in stock
@@ -286,12 +305,7 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (stagi
         }),
         restCall('rpc/create_order_atomic', {
           method: 'POST',
-          body: JSON.stringify({
-            ...baseBody,
-            p_idempotency_key: `${idemKey}-race`,
-            p_order_number: orderNum2,
-            p_payload: { orderNumber: orderNum2 },
-          }),
+          body: JSON.stringify(raceBody),
         }),
       ]);
 
@@ -300,20 +314,21 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (stagi
       expect(successes.length).toBe(1);
       expect(failures.length).toBe(1);
 
-      // Replay with same idempotency key & same hash returns was_duplicate=true
+      // Replay the winning order with same idempotency key & same hash -> was_duplicate=true
+      const winningBody = r1.ok ? baseBody : raceBody;
       const replay = await restCall('rpc/create_order_atomic', {
         method: 'POST',
-        body: JSON.stringify(baseBody),
+        body: JSON.stringify(winningBody),
       });
       expect(replay.ok).toBe(true);
       const replayRows = (await replay.json()) as Array<{ was_duplicate?: boolean; conflict?: boolean }>;
       expect(replayRows[0]?.was_duplicate).toBe(true);
       expect(replayRows[0]?.conflict).toBe(false);
 
-      // Replay with same idempotency key & DIFFERENT hash returns conflict=true
+      // Replay the winning order with same idempotency key & DIFFERENT hash -> conflict=true
       const conflict = await restCall('rpc/create_order_atomic', {
         method: 'POST',
-        body: JSON.stringify({ ...baseBody, p_request_hash: 'hash-different' }),
+        body: JSON.stringify({ ...winningBody, p_request_hash: 'hash-different' }),
       });
       expect(conflict.ok).toBe(true);
       const conflictRows = (await conflict.json()) as Array<{ conflict?: boolean }>;
@@ -427,7 +442,7 @@ describe.runIf(HAS_LIVE_TEST_DB)('Supabase Postgres RPC integration tests (stagi
           customer_name: 'D2 Integration Buyer',
           customer_email: 'd2-int@example.com',
           customer_phone: '+91 90000 00002',
-          shipping_address: { city: 'Rampur', state: 'UP', postalCode: '244927' },
+          delivery_address: { city: 'Rampur', state: 'UP', postalCode: '244927' },
           payment_method: 'razorpay',
           payment_provider: 'razorpay',
           payment_status: 'paid',

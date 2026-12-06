@@ -181,6 +181,46 @@ const workerHandler = {
         processEmailOutbox(env),
         processPushOutbox(env),
       ]).then(([paymentsRes, emailRes, pushRes]) => {
+        const pushClaimFailed =
+          pushRes.status === 'fulfilled' && Boolean(pushRes.value.claimFailed);
+
+        if (pushClaimFailed) {
+          console.error('[cron] push outbox claim failed', {
+            cron: controller.cron,
+            claimFailed: true,
+            status: pushRes.value.claimStatus ?? 0,
+            code: pushRes.value.claimErrorCode ?? null,
+            error: pushRes.value.claimError ?? 'push_outbox_claim_failed',
+          });
+        } else if (pushRes.status === 'rejected') {
+          console.error('[cron] push outbox flush failed', {
+            cron: controller.cron,
+            error: 'push_flush_failed',
+          });
+        }
+
+        const pushLogSummary =
+          pushRes.status === 'fulfilled'
+            ? pushClaimFailed
+              ? {
+                  status: 'claim_failed' as const,
+                  claimFailed: true,
+                  claimStatus: pushRes.value.claimStatus ?? 0,
+                  ...(pushRes.value.claimErrorCode
+                    ? { claimErrorCode: pushRes.value.claimErrorCode }
+                    : {}),
+                  claimError: pushRes.value.claimError ?? 'push_outbox_claim_failed',
+                }
+              : {
+                  processed: pushRes.value.processed,
+                  sent: pushRes.value.sent,
+                  partial: pushRes.value.partial,
+                  retried: pushRes.value.retried,
+                  failed: pushRes.value.failed,
+                  skipped: pushRes.value.skipped,
+                }
+            : { error: 'push_flush_failed' };
+
         console.info('[cron] scheduled flush complete', {
           cron: controller.cron,
           payments:
@@ -189,17 +229,7 @@ const workerHandler = {
               : { error: 'reconcile_failed' },
           email:
             emailRes.status === 'fulfilled' ? emailRes.value : { error: 'email_flush_failed' },
-          push:
-            pushRes.status === 'fulfilled'
-              ? {
-                  processed: pushRes.value.processed,
-                  sent: pushRes.value.sent,
-                  partial: pushRes.value.partial,
-                  retried: pushRes.value.retried,
-                  failed: pushRes.value.failed,
-                  skipped: pushRes.value.skipped,
-                }
-              : { error: 'push_flush_failed' },
+          push: pushLogSummary,
         });
       }),
     );
