@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "packageManager": "bun@1.4.5",
   "scripts": {
     "dev": "next dev -p 3000 -H 0.0.0.0",
     "build": "NODE_ENV=production next build",
@@ -15,11 +16,11 @@
     "test:integration": "vitest run tests/integration",
     "test:e2e": "playwright test",
     "cf:build": "NODE_ENV=production opennextjs-cloudflare build",
-    "cf:preview": "npm run cf:build && wrangler dev",
-    "cf:deploy": "npm run cf:deploy:dev",
-    "cf:deploy:dev": "npm run cf:build && wrangler deploy --env=\"\"",
-    "cf:deploy:staging": "npm run cf:build && wrangler deploy --env staging",
-    "cf:deploy:prod": "npm run cf:build && wrangler deploy --env production"
+    "cf:preview": "bun run cf:build && bunx wrangler dev",
+    "cf:deploy": "bun run cf:deploy:dev",
+    "cf:deploy:dev": "bun run cf:build && bunx wrangler deploy --env=\"\"",
+    "cf:deploy:staging": "bun run cf:build && bunx wrangler deploy --env staging",
+    "cf:deploy:prod": "bun run cf:build && bunx wrangler deploy --env production"
   },
   "dependencies": {
     "@opennextjs/cloudflare": "^1.20.19",

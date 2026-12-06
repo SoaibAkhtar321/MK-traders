@@ -36,26 +36,43 @@ async function resolveCloudflareContext(): Promise<{
 async function proxyToApiWorker(request: Request): Promise<Response> {
   const { env: cfEnv, ctx: cfCtx } = await resolveCloudflareContext();
 
-  // Mode 1: Explicit external API Worker URL (strictly validated http/https origin)
+  // Mode 1: Explicit external API Worker URL (strictly validated origin, no credentials, no self-loop)
   const configuredApiUrl = (
     readStringBinding(cfEnv, process.env, 'API_WORKER_URL') || ''
   )
     .trim()
     .replace(/\/+$/, '');
 
-  if (configuredApiUrl && /^https?:\/\//i.test(configuredApiUrl)) {
-    const incomingUrl = new URL(request.url);
-    const targetUrl = new URL(`${incomingUrl.pathname}${incomingUrl.search}`, configuredApiUrl);
-    const forwardHeaders = new Headers(request.headers);
-    forwardHeaders.delete('host');
-    const hasBody = !['GET', 'HEAD'].includes(request.method.toUpperCase());
-    const body = hasBody ? await request.arrayBuffer() : undefined;
-    return fetch(targetUrl.toString(), {
-      method: request.method,
-      headers: forwardHeaders,
-      body,
-      redirect: 'manual',
-    });
+  if (configuredApiUrl) {
+    let parsedApiOrigin: URL | null = null;
+    try {
+      const candidate = new URL(configuredApiUrl);
+      const appEnv = (readStringBinding(cfEnv, process.env, 'APP_ENV') || process.env.NODE_ENV || '').toLowerCase();
+      const isProd = appEnv === 'production';
+      const allowedProtocol = candidate.protocol === 'https:' || (!isProd && candidate.protocol === 'http:');
+      if (allowedProtocol && !candidate.username && !candidate.password) {
+        parsedApiOrigin = candidate;
+      }
+    } catch {
+      parsedApiOrigin = null;
+    }
+
+    if (parsedApiOrigin) {
+      const incomingUrl = new URL(request.url);
+      if (parsedApiOrigin.origin !== incomingUrl.origin) {
+        const targetUrl = new URL(`${incomingUrl.pathname}${incomingUrl.search}`, parsedApiOrigin.origin);
+        const forwardHeaders = new Headers(request.headers);
+        forwardHeaders.delete('host');
+        const hasBody = !['GET', 'HEAD'].includes(request.method.toUpperCase());
+        const body = hasBody ? await request.arrayBuffer() : undefined;
+        return fetch(targetUrl.toString(), {
+          method: request.method,
+          headers: forwardHeaders,
+          body,
+          redirect: 'manual',
+        });
+      }
+    }
   }
 
   // Mode 2: Direct in-process invocation of `worker/index.ts` with Cloudflare R2 & env bindings

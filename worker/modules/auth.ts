@@ -326,23 +326,41 @@ function getSupabaseAuthConfig(env: Env): { url: string; anonKey: string } | nul
 }
 
 export function resolveSafeRedirectUrl(env: Env, rawRedirect: unknown): string | undefined {
-  if (typeof rawRedirect !== 'string' || !rawRedirect.trim()) return undefined;
+  if (typeof rawRedirect !== 'string') return undefined;
+  const trimmed = rawRedirect.trim();
+  if (!trimmed || trimmed.length > 2048) return undefined;
+  // Reject control characters, backslashes, and encoded slash/CRLF tricks
+  if (/[\u0000-\u001f\u007f\\]/.test(trimmed)) return undefined;
+  if (/^\/%(?:2f|5c|09|0a|0d)/i.test(trimmed) || /%(?:0a|0d|00)/i.test(trimmed)) return undefined;
+
   const appUrl = env.APP_URL?.trim();
   try {
-    const parsed = new URL(rawRedirect.trim());
+    let parsed: URL;
+    if (trimmed.startsWith('/')) {
+      if (trimmed.startsWith('//') || !appUrl) return undefined;
+      const pathOnly = trimmed.split(/[?#]/, 1)[0] || '';
+      if (pathOnly.includes('@') || /^\/[a-z][a-z0-9+.-]*:/i.test(pathOnly)) return undefined;
+      parsed = new URL(trimmed, appUrl);
+    } else {
+      parsed = new URL(trimmed);
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    if (parsed.pathname.startsWith('//')) return undefined;
+    if (isProductionEnv(env) && parsed.protocol !== 'https:') return undefined;
+
     if (appUrl) {
-      const allowedOrigin = new URL(appUrl).origin;
-      if (parsed.origin !== allowedOrigin) return undefined;
+      const allowed = new URL(appUrl);
+      if (isProductionEnv(env) && allowed.protocol !== 'https:') return undefined;
+      if (parsed.origin !== allowed.origin) return undefined;
       return parsed.toString();
     }
     // Fail closed in production when APP_URL is unset; only allow localhost in non-prod dev
     if (isProductionEnv(env)) {
       return undefined;
     }
-    if (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
-    ) {
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
       return parsed.toString();
     }
     return undefined;
@@ -635,7 +653,12 @@ export async function handleAuthRoutes(
       return jsonError('Account registration is temporarily unavailable.', 503, 'AUTH_CONFIG_PENDING');
     }
 
+    const hasExplicitRedirect =
+      typeof parsed.data.emailRedirectTo === 'string' && parsed.data.emailRedirectTo.trim().length > 0;
     const redirectTo = resolveSafeRedirectUrl(env, parsed.data.emailRedirectTo);
+    if (hasExplicitRedirect && !redirectTo) {
+      return jsonError('The requested redirect URL is not allowed.', 400, 'INVALID_REDIRECT_URL');
+    }
 
     const signupUrl = redirectTo
       ? `${supaCfg.url}/auth/v1/signup?redirect_to=${encodeURIComponent(redirectTo)}`
@@ -726,7 +749,12 @@ export async function handleAuthRoutes(
       return jsonError('Password recovery is temporarily unavailable.', 503, 'AUTH_CONFIG_PENDING');
     }
 
+    const hasExplicitRedirect =
+      typeof parsed.data.redirectTo === 'string' && parsed.data.redirectTo.trim().length > 0;
     const redirectTo = resolveSafeRedirectUrl(env, parsed.data.redirectTo);
+    if (hasExplicitRedirect && !redirectTo) {
+      return jsonError('The requested redirect URL is not allowed.', 400, 'INVALID_REDIRECT_URL');
+    }
     const recoverUrl = redirectTo
       ? `${supaCfg.url}/auth/v1/recover?redirect_to=${encodeURIComponent(redirectTo)}`
       : `${supaCfg.url}/auth/v1/recover`;

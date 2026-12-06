@@ -42,7 +42,8 @@ const PENDING_MSG =
 
 /**
  * Validates that a post-authentication redirect path is a safe same-origin relative path.
- * Prevents open-redirect attacks (rejects protocol-relative `//`, full URLs, or `javascript:`).
+ * Prevents open-redirect attacks (rejects protocol-relative `//`, encoded slashes/backslashes,
+ * control characters, credentials, full URLs, or `javascript:`).
  */
 export function sanitizeRedirectPath(
   raw: string | null | undefined,
@@ -50,13 +51,39 @@ export function sanitizeRedirectPath(
 ): string {
   if (!raw || typeof raw !== 'string') return fallback;
   const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return fallback;
+  // Reject control characters (CR/LF/TAB/NULL), backslashes, and protocol-relative prefixes
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return fallback;
   if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
     return fallback;
   }
-  if (/^\/(login|signup|auth\/callback)/i.test(trimmed)) {
+  // Reject percent-encoded slashes, backslashes, or CRLF in the leading path
+  if (/^\/%(?:2f|5c|09|0a|0d)/i.test(trimmed) || /%(?:0a|0d|00)/i.test(trimmed)) {
     return fallback;
   }
-  return trimmed;
+  // Reject userinfo or scheme-like prefixes such as `/@evil.com` or `/https://`
+  const pathOnly = trimmed.split(/[?#]/, 1)[0] || '';
+  if (pathOnly.includes('@') || /^\/[a-z][a-z0-9+.-]*:/i.test(pathOnly)) {
+    return fallback;
+  }
+  try {
+    const parsed = new URL(trimmed, 'https://mktraders.local');
+    if (
+      parsed.origin !== 'https://mktraders.local' ||
+      parsed.username ||
+      parsed.password ||
+      !parsed.pathname.startsWith('/') ||
+      parsed.pathname.startsWith('//')
+    ) {
+      return fallback;
+    }
+    if (/^\/(login|signup|auth\/callback)(\/|$)/i.test(parsed.pathname)) {
+      return fallback;
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return fallback;
+  }
 }
 
 export function storePostAuthRedirect(path: string | null | undefined): void {

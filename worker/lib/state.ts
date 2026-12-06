@@ -207,6 +207,8 @@ export interface LocalPushSubscriptionRecord {
   deviceLabel: string | null;
   isActive: boolean;
   lastSuccessAt: string | null;
+  lastUsedAt?: string | null;
+  lastErrorAt?: string | null;
   lastError: string | null;
   failureCount: number;
   createdAt: string;
@@ -260,6 +262,7 @@ export interface WorkerRuntimeState {
   pushSubscriptions: LocalPushSubscriptionRecord[];
   pushOutbox: Map<string, LocalPushOutboxRecord>;
   pushDeliveries: Map<string, LocalPushDeliveryRecord>;
+  pushPreferences: Map<string, Record<string, boolean>>;
   mediaMetadata: Record<string, unknown>[];
   roleAssignments: ManagedRoleAssignment[];
   revokedAdminUserIds: Set<string>;
@@ -302,6 +305,7 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     pushSubscriptions: [],
     pushOutbox: new Map<string, LocalPushOutboxRecord>(),
     pushDeliveries: new Map<string, LocalPushDeliveryRecord>(),
+    pushPreferences: new Map<string, Record<string, boolean>>(),
     mediaMetadata: [],
     roleAssignments: [],
     revokedAdminUserIds: new Set<string>(),
@@ -440,6 +444,9 @@ export type KnownDbErrorSentinel =
   | 'ORDER_NOT_FOUND'
   | 'ORDER_NOT_FOUND_FOR_PAYMENT'
   | 'RETURN_ALREADY_PROCESSED'
+  | 'RETURN_INVALID_ORDER_STATE'
+  | 'RETURN_INVALID_QTY'
+  | 'RETURN_VARIANT_REQUIRED'
   | 'RETURN_QTY_EXCEEDS_REMAINING'
   | 'RETURN_ITEM_NOT_IN_ORDER'
   | 'IDEMPOTENCY_CONFLICT'
@@ -492,6 +499,12 @@ export async function inspectSupabaseError(
     sentinel = 'ORDER_NOT_FOUND_FOR_PAYMENT';
   } else if (combined.includes('RETURN_ALREADY_PROCESSED')) {
     sentinel = 'RETURN_ALREADY_PROCESSED';
+  } else if (combined.includes('RETURN_INVALID_ORDER_STATE')) {
+    sentinel = 'RETURN_INVALID_ORDER_STATE';
+  } else if (combined.includes('RETURN_INVALID_QTY')) {
+    sentinel = 'RETURN_INVALID_QTY';
+  } else if (combined.includes('RETURN_VARIANT_REQUIRED')) {
+    sentinel = 'RETURN_VARIANT_REQUIRED';
   } else if (combined.includes('RETURN_QTY_EXCEEDS_REMAINING')) {
     sentinel = 'RETURN_QTY_EXCEEDS_REMAINING';
   } else if (combined.includes('RETURN_ITEM_NOT_IN_ORDER')) {

@@ -1368,26 +1368,39 @@ export async function processAdminOrderRefund(
   },
 ): Promise<
   | { ok: true; refund: OrderRefundRecord; order: DemoOrderRecord }
-  | { ok: false; error: string }
+  | { ok: false; error: string; code?: string; status?: number }
 > {
   try {
+    const idempotencyKey =
+      (payload.idempotencyKey || '').trim() ||
+      (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `refund-${crypto.randomUUID()}`
+        : `refund-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`);
     const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderNumber)}/refund`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
+        'Idempotency-Key': idempotencyKey,
       },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, idempotencyKey }),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) return { ok: false, error: data?.error || 'Refund request failed.' };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data?.error || 'Refund request failed.',
+        code: typeof data?.code === 'string' ? data.code : undefined,
+        status: res.status,
+      };
+    }
     return {
       ok: true,
       refund: data.refund as OrderRefundRecord,
       order: data.order as DemoOrderRecord,
     };
   } catch {
-    return { ok: false, error: 'Network error while processing refund.' };
+    return { ok: false, error: 'Network error while processing refund.', code: 'NETWORK_ERROR' };
   }
 }
 

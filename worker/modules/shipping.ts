@@ -90,6 +90,7 @@ export async function handleShippingRoutes(
       courierName?: unknown;
       trackingNumber?: unknown;
       fulfillmentStatus?: unknown;
+      outForDelivery?: unknown;
       notes?: unknown;
     }>(request);
     if (!parsed.ok) return parsed.response;
@@ -194,7 +195,16 @@ export async function handleShippingRoutes(
     }
 
     const orderOwnerId = typeof updated.userId === 'string' ? updated.userId : null;
-    if (requestedStatus === 'packed' && prevStatus !== 'packed') {
+    const isOutForDelivery = parsed.data.outForDelivery === true;
+    if (isOutForDelivery && requestedStatus === 'shipped') {
+      await dispatchCustomerOrderPush(env, {
+        event: 'out_for_delivery',
+        userId: orderOwnerId,
+        orderNumber,
+        courierName: String(updated.courierName || ''),
+        eventKeySuffix: `ofd_${String(updated.trackingNumber || 'today')}`,
+      });
+    } else if (requestedStatus === 'packed' && prevStatus !== 'packed') {
       await dispatchCustomerOrderPush(env, {
         event: 'order_processing',
         userId: orderOwnerId,

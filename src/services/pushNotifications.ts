@@ -11,11 +11,40 @@ export interface ServerPushSubscriptionSummary {
   createdAt: string;
 }
 
+export interface CustomerPushPreferences {
+  orderUpdates: boolean;
+  paymentAlerts: boolean;
+  shippingUpdates: boolean;
+}
+
+export interface AdminPushPreferences {
+  newOrders: boolean;
+  enquiriesAndQuotes: boolean;
+  paymentsAndDisputes: boolean;
+  inventoryAlerts: boolean;
+}
+
+export type PushPreferencesMap = CustomerPushPreferences | AdminPushPreferences;
+
+export const DEFAULT_CUSTOMER_PUSH_PREFERENCES: CustomerPushPreferences = {
+  orderUpdates: true,
+  paymentAlerts: true,
+  shippingUpdates: true,
+};
+
+export const DEFAULT_ADMIN_PUSH_PREFERENCES: AdminPushPreferences = {
+  newOrders: true,
+  enquiriesAndQuotes: true,
+  paymentsAndDisputes: true,
+  inventoryAlerts: true,
+};
+
 export interface BrowserPushSupportState {
   supported: boolean;
   secureContext: boolean;
   permission: NotificationPermission | 'unsupported';
   requiresIosHomeScreen: boolean;
+  isEmbeddedIframe?: boolean;
   reason?: string;
 }
 
@@ -75,11 +104,19 @@ export function detectWebPushSupport(): BrowserPushSupportState {
     };
   }
 
+  let isEmbeddedIframe = false;
+  try {
+    isEmbeddedIframe = window.self !== window.top;
+  } catch {
+    isEmbeddedIframe = true;
+  }
+
   return {
     supported: true,
     secureContext: true,
     permission: Notification.permission,
     requiresIosHomeScreen: false,
+    isEmbeddedIframe,
   };
 }
 
@@ -99,6 +136,12 @@ function getPushApiBase(roleScope: PushRoleScope): string {
   return roleScope === 'admin'
     ? '/api/admin/push/subscriptions'
     : '/api/customer/push/subscriptions';
+}
+
+function getPushPreferencesApiBase(roleScope: PushRoleScope): string {
+  return roleScope === 'admin'
+    ? '/api/admin/push/preferences'
+    : '/api/customer/push/preferences';
 }
 
 export async function fetchPublicPushConfig(): Promise<{
@@ -313,12 +356,18 @@ export async function disablePushOnCurrentDevice(params: {
   accessToken: string;
   roleScope: PushRoleScope;
   fallbackEndpoint?: string | null;
+  skipLocalUnsubscribe?: boolean;
 }): Promise<{ ok: boolean; error?: string }> {
   try {
-    const current = await getCurrentBrowserPushSubscription();
-    const endpoint = current?.endpoint || params.fallbackEndpoint || null;
-    if (current) {
-      await current.unsubscribe().catch(() => false);
+    const current = params.fallbackEndpoint
+      ? null
+      : await getCurrentBrowserPushSubscription();
+    const endpoint = params.fallbackEndpoint || current?.endpoint || null;
+    if (!params.skipLocalUnsubscribe) {
+      const subToClear = current || (await getCurrentBrowserPushSubscription());
+      if (subToClear) {
+        await subToClear.unsubscribe().catch(() => false);
+      }
     }
     if (!endpoint) {
       return { ok: true };
@@ -361,5 +410,98 @@ export async function disableAllPushDevices(params: {
     return { ok: true };
   } catch {
     return { ok: false, error: 'Network error disabling all notification devices.' };
+  }
+}
+
+export async function fetchPushPreferences(
+  accessToken: string,
+  roleScope: PushRoleScope,
+): Promise<{ ok: boolean; preferences: PushPreferencesMap; error?: string }> {
+  const fallback =
+    roleScope === 'admin'
+      ? { ...DEFAULT_ADMIN_PUSH_PREFERENCES }
+      : { ...DEFAULT_CUSTOMER_PUSH_PREFERENCES };
+  try {
+    const res = await fetch(getPushPreferencesApiBase(roleScope), {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.preferences) {
+      return {
+        ok: false,
+        preferences: fallback,
+        error: data?.error || 'Could not load notification preferences.',
+      };
+    }
+    return {
+      ok: true,
+      preferences: { ...fallback, ...(data.preferences as Record<string, boolean>) } as PushPreferencesMap,
+    };
+  } catch {
+    return {
+      ok: false,
+      preferences: fallback,
+      error: 'Network error loading notification preferences.',
+    };
+  }
+}
+
+export async function updatePushPreferences(
+  accessToken: string,
+  roleScope: PushRoleScope,
+  preferences: PushPreferencesMap,
+): Promise<{ ok: boolean; preferences?: PushPreferencesMap; error?: string }> {
+  try {
+    const res = await fetch(getPushPreferencesApiBase(roleScope), {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({ preferences }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { ok: false, error: data?.error || 'Could not save notification preferences.' };
+    }
+    return { ok: true, preferences: data.preferences as PushPreferencesMap };
+  } catch {
+    return { ok: false, error: 'Network error saving notification preferences.' };
+  }
+}
+
+export async function syncRenewedPushSubscription(params: {
+  accessToken: string;
+  roleScope: PushRoleScope;
+  oldEndpoint?: string | null;
+  subscription: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+  };
+}): Promise<{ ok: boolean }> {
+  try {
+    const saveRes = await fetch(getPushApiBase(params.roleScope), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+      body: JSON.stringify({ subscription: params.subscription }),
+    });
+    if (!saveRes.ok) return { ok: false };
+
+    if (params.oldEndpoint && params.oldEndpoint !== params.subscription.endpoint) {
+      await fetch(
+        `${getPushApiBase(params.roleScope)}?endpoint=${encodeURIComponent(params.oldEndpoint)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${params.accessToken}` },
+        },
+      ).catch(() => null);
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false };
   }
 }

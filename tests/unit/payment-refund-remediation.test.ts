@@ -383,7 +383,7 @@ describe('payment, refund, return-restock, webhook deferral, and settings remedi
             status: 504,
           });
         }
-        if (url.endsWith('/v1/payments/pay_rzp_unk/refunds')) {
+        if (url.includes('/v1/payments/pay_rzp_unk/refunds')) {
           return new Response(
             JSON.stringify({
               items: [

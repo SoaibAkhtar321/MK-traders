@@ -3,7 +3,7 @@
 ## Security Boundary Rule
 
 - **Public Client Variables (`NEXT_PUBLIC_*`)**: Inlined into client JavaScript during Next.js build. **NEVER** place secret keys, `SUPABASE_SERVICE_ROLE_KEY`, webhook secrets, `SESSION_SECRET`, or API keys in `NEXT_PUBLIC_*` variables.
-- **Server-Only Worker Secrets**: Stored in git-ignored `.dev.vars` locally and set via `npx wrangler secret put <NAME> --env production` in Cloudflare production. Never committed to Git.
+- **Server-Only Worker Secrets**: Stored in git-ignored `.dev.vars` locally and set via `bunx wrangler secret put <NAME> --env production` in Cloudflare production. Never committed to Git.
 
 ---
 
@@ -52,7 +52,7 @@
 
 ---
 
-## 3. Server-Only Worker Secrets (`.dev.vars` / `npx wrangler secret put`)
+## 3. Server-Only Worker Secrets (`.dev.vars` / `bunx wrangler secret put`)
 
 | Secret | Required For | Purpose |
 |---|---|---|
@@ -82,5 +82,5 @@
 
 | Variable | Purpose |
 |---|---|
-| `SUPABASE_TEST_URL` | Isolated staging/test Supabase project URL for `npm run test:integration` |
+| `SUPABASE_TEST_URL` | Isolated staging/test Supabase project URL for `bun run test:integration` |
 | `SUPABASE_TEST_SERVICE_KEY` | Service role key for the isolated staging/test Supabase project (never production) |

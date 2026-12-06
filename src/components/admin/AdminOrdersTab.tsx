@@ -155,6 +155,9 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
     Record<string, 'restockable' | 'damaged'>
   >({});
   const [refundSubmittingOrder, setRefundSubmittingOrder] = useState<string | null>(null);
+  const [refundIdempotencyByOrder, setRefundIdempotencyByOrder] = useState<
+    Record<string, { signature: string; key: string }>
+  >({});
 
   // Return inspection & restock state
   const [restockConditionByOrder, setRestockConditionByOrder] = useState<
@@ -484,6 +487,22 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
       return;
     }
 
+    const refundSignature = `${requestedSubunits}:${summary.orderCurr}:${reason}:${restock ? '1' : '0'}:${returnApproved ? returnCondition : 'none'}`;
+    const existingEntry = refundIdempotencyByOrder[order.orderNumber];
+    const idempotencyKey =
+      existingEntry && existingEntry.signature === refundSignature
+        ? existingEntry.key
+        : typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `refund-${crypto.randomUUID()}`
+          : `refund-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+
+    if (!existingEntry || existingEntry.signature !== refundSignature) {
+      setRefundIdempotencyByOrder((prev) => ({
+        ...prev,
+        [order.orderNumber]: { signature: refundSignature, key: idempotencyKey },
+      }));
+    }
+
     setRefundSubmittingOrder(order.orderNumber);
     const res = await processAdminOrderRefund(adminToken, order.orderNumber, {
       amountSubunits: requestedSubunits,
@@ -492,13 +511,35 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
       restock,
       returnApproved: restock ? returnApproved : undefined,
       returnCondition: restock && returnApproved ? returnCondition : undefined,
+      idempotencyKey,
     });
     setRefundSubmittingOrder(null);
 
     if (!res.ok) {
+      // Clear cached key only on explicit terminal/validation failures so network/5xx/in-flight retries reuse the exact same key
+      if (
+        res.code === 'REFUND_IDEMPOTENCY_FAILED' ||
+        res.code === 'INVALID_REFUND_AMOUNT' ||
+        res.code === 'REFUND_EXCEEDS_BALANCE' ||
+        res.code === 'REFUND_NOT_ALLOWED' ||
+        res.code === 'INVALID_IDEMPOTENCY_KEY' ||
+        res.code === 'RETURN_INVALID_ORDER_STATE'
+      ) {
+        setRefundIdempotencyByOrder((prev) => {
+          const next = { ...prev };
+          delete next[order.orderNumber];
+          return next;
+        });
+      }
       showToast(res.error);
       return;
     }
+
+    setRefundIdempotencyByOrder((prev) => {
+      const next = { ...prev };
+      delete next[order.orderNumber];
+      return next;
+    });
 
     updateOrderFulfillment(order.orderNumber, {
       paymentStatus: res.order.paymentStatus,

@@ -9,6 +9,7 @@ import {
   recordAuditLog,
   runtimeState,
   supabaseAdminFetch,
+  withKeyLock,
   type LocalPushDeliveryRecord,
   type LocalPushOutboxRecord,
   type LocalPushSubscriptionRecord,
@@ -21,22 +22,182 @@ import {
   type WebPushPayload,
 } from '../lib/webPush';
 import type { Env } from '../types';
-import { requireAdmin, requireCustomer } from './auth';
+import {
+  hasRolePermission,
+  requireAdmin,
+  requireCustomer,
+  type AdminPermission,
+  type CustomerRole,
+} from './auth';
 
 export type CustomerOrderPushEvent =
   | 'order_placed'
   | 'payment_confirmed'
+  | 'payment_failed'
+  | 'order_accepted'
   | 'order_processing'
   | 'order_shipped'
+  | 'out_for_delivery'
   | 'order_delivered'
   | 'order_cancelled'
+  | 'refund_initiated'
+  | 'refund_completed'
   | 'refund_update';
 
 export type AdminAlertPushEvent =
   | 'admin_new_order'
+  | 'admin_bulk_enquiry'
+  | 'admin_quotation_request'
   | 'admin_bank_transfer_proof'
+  | 'admin_manual_verification'
   | 'admin_payment_dispute'
-  | 'admin_payment_failure';
+  | 'admin_payment_failure'
+  | 'admin_refund_action'
+  | 'admin_low_stock';
+
+export interface CustomerPushPreferences {
+  orderUpdates: boolean;
+  paymentAlerts: boolean;
+  shippingUpdates: boolean;
+}
+
+export interface AdminPushPreferences {
+  newOrders: boolean;
+  enquiriesAndQuotes: boolean;
+  paymentsAndDisputes: boolean;
+  inventoryAlerts: boolean;
+}
+
+export type PushPreferencesRecord = CustomerPushPreferences | AdminPushPreferences;
+
+export const DEFAULT_CUSTOMER_PUSH_PREFERENCES: CustomerPushPreferences = {
+  orderUpdates: true,
+  paymentAlerts: true,
+  shippingUpdates: true,
+};
+
+export const DEFAULT_ADMIN_PUSH_PREFERENCES: AdminPushPreferences = {
+  newOrders: true,
+  enquiriesAndQuotes: true,
+  paymentsAndDisputes: true,
+  inventoryAlerts: true,
+};
+
+export function sanitizePushText(raw: string, maxLength: number): string {
+  return raw
+    .replace(/<[^>]*>/g, '')
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLength);
+}
+
+export function sanitizeSafePushUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (
+    !trimmed.startsWith('/') ||
+    trimmed.startsWith('//') ||
+    trimmed.includes('\\') ||
+    /[\u0000-\u001F\u007F]/.test(trimmed)
+  ) {
+    return '/';
+  }
+  return trimmed;
+}
+
+function sanitizeCustomerPreferences(raw: unknown): CustomerPushPreferences {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    orderUpdates:
+      typeof src.orderUpdates === 'boolean'
+        ? src.orderUpdates
+        : DEFAULT_CUSTOMER_PUSH_PREFERENCES.orderUpdates,
+    paymentAlerts:
+      typeof src.paymentAlerts === 'boolean'
+        ? src.paymentAlerts
+        : DEFAULT_CUSTOMER_PUSH_PREFERENCES.paymentAlerts,
+    shippingUpdates:
+      typeof src.shippingUpdates === 'boolean'
+        ? src.shippingUpdates
+        : DEFAULT_CUSTOMER_PUSH_PREFERENCES.shippingUpdates,
+  };
+}
+
+function sanitizeAdminPreferences(raw: unknown): AdminPushPreferences {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    newOrders:
+      typeof src.newOrders === 'boolean'
+        ? src.newOrders
+        : DEFAULT_ADMIN_PUSH_PREFERENCES.newOrders,
+    enquiriesAndQuotes:
+      typeof src.enquiriesAndQuotes === 'boolean'
+        ? src.enquiriesAndQuotes
+        : DEFAULT_ADMIN_PUSH_PREFERENCES.enquiriesAndQuotes,
+    paymentsAndDisputes:
+      typeof src.paymentsAndDisputes === 'boolean'
+        ? src.paymentsAndDisputes
+        : DEFAULT_ADMIN_PUSH_PREFERENCES.paymentsAndDisputes,
+    inventoryAlerts:
+      typeof src.inventoryAlerts === 'boolean'
+        ? src.inventoryAlerts
+        : DEFAULT_ADMIN_PUSH_PREFERENCES.inventoryAlerts,
+  };
+}
+
+function getCustomerPreferenceCategory(eventType: string): keyof CustomerPushPreferences {
+  switch (eventType) {
+    case 'payment_confirmed':
+    case 'payment_failed':
+    case 'refund_initiated':
+    case 'refund_completed':
+    case 'refund_update':
+      return 'paymentAlerts';
+    case 'order_shipped':
+    case 'out_for_delivery':
+    case 'order_delivered':
+      return 'shippingUpdates';
+    default:
+      return 'orderUpdates';
+  }
+}
+
+function getAdminPreferenceCategory(eventType: string): keyof AdminPushPreferences {
+  switch (eventType) {
+    case 'admin_bulk_enquiry':
+    case 'admin_quotation_request':
+      return 'enquiriesAndQuotes';
+    case 'admin_bank_transfer_proof':
+    case 'admin_manual_verification':
+    case 'admin_payment_dispute':
+    case 'admin_payment_failure':
+    case 'admin_refund_action':
+      return 'paymentsAndDisputes';
+    case 'admin_low_stock':
+      return 'inventoryAlerts';
+    default:
+      return 'newOrders';
+  }
+}
+
+export function getRequiredAdminPermissionForPushEvent(eventType: string): AdminPermission {
+  switch (eventType) {
+    case 'admin_bulk_enquiry':
+    case 'admin_quotation_request':
+      return 'enquiries:manage';
+    case 'admin_bank_transfer_proof':
+    case 'admin_manual_verification':
+    case 'admin_payment_dispute':
+    case 'admin_payment_failure':
+    case 'admin_refund_action':
+      return 'payments:manage';
+    case 'admin_low_stock':
+      return 'inventory:write';
+    case 'admin_new_order':
+    default:
+      return 'orders:manage';
+  }
+}
 
 export interface PushOutboxFlushSummary {
   processed: number;
@@ -246,6 +407,141 @@ export async function revokeAdminPushSubscriptionsForUser(
   }
 }
 
+async function getPushPreferencesForUser(
+  env: Env,
+  userId: string,
+  roleScope: 'customer' | 'admin',
+): Promise<CustomerPushPreferences | AdminPushPreferences> {
+  const prefKey = `${roleScope}:${userId}`;
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      `push_notification_preferences?user_id=eq.${encodeURIComponent(userId)}&role_scope=eq.${roleScope}&select=preferences&limit=1`,
+      { method: 'GET' },
+    ).catch(() => null);
+    if (res && res.ok) {
+      const rows = (await res.json().catch(() => [])) as Array<{ preferences?: unknown }>;
+      const raw = rows[0]?.preferences;
+      return roleScope === 'admin'
+        ? sanitizeAdminPreferences(raw)
+        : sanitizeCustomerPreferences(raw);
+    }
+  }
+  const stored = runtimeState.pushPreferences.get(prefKey);
+  return roleScope === 'admin'
+    ? sanitizeAdminPreferences(stored)
+    : sanitizeCustomerPreferences(stored);
+}
+
+async function savePushPreferencesForUser(
+  env: Env,
+  userId: string,
+  roleScope: 'customer' | 'admin',
+  rawPreferences: unknown,
+): Promise<
+  | { ok: true; preferences: CustomerPushPreferences | AdminPushPreferences }
+  | { ok: false; error: string }
+> {
+  const sanitized =
+    roleScope === 'admin'
+      ? sanitizeAdminPreferences(rawPreferences)
+      : sanitizeCustomerPreferences(rawPreferences);
+  const nowIso = new Date().toISOString();
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      'push_notification_preferences?on_conflict=user_id,role_scope',
+      {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          user_id: userId,
+          role_scope: roleScope,
+          preferences: sanitized,
+          updated_at: nowIso,
+        }),
+      },
+    );
+    if (!res || !res.ok) {
+      const errMsg = res
+        ? (
+            await inspectSupabaseError(
+              'push_preferences_save',
+              res,
+              'Failed to save push notification preferences.',
+            )
+          ).safeMessage
+        : 'Database unavailable.';
+      return { ok: false, error: errMsg };
+    }
+    return { ok: true, preferences: sanitized };
+  }
+
+  runtimeState.pushPreferences.set(
+    `${roleScope}:${userId}`,
+    { ...sanitized } as Record<string, boolean>,
+  );
+  return { ok: true, preferences: sanitized };
+}
+
+async function filterSubscriptionsByPreferences(
+  env: Env,
+  subscriptions: LocalPushSubscriptionRecord[],
+  roleScope: 'customer' | 'admin',
+  eventType: string,
+): Promise<LocalPushSubscriptionRecord[]> {
+  if (subscriptions.length === 0) return [];
+  const uniqueUserIds = Array.from(new Set(subscriptions.map((s) => s.userId).filter(Boolean)));
+  if (uniqueUserIds.length === 0) return subscriptions;
+
+  const prefByUser = new Map<string, Record<string, boolean>>();
+  if (isSupabaseConfigured(env)) {
+    const inList = uniqueUserIds.map((id) => encodeURIComponent(id)).join(',');
+    const res = await supabaseAdminFetch(
+      env,
+      `push_notification_preferences?user_id=in.(${inList})&role_scope=eq.${roleScope}&select=user_id,preferences`,
+      { method: 'GET' },
+    ).catch(() => null);
+    if (res && res.ok) {
+      const rows = (await res.json().catch(() => [])) as Array<{
+        user_id?: string;
+        preferences?: unknown;
+      }>;
+      for (const row of rows) {
+        if (!row.user_id) continue;
+        const normalized =
+          roleScope === 'admin'
+            ? sanitizeAdminPreferences(row.preferences)
+            : sanitizeCustomerPreferences(row.preferences);
+        prefByUser.set(row.user_id, normalized as unknown as Record<string, boolean>);
+      }
+    }
+  } else {
+    for (const uid of uniqueUserIds) {
+      const stored = runtimeState.pushPreferences.get(`${roleScope}:${uid}`);
+      if (stored) {
+        const normalized =
+          roleScope === 'admin'
+            ? sanitizeAdminPreferences(stored)
+            : sanitizeCustomerPreferences(stored);
+        prefByUser.set(uid, normalized as unknown as Record<string, boolean>);
+      }
+    }
+  }
+
+  const categoryKey =
+    roleScope === 'admin'
+      ? getAdminPreferenceCategory(eventType)
+      : getCustomerPreferenceCategory(eventType);
+
+  return subscriptions.filter((sub) => {
+    const userPrefs = prefByUser.get(sub.userId);
+    if (!userPrefs) return true;
+    return userPrefs[categoryKey] !== false;
+  });
+}
+
 async function listSubscriptionsForScope(
   env: Env,
   params: {
@@ -253,6 +549,7 @@ async function listSubscriptionsForScope(
     roleScope: 'customer' | 'admin';
     activeOnly?: boolean;
     revalidateAdminRoles?: boolean;
+    requiredAdminPermission?: AdminPermission;
   },
 ): Promise<
   | { ok: true; subscriptions: LocalPushSubscriptionRecord[] }
@@ -268,7 +565,7 @@ async function listSubscriptionsForScope(
     }
     const res = await supabaseAdminFetch(
       env,
-      `push_subscriptions?${filters.join('&')}&select=id,user_id,role_scope,endpoint,p256dh,auth,user_agent,device_label,is_active,last_success_at,last_error,failure_count,created_at,updated_at&order=created_at.desc&limit=50`,
+      `push_subscriptions?${filters.join('&')}&select=id,user_id,role_scope,endpoint,p256dh,auth,user_agent,device_label,is_active,last_success_at,last_used_at,last_error,failure_count,created_at,updated_at&order=created_at.desc&limit=50`,
       { method: 'GET' },
     );
     if (!res || !res.ok) {
@@ -293,9 +590,18 @@ async function listSubscriptionsForScope(
           return { ok: false, error: 'Could not verify active admin roles for push recipients.' };
         }
         const roleRows = (await rolesRes.json()) as { user_id?: string; role?: string }[];
-        const activeAdminUserIds = new Set(
-          roleRows.map((r) => String(r.user_id || '')).filter(Boolean),
-        );
+        const highestRoleByUser = new Map<string, CustomerRole>();
+        for (const r of roleRows) {
+          const uid = String(r.user_id || '');
+          if (!uid) continue;
+          const prev = highestRoleByUser.get(uid);
+          if (r.role === 'super_admin') {
+            highestRoleByUser.set(uid, 'super_admin');
+          } else if (r.role === 'admin' && prev !== 'super_admin') {
+            highestRoleByUser.set(uid, 'admin');
+          }
+        }
+        const activeAdminUserIds = new Set(highestRoleByUser.keys());
         const staleAdminIds = uniqueUserIds.filter((id) => !activeAdminUserIds.has(id));
         if (staleAdminIds.length > 0) {
           const nowIso = new Date().toISOString();
@@ -313,7 +619,14 @@ async function listSubscriptionsForScope(
             },
           ).catch(() => null);
         }
-        mapped = mapped.filter((sub) => activeAdminUserIds.has(sub.userId));
+        mapped = mapped.filter((sub) => {
+          const role = highestRoleByUser.get(sub.userId);
+          if (!role) return false;
+          if (params.requiredAdminPermission) {
+            return hasRolePermission(role, params.requiredAdminPermission);
+          }
+          return true;
+        });
       }
     }
 
@@ -330,13 +643,24 @@ async function listSubscriptionsForScope(
     if (params.roleScope === 'admin' && params.revalidateAdminRoles !== false) {
       const isRevoked = runtimeState.revokedAdminUserIds.has(sub.userId);
       const userRoles = runtimeState.roleAssignments.filter((r) => r.userId === sub.userId);
-      const demotedToCustomerOnly =
-        userRoles.length > 0 &&
-        !userRoles.some((r) => r.role === 'admin' || r.role === 'super_admin');
+      const highestRole: CustomerRole = userRoles.some((r) => r.role === 'super_admin')
+        ? 'super_admin'
+        : userRoles.some((r) => r.role === 'admin')
+        ? 'admin'
+        : userRoles.length > 0
+        ? 'customer'
+        : 'admin';
+      const demotedToCustomerOnly = userRoles.length > 0 && highestRole === 'customer';
       if (isRevoked || demotedToCustomerOnly) {
         sub.isActive = false;
         sub.lastError = 'Admin role no longer active';
         sub.updatedAt = nowIso;
+        continue;
+      }
+      if (
+        params.requiredAdminPermission &&
+        !hasRolePermission(highestRole, params.requiredAdminPermission)
+      ) {
         continue;
       }
     }
@@ -366,24 +690,17 @@ async function upsertSubscriptionForUser(
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(
       env,
-      'push_subscriptions?on_conflict=user_id,role_scope,endpoint',
+      'rpc/upsert_push_subscription_atomic',
       {
         method: 'POST',
-        headers: {
-          Prefer: 'resolution=merge-duplicates,return=representation',
-        },
         body: JSON.stringify({
-          user_id: params.userId,
-          role_scope: params.roleScope,
-          endpoint: params.endpoint,
-          p256dh: params.p256dh,
-          auth: params.auth,
-          user_agent: params.userAgent,
-          device_label: params.deviceLabel,
-          is_active: true,
-          failure_count: 0,
-          last_error: null,
-          updated_at: nowIso,
+          p_user_id: params.userId,
+          p_role_scope: params.roleScope,
+          p_endpoint: params.endpoint,
+          p_p256dh: params.p256dh,
+          p_auth: params.auth,
+          p_user_agent: params.userAgent,
+          p_device_label: params.deviceLabel,
         }),
       },
     );
@@ -394,54 +711,68 @@ async function upsertSubscriptionForUser(
         : 'Database unavailable.';
       return { ok: false, error: errMsg };
     }
-    const rows = (await res.json()) as Record<string, unknown>[];
-    const saved = rows[0] ? mapSupabaseSubscriptionRow(rows[0]) : null;
+    const payload = (await res.json()) as Record<string, unknown>[] | Record<string, unknown>;
+    const row = Array.isArray(payload) ? payload[0] : payload;
+    const saved = row ? mapSupabaseSubscriptionRow(row) : null;
     if (!saved) {
       return { ok: false, error: 'Push subscription save returned empty row.' };
     }
     return { ok: true, subscription: toPublicSubscription(saved) };
   }
 
-  const existingIdx = runtimeState.pushSubscriptions.findIndex(
-    (s) =>
-      s.userId === params.userId &&
-      s.roleScope === params.roleScope &&
-      s.endpoint === params.endpoint,
-  );
-  if (existingIdx >= 0) {
-    const updated: LocalPushSubscriptionRecord = {
-      ...runtimeState.pushSubscriptions[existingIdx],
+  return withKeyLock(`push_endpoint:${params.endpoint}`, async () => {
+    // F8: Atomically deactivate any OTHER account holding this exact browser endpoint
+    // across both customer and admin scopes so Account A never receives pushes after
+    // Account B subscribes from the same browser.
+    for (const sub of runtimeState.pushSubscriptions) {
+      if (sub.endpoint === params.endpoint && sub.userId !== params.userId && sub.isActive) {
+        sub.isActive = false;
+        sub.lastError = 'Endpoint transferred to another account';
+        sub.updatedAt = nowIso;
+      }
+    }
+
+    const existingIdx = runtimeState.pushSubscriptions.findIndex(
+      (s) =>
+        s.userId === params.userId &&
+        s.roleScope === params.roleScope &&
+        s.endpoint === params.endpoint,
+    );
+    if (existingIdx >= 0) {
+      const updated: LocalPushSubscriptionRecord = {
+        ...runtimeState.pushSubscriptions[existingIdx],
+        p256dh: params.p256dh,
+        auth: params.auth,
+        userAgent: params.userAgent,
+        deviceLabel: params.deviceLabel,
+        isActive: true,
+        failureCount: 0,
+        lastError: null,
+        updatedAt: nowIso,
+      };
+      runtimeState.pushSubscriptions[existingIdx] = updated;
+      return { ok: true, subscription: toPublicSubscription(updated) };
+    }
+
+    const created: LocalPushSubscriptionRecord = {
+      id: crypto.randomUUID ? crypto.randomUUID() : `sub_${Date.now()}_${randomHex(4)}`,
+      userId: params.userId,
+      roleScope: params.roleScope,
+      endpoint: params.endpoint,
       p256dh: params.p256dh,
       auth: params.auth,
       userAgent: params.userAgent,
       deviceLabel: params.deviceLabel,
       isActive: true,
-      failureCount: 0,
+      lastSuccessAt: null,
       lastError: null,
+      failureCount: 0,
+      createdAt: nowIso,
       updatedAt: nowIso,
     };
-    runtimeState.pushSubscriptions[existingIdx] = updated;
-    return { ok: true, subscription: toPublicSubscription(updated) };
-  }
-
-  const created: LocalPushSubscriptionRecord = {
-    id: crypto.randomUUID ? crypto.randomUUID() : `sub_${Date.now()}_${randomHex(4)}`,
-    userId: params.userId,
-    roleScope: params.roleScope,
-    endpoint: params.endpoint,
-    p256dh: params.p256dh,
-    auth: params.auth,
-    userAgent: params.userAgent,
-    deviceLabel: params.deviceLabel,
-    isActive: true,
-    lastSuccessAt: null,
-    lastError: null,
-    failureCount: 0,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-  runtimeState.pushSubscriptions.unshift(created);
-  return { ok: true, subscription: toPublicSubscription(created) };
+    runtimeState.pushSubscriptions.unshift(created);
+    return { ok: true, subscription: toPublicSubscription(created) };
+  });
 }
 
 async function deleteSubscriptionForUser(
@@ -819,16 +1150,34 @@ async function enqueuePushNotification(
   }
 
   const nowIso = new Date().toISOString();
+  const requiredAdminPermission =
+    params.audience === 'admin'
+      ? getRequiredAdminPermissionForPushEvent(params.eventType)
+      : undefined;
   const subLookup = await listSubscriptionsForScope(env, {
     userId: params.audience === 'customer' ? params.targetUserId : null,
     roleScope: params.audience,
     activeOnly: true,
     revalidateAdminRoles: true,
+    requiredAdminPermission,
   });
 
-  if (subLookup.ok && subLookup.subscriptions.length === 0) {
+  const eligibleSubs = subLookup.ok
+    ? await filterSubscriptionsByPreferences(
+        env,
+        subLookup.subscriptions,
+        params.audience,
+        params.eventType,
+      )
+    : [];
+
+  if (subLookup.ok && eligibleSubs.length === 0) {
     return { ok: true, skipped: true, sentCount: 0 };
   }
+
+  const safeTitle = sanitizePushText(params.title, 140) || 'MK Traders Update';
+  const safeBody = sanitizePushText(params.body, 320) || 'You have a new account notification.';
+  const safeUrl = sanitizeSafePushUrl(params.targetUrl);
 
   const initialStatus: LocalPushOutboxRecord['status'] = subLookup.ok ? 'processing' : 'pending';
   const retryAtIso = computeNextRetryIso(1);
@@ -844,9 +1193,9 @@ async function enqueuePushNotification(
         target_user_id: params.targetUserId,
         order_number: params.orderNumber || null,
         event_type: params.eventType,
-        title: params.title.slice(0, 140),
-        body: params.body.slice(0, 320),
-        target_url: params.targetUrl.startsWith('/') ? params.targetUrl : '/',
+        title: safeTitle,
+        body: safeBody,
+        target_url: safeUrl,
         tag: params.tag || params.orderNumber || params.eventType,
         status: initialStatus,
         attempt_count: 1,
@@ -885,9 +1234,9 @@ async function enqueuePushNotification(
       targetUserId: params.targetUserId,
       orderNumber: params.orderNumber || null,
       eventType: params.eventType,
-      title: params.title.slice(0, 140),
-      body: params.body.slice(0, 320),
-      targetUrl: params.targetUrl.startsWith('/') ? params.targetUrl : '/',
+      title: safeTitle,
+      body: safeBody,
+      targetUrl: safeUrl,
       tag: params.tag || params.orderNumber || params.eventType,
       status: initialStatus,
       attemptCount: 1,
@@ -911,11 +1260,11 @@ async function enqueuePushNotification(
   const delivery = await deliverToSubscriptions(
     env,
     outboxId,
-    subLookup.subscriptions,
+    eligibleSubs,
     {
-      title: params.title,
-      body: params.body,
-      url: params.targetUrl,
+      title: safeTitle,
+      body: safeBody,
+      url: safeUrl,
       tag: params.tag || params.orderNumber || params.eventType,
       orderNumber: params.orderNumber || null,
       eventType: params.eventType,
@@ -925,7 +1274,7 @@ async function enqueuePushNotification(
   );
 
   const finalStatus = resolveOutboxStatus({
-    totalSubscriptions: subLookup.subscriptions.length,
+    totalSubscriptions: eligibleSubs.length,
     cumulativeDelivered: delivery.cumulativeDelivered,
     retryableFailureCount: delivery.retryableFailureCount,
     permanentFailureCount: delivery.permanentFailureCount,
@@ -1013,16 +1362,33 @@ export async function processPushOutbox(
     for (const row of rows) {
       summary.processed += 1;
       const exhausted = row.attempt_count >= row.max_attempts;
+      const requiredAdminPermission =
+        row.audience === 'admin'
+          ? getRequiredAdminPermissionForPushEvent(row.event_type)
+          : undefined;
       const subLookup = await listSubscriptionsForScope(env, {
         userId: row.audience === 'customer' ? row.target_user_id : null,
         roleScope: row.audience,
         activeOnly: true,
         revalidateAdminRoles: true,
+        requiredAdminPermission,
       });
 
       if (!subLookup.ok) {
-        if (exhausted) summary.failed += 1;
-        else summary.retried += 1;
+        let finalLookupStatus: LocalPushOutboxRecord['status'] = exhausted ? 'failed' : 'pending';
+        let priorDeliveredCount = 0;
+        if (exhausted) {
+          const sentLookup = await getDeliveredSubscriptionIdsForOutbox(env, row.id);
+          priorDeliveredCount = sentLookup.ok ? sentLookup.ids.size : 0;
+          if (priorDeliveredCount > 0) {
+            finalLookupStatus = 'partial';
+            summary.sent += 1;
+          } else {
+            summary.failed += 1;
+          }
+        } else {
+          summary.retried += 1;
+        }
         await supabaseAdminFetch(
           env,
           `push_notification_outbox?id=eq.${encodeURIComponent(row.id)}`,
@@ -1030,8 +1396,14 @@ export async function processPushOutbox(
             method: 'PATCH',
             headers: { Prefer: 'return=minimal' },
             body: JSON.stringify({
-              status: exhausted ? 'failed' : 'pending',
-              next_retry_at: exhausted ? nowIso : computeNextRetryIso(row.attempt_count, nowMs),
+              status: finalLookupStatus,
+              ...(priorDeliveredCount > 0
+                ? { delivered_count: priorDeliveredCount, sent_at: nowIso }
+                : {}),
+              next_retry_at:
+                finalLookupStatus === 'pending'
+                  ? computeNextRetryIso(row.attempt_count, nowMs)
+                  : nowIso,
               last_error: subLookup.error.slice(0, 300),
               updated_at: nowIso,
             }),
@@ -1040,7 +1412,14 @@ export async function processPushOutbox(
         continue;
       }
 
-      if (subLookup.subscriptions.length === 0) {
+      const eligibleSubs = await filterSubscriptionsByPreferences(
+        env,
+        subLookup.subscriptions,
+        row.audience,
+        row.event_type,
+      );
+
+      if (eligibleSubs.length === 0) {
         const sentLookup = await getDeliveredSubscriptionIdsForOutbox(env, row.id);
         const alreadySentCount = sentLookup.ok ? sentLookup.ids.size : 0;
         const noSubStatus: LocalPushOutboxRecord['status'] =
@@ -1056,6 +1435,7 @@ export async function processPushOutbox(
             body: JSON.stringify({
               status: noSubStatus,
               delivered_count: alreadySentCount,
+              ...(noSubStatus === 'partial' ? { sent_at: nowIso } : {}),
               last_error:
                 alreadySentCount > 0
                   ? 'Remaining target devices became inactive'
@@ -1070,11 +1450,11 @@ export async function processPushOutbox(
       const delivery = await deliverToSubscriptions(
         env,
         row.id,
-        subLookup.subscriptions,
+        eligibleSubs,
         {
           title: row.title,
           body: row.body,
-          url: row.target_url,
+          url: sanitizeSafePushUrl(row.target_url),
           tag: row.tag || row.order_number || row.event_type,
           orderNumber: row.order_number,
           eventType: row.event_type,
@@ -1084,7 +1464,7 @@ export async function processPushOutbox(
       );
 
       const finalStatus = resolveOutboxStatus({
-        totalSubscriptions: subLookup.subscriptions.length,
+        totalSubscriptions: eligibleSubs.length,
         cumulativeDelivered: delivery.cumulativeDelivered,
         retryableFailureCount: delivery.retryableFailureCount,
         permanentFailureCount: delivery.permanentFailureCount,
@@ -1123,6 +1503,30 @@ export async function processPushOutbox(
     return summary;
   }
 
+  // F15: Mirror SQL claim_due_push_outbox stale/max-attempt recovery in local runtime fallback
+  const staleCutoffMs = nowMs - 10 * 60_000;
+  for (const row of runtimeState.pushOutbox.values()) {
+    const updatedMs = Date.parse(row.updatedAt || '');
+    const isStaleProcessing =
+      row.status === 'processing' && (!Number.isFinite(updatedMs) || updatedMs < staleCutoffMs);
+
+    if ((isStaleProcessing || row.status === 'pending') && row.attemptCount >= row.maxAttempts) {
+      row.status = row.deliveredCount > 0 ? 'partial' : 'failed';
+      if (row.status === 'partial') {
+        row.sentAt = row.sentAt || nowIso;
+      }
+      row.lastError =
+        row.lastError || 'Exceeded maximum push delivery attempts after stale worker claim.';
+      row.updatedAt = nowIso;
+      if (row.status === 'partial') summary.sent += 1;
+      else summary.failed += 1;
+    } else if (isStaleProcessing && row.attemptCount < row.maxAttempts) {
+      row.status = 'pending';
+      row.nextRetryAt = nowIso;
+      row.updatedAt = nowIso;
+    }
+  }
+
   for (const row of runtimeState.pushOutbox.values()) {
     if (summary.processed >= limit) break;
     if (row.status !== 'pending') continue;
@@ -1135,27 +1539,46 @@ export async function processPushOutbox(
     row.updatedAt = nowIso;
     const exhausted = row.attemptCount >= row.maxAttempts;
 
+    const requiredAdminPermission =
+      row.audience === 'admin'
+        ? getRequiredAdminPermissionForPushEvent(row.eventType)
+        : undefined;
     const subLookup = await listSubscriptionsForScope(env, {
       userId: row.audience === 'customer' ? row.targetUserId : null,
       roleScope: row.audience,
       activeOnly: true,
       revalidateAdminRoles: true,
+      requiredAdminPermission,
     });
     if (!subLookup.ok) {
-      row.status = exhausted ? 'failed' : 'pending';
-      row.lastError = subLookup.error;
-      if (exhausted) summary.failed += 1;
-      else {
+      if (exhausted && row.deliveredCount > 0) {
+        row.status = 'partial';
+        row.sentAt = row.sentAt || nowIso;
+        summary.sent += 1;
+      } else if (exhausted) {
+        row.status = 'failed';
+        summary.failed += 1;
+      } else {
+        row.status = 'pending';
         row.nextRetryAt = computeNextRetryIso(row.attemptCount, nowMs);
         summary.retried += 1;
       }
+      row.lastError = subLookup.error;
       row.updatedAt = nowIso;
       continue;
     }
 
-    if (subLookup.subscriptions.length === 0) {
+    const eligibleSubs = await filterSubscriptionsByPreferences(
+      env,
+      subLookup.subscriptions,
+      row.audience,
+      row.eventType,
+    );
+
+    if (eligibleSubs.length === 0) {
       if (row.deliveredCount > 0) {
         row.status = 'partial';
+        row.sentAt = row.sentAt || nowIso;
         row.lastError = 'Remaining target devices became inactive';
         summary.sent += 1;
       } else {
@@ -1170,11 +1593,11 @@ export async function processPushOutbox(
     const delivery = await deliverToSubscriptions(
       env,
       row.id,
-      subLookup.subscriptions,
+      eligibleSubs,
       {
         title: row.title,
         body: row.body,
-        url: row.targetUrl,
+        url: sanitizeSafePushUrl(row.targetUrl),
         tag: row.tag || row.orderNumber || row.eventType,
         orderNumber: row.orderNumber,
         eventType: row.eventType,
@@ -1184,7 +1607,7 @@ export async function processPushOutbox(
     );
 
     const finalStatus = resolveOutboxStatus({
-      totalSubscriptions: subLookup.subscriptions.length,
+      totalSubscriptions: eligibleSubs.length,
       cumulativeDelivered: delivery.cumulativeDelivered,
       retryableFailureCount: delivery.retryableFailureCount,
       permanentFailureCount: delivery.permanentFailureCount,
@@ -1245,15 +1668,27 @@ export async function dispatchCustomerOrderPush(
           title: `Payment Confirmed (${orderNumber})`,
           body: 'Your payment has been verified and your order is being prepared.',
         },
+        payment_failed: {
+          title: `Payment Issue (${orderNumber})`,
+          body: 'Your recent payment attempt could not be completed. Open your account to review options.',
+        },
+        order_accepted: {
+          title: `Order ${orderNumber} Accepted`,
+          body: 'Your MK Traders order has been accepted and scheduled for preparation.',
+        },
         order_processing: {
-          title: `Order ${orderNumber} In Preparation`,
-          body: 'Your MK Traders order is confirmed and being packed for dispatch.',
+          title: `Order ${orderNumber} Processing`,
+          body: 'Your MK Traders order is being packed and prepared for dispatch.',
         },
         order_shipped: {
           title: `Order ${orderNumber} Shipped`,
           body: courier
             ? `Your order has been dispatched via ${courier}. Open your account to track delivery.`
             : 'Your order has been dispatched. Open your account to view shipping updates.',
+        },
+        out_for_delivery: {
+          title: `Out for Delivery (${orderNumber})`,
+          body: 'Your MK Traders shipment is out for delivery today. Open your account for updates.',
         },
         order_delivered: {
           title: `Order ${orderNumber} Delivered`,
@@ -1262,6 +1697,14 @@ export async function dispatchCustomerOrderPush(
         order_cancelled: {
           title: `Order ${orderNumber} Cancelled`,
           body: 'Your order has been cancelled. Open your account for updated details.',
+        },
+        refund_initiated: {
+          title: `Refund Initiated (${orderNumber})`,
+          body: 'A refund has been initiated for your order. Open your account for status updates.',
+        },
+        refund_completed: {
+          title: `Refund Confirmed (${orderNumber})`,
+          body: 'Your refund has been processed. Open your account to view your updated order status.',
         },
         refund_update: {
           title: `Refund Update (${orderNumber})`,
@@ -1292,14 +1735,17 @@ export async function dispatchCustomerOrderPush(
 }
 
 /**
- * Safe admin alert push dispatcher for authoritative order, bank-proof, dispute, and failure events.
+ * Safe admin alert push dispatcher for authoritative order, enquiry, quotation, bank-proof,
+ * manual verification, dispute, failure, refund action, and low-stock events.
  * Uses Cloudflare `waitUntil` when inside an HTTP request context; never throws or blocks responses.
  */
 export async function dispatchAdminAlertPush(
   env: Env,
   params: {
     event: AdminAlertPushEvent;
-    orderNumber: string;
+    orderNumber?: string;
+    referenceId?: string;
+    productName?: string;
     paymentMethod?: string;
     provider?: string;
     eventKeySuffix?: string;
@@ -1307,55 +1753,84 @@ export async function dispatchAdminAlertPush(
 ): Promise<void> {
   await schedulePushWork(async () => {
     try {
-      const orderNumber = params.orderNumber.trim();
-      if (!orderNumber) return;
-      const provider = (params.provider || params.paymentMethod || '').toUpperCase().slice(0, 24);
+      const refId = sanitizePushText(
+        params.orderNumber || params.referenceId || '',
+        80,
+      );
+      if (!refId) return;
+      const provider = sanitizePushText(
+        (params.provider || params.paymentMethod || '').toUpperCase(),
+        24,
+      );
+      const safeProductName = sanitizePushText(params.productName || '', 60);
 
-      let title = `Order Alert (${orderNumber})`;
-      let body = `Action or review requested for order ${orderNumber}.`;
+      let title = `Admin Alert (${refId})`;
+      let body = `Action or review requested for ${refId} in the Admin Console.`;
       let targetUrl = '/admin/orders';
 
       if (params.event === 'admin_new_order') {
-        title = `New Order Placed (${orderNumber})`;
+        title = `New Order Placed (${refId})`;
         body = provider
-          ? `A new ${provider} order (${orderNumber}) is ready in the Admin Orders queue.`
-          : `A new order (${orderNumber}) has been placed.`;
+          ? `A new ${provider} order (${refId}) is ready in the Admin Orders queue.`
+          : `A new order (${refId}) has been placed.`;
         targetUrl = '/admin/orders';
+      } else if (params.event === 'admin_bulk_enquiry') {
+        title = `New Bulk / Export Enquiry (${refId})`;
+        body = `A new bulk or export enquiry (${refId}) was submitted. Open Admin Enquiries to review.`;
+        targetUrl = '/admin/enquiries';
+      } else if (params.event === 'admin_quotation_request') {
+        title = `New Quotation Request (${refId})`;
+        body = `A new quotation request (${refId}) was submitted. Open Admin Enquiries to respond.`;
+        targetUrl = '/admin/enquiries';
       } else if (params.event === 'admin_bank_transfer_proof') {
-        title = `Bank Proof Uploaded (${orderNumber})`;
-        body = `Payment remittance proof was submitted for ${orderNumber} and awaits verification.`;
+        title = `Bank Proof Uploaded (${refId})`;
+        body = `Payment remittance proof was submitted for ${refId} and awaits verification.`;
         targetUrl = '/admin/orders';
+      } else if (params.event === 'admin_manual_verification') {
+        title = `Manual Verification Needed (${refId})`;
+        body = `Order ${refId} requires manual bank transfer or SWIFT payment verification.`;
+        targetUrl = '/admin/payments';
       } else if (params.event === 'admin_payment_dispute') {
-        title = `Payment Dispute Alert (${orderNumber})`;
+        title = `Payment Dispute Alert (${refId})`;
         body = provider
-          ? `A ${provider} payment dispute update was received for ${orderNumber}.`
-          : `A payment dispute update was received for ${orderNumber}.`;
+          ? `A ${provider} payment dispute update was received for ${refId}.`
+          : `A payment dispute update was received for ${refId}.`;
         targetUrl = '/admin/payments';
       } else if (params.event === 'admin_payment_failure') {
-        title = `Payment Failure (${orderNumber})`;
+        title = `Payment Failure (${refId})`;
         body = provider
-          ? `${provider} reported a payment failure for order ${orderNumber}.`
-          : `A payment failure was recorded for order ${orderNumber}.`;
+          ? `${provider} reported a payment failure for order ${refId}.`
+          : `A payment failure was recorded for order ${refId}.`;
         targetUrl = '/admin/payments';
+      } else if (params.event === 'admin_refund_action') {
+        title = `Refund Action Required (${refId})`;
+        body = `A refund for order ${refId} requires administrative review in the Payments panel.`;
+        targetUrl = '/admin/payments';
+      } else if (params.event === 'admin_low_stock') {
+        title = `Low Stock Alert`;
+        body = safeProductName
+          ? `Inventory for ${safeProductName} reached its low-stock threshold. Review stock levels in Admin.`
+          : `Inventory item ${refId} reached its low-stock threshold. Review stock levels in Admin.`;
+        targetUrl = '/admin/inventory';
       }
 
       const eventKey = params.eventKeySuffix
-        ? `push:admin:${params.event}:${orderNumber}:${params.eventKeySuffix}`.slice(0, 180)
-        : `push:admin:${params.event}:${orderNumber}`.slice(0, 180);
+        ? `push:admin:${params.event}:${refId}:${params.eventKeySuffix}`.slice(0, 180)
+        : `push:admin:${params.event}:${refId}`.slice(0, 180);
 
       await enqueuePushNotification(env, {
         eventKey,
         audience: 'admin',
         targetUserId: null,
-        orderNumber,
+        orderNumber: params.orderNumber ? refId : null,
         eventType: params.event,
         title,
         body,
         targetUrl,
-        tag: `mkt-admin-${params.event}-${orderNumber}`,
+        tag: `mkt-admin-${params.event}-${refId}`,
       });
     } catch {
-      // Non-blocking notification failure must never break payment/webhook transactions
+      // Non-blocking notification failure must never break payment/webhook/order transactions
     }
   });
 }
@@ -1481,6 +1956,50 @@ export async function handlePushRoutes(
     return jsonResponse({ ok: true, deletedCount: res.deletedCount });
   }
 
+  // 2b. Customer Push Notification Preferences (`requireCustomer`)
+  if (pathname === '/api/customer/push/preferences' && request.method === 'GET') {
+    const auth = await requireCustomer(request, env);
+    if (!auth.authorized) return auth.response;
+    const preferences = await getPushPreferencesForUser(env, auth.user.id, 'customer');
+    return jsonResponse({ ok: true, preferences });
+  }
+
+  if (pathname === '/api/customer/push/preferences' && request.method === 'PUT') {
+    const auth = await requireCustomer(request, env);
+    if (!auth.authorized) return auth.response;
+
+    if (isProductionEnv(env) && !isSupabaseConfigured(env)) {
+      return jsonError(
+        'Push preference storage requires persistent database configuration in production.',
+        503,
+        'PRODUCTION_DB_UNAVAILABLE',
+      );
+    }
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'push_prefs_customer',
+      limit: 30,
+      windowSeconds: 300,
+      identifier: auth.user.id,
+      identifierLimit: 30,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 4096);
+    if (!parsed.ok) return parsed.response;
+
+    const saved = await savePushPreferencesForUser(
+      env,
+      auth.user.id,
+      'customer',
+      parsed.data.preferences ?? parsed.data,
+    );
+    if (!saved.ok) {
+      return jsonError(saved.error, 503, 'PUSH_PREFERENCES_SAVE_FAILED');
+    }
+    return jsonResponse({ ok: true, preferences: saved.preferences });
+  }
+
   // 3. Admin Push Subscriptions (`requireAdmin` with `dashboard:read`)
   if (pathname === '/api/admin/push/subscriptions' && request.method === 'GET') {
     const guard = await requireAdmin(request, env, 'dashboard:read');
@@ -1505,6 +2024,14 @@ export async function handlePushRoutes(
   if (pathname === '/api/admin/push/subscriptions' && request.method === 'POST') {
     const guard = await requireAdmin(request, env, 'dashboard:read');
     if (!guard.authorized) return guard.response;
+
+    if (isProductionEnv(env) && !isSupabaseConfigured(env)) {
+      return jsonError(
+        'Push subscription storage requires persistent database configuration in production.',
+        503,
+        'PRODUCTION_DB_UNAVAILABLE',
+      );
+    }
 
     const rateLimited = await enforceRateLimit(request, env, {
       scope: 'push_subscribe_admin',
@@ -1592,6 +2119,50 @@ export async function handlePushRoutes(
       return jsonError('Admin push subscription not found.', 404, 'PUSH_SUBSCRIPTION_NOT_FOUND');
     }
     return jsonResponse({ ok: true, deletedCount: res.deletedCount });
+  }
+
+  // 3b. Admin Push Notification Preferences (`requireAdmin` with `dashboard:read`)
+  if (pathname === '/api/admin/push/preferences' && request.method === 'GET') {
+    const guard = await requireAdmin(request, env, 'dashboard:read');
+    if (!guard.authorized) return guard.response;
+    const preferences = await getPushPreferencesForUser(env, guard.actor.id, 'admin');
+    return jsonResponse({ ok: true, preferences });
+  }
+
+  if (pathname === '/api/admin/push/preferences' && request.method === 'PUT') {
+    const guard = await requireAdmin(request, env, 'dashboard:read');
+    if (!guard.authorized) return guard.response;
+
+    if (isProductionEnv(env) && !isSupabaseConfigured(env)) {
+      return jsonError(
+        'Push preference storage requires persistent database configuration in production.',
+        503,
+        'PRODUCTION_DB_UNAVAILABLE',
+      );
+    }
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'push_prefs_admin',
+      limit: 30,
+      windowSeconds: 300,
+      identifier: guard.actor.id,
+      identifierLimit: 30,
+    });
+    if (rateLimited) return rateLimited;
+
+    const parsed = await parseJsonBody<Record<string, unknown>>(request, 4096);
+    if (!parsed.ok) return parsed.response;
+
+    const saved = await savePushPreferencesForUser(
+      env,
+      guard.actor.id,
+      'admin',
+      parsed.data.preferences ?? parsed.data,
+    );
+    if (!saved.ok) {
+      return jsonError(saved.error, 503, 'PUSH_PREFERENCES_SAVE_FAILED');
+    }
+    return jsonResponse({ ok: true, preferences: saved.preferences });
   }
 
   return null;

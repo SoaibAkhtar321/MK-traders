@@ -11,15 +11,23 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  DEFAULT_ADMIN_PUSH_PREFERENCES,
+  DEFAULT_CUSTOMER_PUSH_PREFERENCES,
   detectWebPushSupport,
   disableAllPushDevices,
   disablePushOnCurrentDevice,
   enablePushForCurrentDevice,
   fetchPublicPushConfig,
+  fetchPushPreferences,
   fetchServerPushSubscriptions,
   getCurrentBrowserPushSubscription,
   removePushSubscriptionById,
+  syncRenewedPushSubscription,
+  updatePushPreferences,
+  type AdminPushPreferences,
   type BrowserPushSupportState,
+  type CustomerPushPreferences,
+  type PushPreferencesMap,
   type PushRoleScope,
   type ServerPushSubscriptionSummary,
 } from '../services/pushNotifications';
@@ -46,6 +54,12 @@ export function PushNotificationsCard({
   const [mutating, setMutating] = useState<boolean>(false);
   const [localEndpoint, setLocalEndpoint] = useState<string | null>(null);
   const [subscriptions, setSubscriptions] = useState<ServerPushSubscriptionSummary[]>([]);
+  const [preferences, setPreferences] = useState<PushPreferencesMap>(() =>
+    roleScope === 'admin'
+      ? { ...DEFAULT_ADMIN_PUSH_PREFERENCES }
+      : { ...DEFAULT_CUSTOMER_PUSH_PREFERENCES },
+  );
+  const [savingPrefs, setSavingPrefs] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null,
   );
@@ -67,8 +81,15 @@ export function PushNotificationsCard({
     }
 
     setLoading(true);
-    const serverRes = await fetchServerPushSubscriptions(accessToken, roleScope);
+    const [serverRes, prefRes] = await Promise.all([
+      fetchServerPushSubscriptions(accessToken, roleScope),
+      fetchPushPreferences(accessToken, roleScope),
+    ]);
     setLoading(false);
+
+    if (prefRes.ok) {
+      setPreferences(prefRes.preferences);
+    }
 
     if (serverRes.ok) {
       setServerEnabled(serverRes.enabled);
@@ -81,6 +102,57 @@ export function PushNotificationsCard({
   useEffect(() => {
     void loadState();
   }, [loadState]);
+
+  useEffect(() => {
+    if (!accessToken || typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+      return;
+    }
+    const handleSwMessage = (event: MessageEvent) => {
+      const data = event.data as
+        | {
+            type?: string;
+            oldEndpoint?: string | null;
+            subscription?: { endpoint: string; keys: { p256dh: string; auth: string } };
+          }
+        | undefined;
+      if (data?.type !== 'MK_PUSH_SUBSCRIPTION_CHANGED' || !data.subscription) return;
+      void syncRenewedPushSubscription({
+        accessToken,
+        roleScope,
+        oldEndpoint: data.oldEndpoint,
+        subscription: data.subscription,
+      }).then((res) => {
+        if (res.ok) void loadState();
+      });
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [accessToken, roleScope, loadState]);
+
+  const handleTogglePreference = async (key: string) => {
+    if (!accessToken || savingPrefs) return;
+    const prev = preferences;
+    const next = {
+      ...preferences,
+      [key]: !(preferences as unknown as Record<string, boolean>)[key],
+    } as PushPreferencesMap;
+    setPreferences(next);
+    setSavingPrefs(true);
+    setFeedback(null);
+    const res = await updatePushPreferences(accessToken, roleScope, next);
+    setSavingPrefs(false);
+    if (!res.ok) {
+      setPreferences(prev);
+      setFeedback({ type: 'error', text: res.error || 'Could not update notification preferences.' });
+      return;
+    }
+    if (res.preferences) {
+      setPreferences(res.preferences);
+    }
+    setFeedback({ type: 'success', text: 'Notification preferences saved.' });
+  };
 
   const isCurrentDeviceRegistered = Boolean(
     localEndpoint && subscriptions.some((s) => s.endpoint === localEndpoint && s.isActive),
@@ -247,7 +319,9 @@ export function PushNotificationsCard({
         <div className="p-3 rounded-lg bg-[#FDF2F2] border border-[#F2C6C6] text-xs text-[#8F2420] flex items-start gap-2">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            Notifications are currently blocked for this site in your browser settings. To turn them on, open the site permissions icon in your browser address bar, set Notifications to &ldquo;Allow&rdquo;, and reload this page.
+            {support.isEmbeddedIframe
+              ? 'Browser notifications cannot be requested inside an embedded preview frame. Open MK Traders in a standalone browser tab to enable notifications.'
+              : 'Notifications are currently blocked for this site in your browser settings. To turn them on, open the site permissions icon in your browser address bar, set Notifications to "Allow", and reload this page.'}
           </span>
         </div>
       )}
@@ -276,6 +350,81 @@ export function PushNotificationsCard({
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           )}
           <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {accessToken && (
+        <div className="space-y-2.5 pt-1">
+          <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#6B4C1A]">
+            Notification Preferences
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {(roleScope === 'admin'
+              ? [
+                  {
+                    key: 'newOrders',
+                    label: 'New Customer Orders',
+                    hint: 'Alerts when new retail or export orders are placed',
+                    checked: (preferences as AdminPushPreferences).newOrders,
+                  },
+                  {
+                    key: 'enquiriesAndQuotes',
+                    label: 'Bulk, Export & Quote Enquiries',
+                    hint: 'Alerts for wholesale, international, and quotation requests',
+                    checked: (preferences as AdminPushPreferences).enquiriesAndQuotes,
+                  },
+                  {
+                    key: 'paymentsAndDisputes',
+                    label: 'Payments, Proofs & Disputes',
+                    hint: 'Bank proofs, manual verifications, failures, disputes & refunds',
+                    checked: (preferences as AdminPushPreferences).paymentsAndDisputes,
+                  },
+                  {
+                    key: 'inventoryAlerts',
+                    label: 'Low-Stock Inventory Alerts',
+                    hint: 'Alerts when product stock crosses its low-stock threshold',
+                    checked: (preferences as AdminPushPreferences).inventoryAlerts,
+                  },
+                ]
+              : [
+                  {
+                    key: 'orderUpdates',
+                    label: 'Order Status Updates',
+                    hint: 'Order placement, acceptance, preparation & cancellations',
+                    checked: (preferences as CustomerPushPreferences).orderUpdates,
+                  },
+                  {
+                    key: 'paymentAlerts',
+                    label: 'Payments & Refunds',
+                    hint: 'Verified payment confirmations, payment issues & refund updates',
+                    checked: (preferences as CustomerPushPreferences).paymentAlerts,
+                  },
+                  {
+                    key: 'shippingUpdates',
+                    label: 'Shipping & Delivery Updates',
+                    hint: 'Dispatched, out-for-delivery & delivered milestones',
+                    checked: (preferences as CustomerPushPreferences).shippingUpdates,
+                  },
+                ]
+            ).map((item) => (
+              <label
+                key={item.key}
+                className="flex items-start gap-2.5 px-3 py-2.5 rounded-lg bg-white border border-[#E5DEC9] text-xs cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  checked={Boolean(item.checked)}
+                  disabled={savingPrefs}
+                  onChange={() => void handleTogglePreference(item.key)}
+                  className="mt-0.5 h-3.5 w-3.5 accent-[#173F32] cursor-pointer"
+                />
+                <span className="min-w-0">
+                  <span className="block font-semibold text-[#141914]">{item.label}</span>
+                  <span className="block text-[11px] text-[#4A5248] mt-0.5">{item.hint}</span>
+                </span>
+              </label>
+            ))}
+          </div>
         </div>
       )}
 

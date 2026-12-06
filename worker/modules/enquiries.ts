@@ -16,6 +16,7 @@ import { isSupabaseConfigured, recordAuditLog, runtimeState, supabaseAdminFetch 
 import { verifyTurnstileToken } from '../lib/turnstile';
 import type { EnquiryStatusValue, Env } from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
+import { dispatchAdminAlertPush } from './push';
 
 const VALID_ENQUIRY_STATUSES = new Set<EnquiryStatusValue>([
   'new',
@@ -306,6 +307,12 @@ export async function handleEnquiryRoutes(
         requestedQuantity,
         authenticatedUser: Boolean(verifiedCustomer),
       },
+    });
+
+    await dispatchAdminAlertPush(env, {
+      event: enquiryType === 'general' ? 'admin_quotation_request' : 'admin_bulk_enquiry',
+      referenceId,
+      eventKeySuffix: referenceId,
     });
 
     return jsonResponse(

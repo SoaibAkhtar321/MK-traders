@@ -1436,6 +1436,15 @@ export async function applyOrderStockDelta(
           availability: nextQty === 0 ? 'out_of_stock' : 'in_stock',
           updatedAt: new Date().toISOString(),
         });
+        if (delta < 0 && prevQty > threshold && nextQty <= threshold) {
+          const dayKey = new Date().toISOString().slice(0, 10);
+          await dispatchAdminAlertPush(env, {
+            event: 'admin_low_stock',
+            referenceId: productId,
+            productName: prod?.name || productId,
+            eventKeySuffix: `${dayKey}:${nextQty}`,
+          });
+        }
       }
 
       await recordStockMovement(env, {
@@ -1623,6 +1632,55 @@ type ReturnInspectionResult =
     }
   | { ok: false; status: number; code: string; error: string };
 
+const RETURN_ELIGIBLE_FULFILLMENT_STATUSES = new Set([
+  'shipped',
+  'delivered',
+  'failed_delivery',
+  'returned',
+]);
+
+function validateOrderEligibleForReturn(
+  existing: Record<string, unknown>,
+): { ok: true } | { ok: false; status: number; code: string; error: string } {
+  const fulfillment = String(existing.fulfillmentStatus || '').trim().toLowerCase();
+  const payment = String(existing.paymentStatus || '').trim().toLowerCase();
+
+  if (fulfillment === 'cancelled') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RETURN_INVALID_ORDER_STATE',
+      error: 'Cancelled orders cannot be return-restocked because stock is already handled during cancellation.',
+    };
+  }
+  if (!RETURN_ELIGIBLE_FULFILLMENT_STATUSES.has(fulfillment)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RETURN_INVALID_ORDER_STATE',
+      error: `Return inspection is only permitted for shipped, delivered, failed_delivery, or returned orders (current status: "${fulfillment || 'unknown'}").`,
+    };
+  }
+  if (payment === 'failed') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'RETURN_INVALID_ORDER_STATE',
+      error: 'Orders with failed payment status cannot be return-restocked.',
+    };
+  }
+  return { ok: true };
+}
+
+async function buildRazorpayRefundIdempotencyHeader(seed: string): Promise<string> {
+  const trimmed = seed.trim();
+  if (/^[A-Za-z0-9_-]{10,36}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const digest = await sha256Hex(trimmed);
+  return `rfnd_${digest.slice(0, 27)}`;
+}
+
 async function executeIdempotentReturnInspection(
   env: Env,
   params: {
@@ -1635,6 +1693,57 @@ async function executeIdempotentReturnInspection(
   },
 ): Promise<ReturnInspectionResult> {
   const { orderNumber, existing, condition, reason, items, actor } = params;
+
+  const eligibility = validateOrderEligibleForReturn(existing);
+  if (!eligibility.ok) {
+    return eligibility;
+  }
+
+  if (Array.isArray(items) && items.length > 0) {
+    const orderLines = Array.isArray(existing.items)
+      ? (existing.items as Array<Record<string, unknown>>)
+      : [];
+    for (const rawItem of items) {
+      const rQty = rawItem.restockedQty;
+      const dQty = rawItem.damagedQty;
+      const qQty = rawItem.quantity;
+      if (
+        (rQty !== undefined && (!Number.isFinite(Number(rQty)) || Number(rQty) < 0)) ||
+        (dQty !== undefined && (!Number.isFinite(Number(dQty)) || Number(dQty) < 0)) ||
+        (qQty !== undefined && (!Number.isFinite(Number(qQty)) || Number(qQty) < 0))
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'RETURN_INVALID_QTY',
+          error: 'Return restock and damaged quantities must be non-negative.',
+        };
+      }
+      const reqProd = String(rawItem.productId || '').trim();
+      const reqVar = rawItem.variantId ? String(rawItem.variantId).trim() : '';
+      if (!reqProd) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'RETURN_ITEM_NOT_IN_ORDER',
+          error: 'One or more return items do not match this order.',
+        };
+      }
+      const lineMatch = orderLines.find(
+        (li) =>
+          String(li.productId || '').trim() === reqProd &&
+          (reqVar ? String(li.variantId || '').trim() === reqVar : true),
+      );
+      if (!lineMatch) {
+        return {
+          ok: false,
+          status: 400,
+          code: 'RETURN_ITEM_NOT_IN_ORDER',
+          error: 'One or more return items do not match this order.',
+        };
+      }
+    }
+  }
 
   if (isSupabaseConfigured(env)) {
     const isUuid =
@@ -1659,12 +1768,36 @@ async function executeIdempotentReturnInspection(
         rpcRes,
         'Failed to process return inspection.',
       );
+      if (inspected.sentinel === 'RETURN_INVALID_ORDER_STATE') {
+        return {
+          ok: false,
+          status: 409,
+          code: 'RETURN_INVALID_ORDER_STATE',
+          error: 'Order state is not eligible for return inspection or restocking.',
+        };
+      }
       if (inspected.sentinel === 'RETURN_ALREADY_PROCESSED') {
         return {
           ok: false,
           status: 409,
           code: 'RETURN_ALREADY_PROCESSED',
           error: 'Return restock has already been completed for this order.',
+        };
+      }
+      if (inspected.sentinel === 'RETURN_INVALID_QTY') {
+        return {
+          ok: false,
+          status: 400,
+          code: 'RETURN_INVALID_QTY',
+          error: 'Return inspection quantities must be non-negative integers.',
+        };
+      }
+      if (inspected.sentinel === 'RETURN_VARIANT_REQUIRED') {
+        return {
+          ok: false,
+          status: 400,
+          code: 'RETURN_VARIANT_REQUIRED',
+          error: 'Specify variantId when inspecting products that have multiple variants in this order.',
         };
       }
       if (inspected.sentinel === 'RETURN_QTY_EXCEEDS_REMAINING') {
@@ -1680,7 +1813,7 @@ async function executeIdempotentReturnInspection(
           ok: false,
           status: 400,
           code: 'RETURN_ITEM_NOT_IN_ORDER',
-          error: 'One or more requested items do not belong to this order.',
+          error: 'One or more requested items or variants do not belong to this order.',
         };
       }
       if (inspected.sentinel === 'ORDER_NOT_FOUND') {
@@ -1826,10 +1959,29 @@ async function executeIdempotentReturnInspection(
         let damagedAdd = 0;
 
         if (hasExplicitSplit) {
-          restockAdd = Math.max(0, Math.floor(Number(reqItem.restockedQty ?? reqItem.restocked_qty ?? 0)));
-          damagedAdd = Math.max(0, Math.floor(Number(reqItem.damagedQty ?? reqItem.damaged_qty ?? 0)));
+          const rawRestock = Number(reqItem.restockedQty ?? reqItem.restocked_qty ?? 0);
+          const rawDamaged = Number(reqItem.damagedQty ?? reqItem.damaged_qty ?? 0);
+          if (!Number.isFinite(rawRestock) || !Number.isFinite(rawDamaged) || rawRestock < 0 || rawDamaged < 0) {
+            return {
+              ok: false as const,
+              status: 400,
+              code: 'RETURN_INVALID_QTY',
+              error: 'Return inspection quantities must be non-negative integers.',
+            };
+          }
+          restockAdd = Math.floor(rawRestock);
+          damagedAdd = Math.floor(rawDamaged);
         } else {
-          const qty = Math.max(0, Math.floor(Number(reqItem.quantity) || 0));
+          const rawQty = Number(reqItem.quantity ?? 0);
+          if (!Number.isFinite(rawQty) || rawQty < 0) {
+            return {
+              ok: false as const,
+              status: 400,
+              code: 'RETURN_INVALID_QTY',
+              error: 'Return inspection quantity must be a non-negative integer.',
+            };
+          }
+          const qty = Math.floor(rawQty);
           const itemCond =
             typeof reqItem.condition === 'string' && reqItem.condition.toLowerCase() === 'damaged'
               ? 'damaged'
@@ -1840,16 +1992,28 @@ async function executeIdempotentReturnInspection(
 
         if (restockAdd + damagedAdd <= 0) continue;
 
-        let target = activeLedger.items.find((i) => i.productId === pid && i.variantId === vid);
-        if (!target) {
-          target = activeLedger.items.find((i) => i.productId === pid);
+        let target: (typeof activeLedger.items)[number] | undefined;
+        if (vid !== '') {
+          // Strict variant match when variantId is supplied — never fall back to a different variant
+          target = activeLedger.items.find((i) => i.productId === pid && i.variantId === vid);
+        } else {
+          const productMatches = activeLedger.items.filter((i) => i.productId === pid);
+          if (productMatches.length > 1) {
+            return {
+              ok: false as const,
+              status: 400,
+              code: 'RETURN_VARIANT_REQUIRED',
+              error: `Product "${pid}" has multiple variants in this order; specify variantId.`,
+            };
+          }
+          target = productMatches[0];
         }
         if (!target) {
           return {
             ok: false as const,
             status: 400,
             code: 'RETURN_ITEM_NOT_IN_ORDER',
-            error: `Item "${pid}" does not belong to this order.`,
+            error: `Item "${pid}"${vid ? ` (variant "${vid}")` : ''} does not belong to this order.`,
           };
         }
 
@@ -2557,6 +2721,14 @@ export async function handleOrderRoutes(
       paymentMethod: requestedMethod,
       provider: paymentProvider,
     });
+    if (requestedMethod === 'bank_transfer') {
+      await dispatchAdminAlertPush(env, {
+        event: 'admin_manual_verification',
+        orderNumber: createdOrderNum,
+        paymentMethod: requestedMethod,
+        provider: paymentProvider,
+      });
+    }
 
     return jsonResponse(
       {
@@ -2844,12 +3016,19 @@ export async function handleOrderRoutes(
       }
 
       const bulkOwnerId = typeof updated.userId === 'string' ? updated.userId : null;
-      if (targetStatus === 'confirmed' || targetStatus === 'packed') {
+      if (targetStatus === 'confirmed') {
+        await dispatchCustomerOrderPush(env, {
+          event: 'order_accepted',
+          userId: bulkOwnerId,
+          orderNumber,
+          eventKeySuffix: 'bulk_confirmed',
+        });
+      } else if (targetStatus === 'packed') {
         await dispatchCustomerOrderPush(env, {
           event: 'order_processing',
           userId: bulkOwnerId,
           orderNumber,
-          eventKeySuffix: `bulk_${targetStatus}`,
+          eventKeySuffix: 'bulk_packed',
         });
       } else if (targetStatus === 'shipped') {
         await dispatchCustomerOrderPush(env, {
@@ -3271,37 +3450,59 @@ export async function handleOrderRoutes(
       request.headers.get('idempotency-key')?.trim() ||
       (typeof parsed.data.idempotencyKey === 'string' ? parsed.data.idempotencyKey.trim() : '');
 
+    if (refundIdempotencyKey && !/^[A-Za-z0-9_.:-]{8,128}$/.test(refundIdempotencyKey)) {
+      return jsonError(
+        'Idempotency-Key must be 8–128 characters using letters, numbers, "_", ".", ":", or "-".',
+        400,
+        'INVALID_IDEMPOTENCY_KEY',
+      );
+    }
+
+    if (isProductionEnv(env) && !refundIdempotencyKey) {
+      return jsonError(
+        'An explicit Idempotency-Key header is required for refunds in production.',
+        400,
+        'IDEMPOTENCY_KEY_REQUIRED',
+      );
+    }
+
     // Authoritative sum from persisted `order_refunds` (`processed`, `pending`, `unknown`)
-    let existingRefundRows: OrderRefundRecord[] = runtimeState.orderRefunds.filter(
-      (r) => r.orderNumber === orderNumber,
-    );
+    let existingRefundRows: OrderRefundRecord[] = [];
     if (isSupabaseConfigured(env)) {
       const refListRes = await supabaseAdminFetch(
         env,
         `order_refunds?order_number=eq.${encodeURIComponent(orderNumber)}&select=*&order=created_at.desc&limit=100`,
         { method: 'GET' },
       );
-      if (refListRes && refListRes.ok) {
-        const rows = (await refListRes.json()) as Record<string, unknown>[];
-        existingRefundRows = rows.map((r) => ({
-          id: String(r.id),
-          orderNumber: String(r.order_number || orderNumber),
-          provider: String(r.provider || ''),
-          gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
-          amountINR: Number(r.amount_inr) || 0,
-          refundCurrency: r.refund_currency ? String(r.refund_currency).toUpperCase() : orderCurrency,
-          refundAmountSubunits:
-            typeof r.refund_amount_subunits === 'number'
-              ? r.refund_amount_subunits
-              : Math.round((Number(r.amount_inr) || 0) * 100),
-          idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
-          reason: String(r.reason || ''),
-          status: (r.status as OrderRefundRecord['status']) || 'processed',
-          errorMessage: r.error_message ? String(r.error_message) : null,
-          actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
-          createdAt: String(r.created_at || ''),
-        }));
+      if (!refListRes || !refListRes.ok) {
+        const inspected = await inspectSupabaseError(
+          'list_order_refunds',
+          refListRes,
+          'Unable to verify existing refund history. Please retry shortly.',
+        );
+        return jsonError(inspected.safeMessage, 503, 'REFUND_HISTORY_UNAVAILABLE');
       }
+      const rows = (await refListRes.json()) as Record<string, unknown>[];
+      existingRefundRows = rows.map((r) => ({
+        id: String(r.id),
+        orderNumber: String(r.order_number || orderNumber),
+        provider: String(r.provider || ''),
+        gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
+        amountINR: Number(r.amount_inr) || 0,
+        refundCurrency: r.refund_currency ? String(r.refund_currency).toUpperCase() : orderCurrency,
+        refundAmountSubunits:
+          typeof r.refund_amount_subunits === 'number'
+            ? r.refund_amount_subunits
+            : Math.round((Number(r.amount_inr) || 0) * 100),
+        idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
+        reason: String(r.reason || ''),
+        status: (r.status as OrderRefundRecord['status']) || 'processed',
+        errorMessage: r.error_message ? String(r.error_message) : null,
+        actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+        createdAt: String(r.created_at || ''),
+      }));
+    } else {
+      existingRefundRows = runtimeState.orderRefunds.filter((r) => r.orderNumber === orderNumber);
     }
 
     const sumReservedSubunits = existingRefundRows
@@ -3684,6 +3885,9 @@ export async function handleOrderRoutes(
       if (provider === 'razorpay') {
         const keyId = env.RAZORPAY_KEY_ID!.trim();
         const keySecret = env.RAZORPAY_KEY_SECRET!.trim();
+        const rzpIdempotencyHeader = await buildRazorpayRefundIdempotencyHeader(
+          refundIdempotencyKey || reservedRefundId || stableIdempotencyKey,
+        );
         const res = await fetch(
           `https://api.razorpay.com/v1/payments/${encodeURIComponent(gatewayPaymentId)}/refund`,
           {
@@ -3691,6 +3895,7 @@ export async function handleOrderRoutes(
             headers: {
               Authorization: `Basic ${btoa(`${keyId}:${keySecret}`)}`,
               'Content-Type': 'application/json',
+              'X-Refund-Idempotency': rzpIdempotencyHeader,
             },
             body: JSON.stringify({
               amount: refundSubunits,
@@ -3712,11 +3917,17 @@ export async function handleOrderRoutes(
         if (res.ok && data?.id) {
           gatewayRefundId = data.id;
           gatewayOutcome = 'processed';
-        } else if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        } else if (
+          res.status >= 400 &&
+          res.status < 500 &&
+          res.status !== 408 &&
+          res.status !== 409 &&
+          res.status !== 429
+        ) {
           gatewayOutcome = 'failed';
           gatewayErrorMsg = data?.error?.description || `Razorpay rejected refund (${res.status}).`;
         } else {
-          // 5xx, 429, 408, empty/malformed JSON, or 2xx without refund ID => outcome ambiguous!
+          // 409 Conflict (in-flight idempotent request), 5xx, 429, 408, or ambiguous 2xx => hold balance for reconciliation!
           gatewayOutcome = 'unknown';
           gatewayErrorCode = 'REFUND_OUTCOME_UNKNOWN';
           gatewayErrorMsg =
@@ -3767,7 +3978,13 @@ export async function handleOrderRoutes(
         if (res.ok && data?.id) {
           gatewayRefundId = data.id;
           gatewayOutcome = 'processed';
-        } else if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        } else if (
+          res.status >= 400 &&
+          res.status < 500 &&
+          res.status !== 408 &&
+          res.status !== 409 &&
+          res.status !== 429
+        ) {
           gatewayOutcome = 'failed';
           gatewayErrorMsg = data?.error?.message || `Stripe rejected refund (${res.status}).`;
         } else {
@@ -3805,7 +4022,13 @@ export async function handleOrderRoutes(
         if (res.ok && (data?.cf_refund_id || data?.refund_id)) {
           gatewayRefundId = data.cf_refund_id || data.refund_id || refundId;
           gatewayOutcome = 'processed';
-        } else if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        } else if (
+          res.status >= 400 &&
+          res.status < 500 &&
+          res.status !== 408 &&
+          res.status !== 409 &&
+          res.status !== 429
+        ) {
           gatewayOutcome = 'failed';
           gatewayErrorMsg = data?.message || `Cashfree rejected refund (${res.status}).`;
         } else {
@@ -3864,21 +4087,36 @@ export async function handleOrderRoutes(
         order_payment_status?: string;
       }>;
       const finRow = Array.isArray(finRows) ? finRows[0] : finRows;
-      if (finRow) {
-        cumulativeRefundedSubunits = Number(finRow.cumulative_refunded_subunits || 0);
-        cumulativeRefundedINR = Number(finRow.cumulative_refunded_inr || 0);
-        if (finRow.order_payment_status) {
-          nextPaymentStatus = finRow.order_payment_status as PaymentStatusValue;
-        }
+      if (!finRow || finRow.ok !== true) {
+        return jsonError(
+          `Refund finalization was rejected by database state protection (current status: ${finRow?.status || 'unknown'}). Run reconciliation to verify final state.`,
+          409,
+          'REFUND_FINALIZE_CONFLICT',
+        );
+      }
+      cumulativeRefundedSubunits = Number(finRow.cumulative_refunded_subunits || 0);
+      cumulativeRefundedINR = Number(finRow.cumulative_refunded_inr || 0);
+      if (finRow.order_payment_status) {
+        nextPaymentStatus = finRow.order_payment_status as PaymentStatusValue;
       }
     } else {
+      let localTerminalConflict = false;
+      let localConflictStatus = 'unknown';
       await withKeyLock(`order_refund:${orderNumber}`, async () => {
         const target = runtimeState.orderRefunds.find((r) => r.id === reservedRefundId);
         if (target) {
-          target.status = gatewayOutcome;
-          target.gatewayRefundId = gatewayRefundId || target.gatewayRefundId;
-          target.errorMessage = gatewayOutcome === 'processed' ? null : gatewayErrorMsg;
-          target.updatedAt = finalizedAt;
+          if (
+            (target.status === 'processed' && gatewayOutcome !== 'processed') ||
+            (target.status === 'failed' && gatewayOutcome !== 'failed')
+          ) {
+            localTerminalConflict = true;
+            localConflictStatus = target.status;
+          } else {
+            target.status = gatewayOutcome;
+            target.gatewayRefundId = gatewayRefundId || target.gatewayRefundId;
+            target.errorMessage = gatewayOutcome === 'processed' ? null : gatewayErrorMsg;
+            target.updatedAt = finalizedAt;
+          }
         }
         const processedRows = runtimeState.orderRefunds.filter(
           (r) => r.orderNumber === orderNumber && r.status === 'processed',
@@ -3903,6 +4141,13 @@ export async function handleOrderRoutes(
           nextPaymentStatus = 'partially_refunded';
         }
       });
+      if (localTerminalConflict) {
+        return jsonError(
+          `Refund finalization rejected: record is already in terminal status "${localConflictStatus}".`,
+          409,
+          'REFUND_FINALIZE_CONFLICT',
+        );
+      }
     }
 
     const finalizedRefundRecord: OrderRefundRecord = {
@@ -3954,6 +4199,13 @@ export async function handleOrderRoutes(
           currency: orderCurrency,
           status: gatewayOutcome,
         },
+      });
+
+      await dispatchAdminAlertPush(env, {
+        event: 'admin_refund_action',
+        orderNumber,
+        provider,
+        eventKeySuffix: `${reservedRefundId || 'refund'}:${gatewayOutcome}`,
       });
 
       return jsonResponse(
@@ -4010,7 +4262,7 @@ export async function handleOrderRoutes(
     let restocked = false;
     if (
       parsed.data.returnApproved === true &&
-      String(existing.fulfillmentStatus || '') !== 'cancelled' &&
+      validateOrderEligibleForReturn(existing).ok &&
       existing.returnRestockProcessed !== true
     ) {
       const cond: 'restockable' | 'damaged' =
@@ -4083,7 +4335,7 @@ export async function handleOrderRoutes(
     }
 
     await dispatchCustomerOrderPush(env, {
-      event: 'refund_update',
+      event: 'refund_completed',
       userId: typeof existing.userId === 'string' ? existing.userId : null,
       orderNumber,
       eventKeySuffix: gatewayRefundId || String(cumulativeRefundedSubunits),
@@ -4143,6 +4395,10 @@ export async function handleOrderRoutes(
     const existing = await findOrderByNumber(env, orderNumber);
     if (!existing) {
       return jsonError('Order not found.', 404, 'ORDER_NOT_FOUND');
+    }
+    const returnEligibility = validateOrderEligibleForReturn(existing);
+    if (!returnEligibility.ok) {
+      return jsonError(returnEligibility.error, returnEligibility.status, returnEligibility.code);
     }
     if (existing.returnRestockProcessed === true) {
       return jsonError(
@@ -4432,15 +4688,19 @@ export async function handleOrderRoutes(
     }
 
     const orderOwnerId = typeof updated.userId === 'string' ? updated.userId : null;
-    if (
-      (updated.fulfillmentStatus === 'confirmed' || updated.fulfillmentStatus === 'packed') &&
-      prevFulfillment !== updated.fulfillmentStatus
-    ) {
+    if (updated.fulfillmentStatus === 'confirmed' && prevFulfillment !== 'confirmed') {
+      await dispatchCustomerOrderPush(env, {
+        event: 'order_accepted',
+        userId: orderOwnerId,
+        orderNumber,
+        eventKeySuffix: 'confirmed',
+      });
+    } else if (updated.fulfillmentStatus === 'packed' && prevFulfillment !== 'packed') {
       await dispatchCustomerOrderPush(env, {
         event: 'order_processing',
         userId: orderOwnerId,
         orderNumber,
-        eventKeySuffix: String(updated.fulfillmentStatus),
+        eventKeySuffix: 'packed',
       });
     } else if (updated.fulfillmentStatus === 'shipped' && prevFulfillment !== 'shipped') {
       await dispatchCustomerOrderPush(env, {
@@ -4571,6 +4831,26 @@ export async function handleOrderRoutes(
       );
     }
 
+    // F14: Close proof uploads once an order is already paid, refunded, or cancelled
+    const currentPayStatus = String(order.paymentStatus || 'pending').trim().toLowerCase();
+    const currentFulfillStatus = String(order.fulfillmentStatus || 'pending').trim().toLowerCase();
+    if (currentPayStatus !== 'pending' || currentFulfillStatus === 'cancelled') {
+      return jsonError(
+        'Payment proof upload is closed because this order is no longer awaiting bank transfer payment.',
+        409,
+        'PROOF_UPLOAD_CLOSED',
+      );
+    }
+
+    // F14: Fail closed before parsing multipart body if Content-Length exceeds upper bound (6 MB including multipart overhead)
+    const contentLengthHeader = request.headers.get('content-length');
+    if (contentLengthHeader) {
+      const parsedLength = Number(contentLengthHeader);
+      if (Number.isFinite(parsedLength) && parsedLength > 6 * 1024 * 1024) {
+        return jsonError('Payment proof payload exceeds maximum allowed size (5 MB).', 413, 'FILE_TOO_LARGE');
+      }
+    }
+
     const contentTypeHeader = (request.headers.get('content-type') || '').toLowerCase();
     let accessToken = (
       request.headers.get('x-order-access-token') ||
@@ -4591,6 +4871,9 @@ export async function handleOrderRoutes(
       if (typeof refField === 'string') wireReference = refField.trim().slice(0, 64);
       const file = form.get('file');
       if (file instanceof File) {
+        if (file.size > 5 * 1024 * 1024) {
+          return jsonError('Payment proof file must be 5 MB or smaller.', 413, 'FILE_TOO_LARGE');
+        }
         fileName = file.name.slice(0, 120) || 'payment-proof';
         fileBytes = new Uint8Array(await file.arrayBuffer());
       }
@@ -4635,15 +4918,16 @@ export async function handleOrderRoutes(
       return jsonError('Payment proof file must be 5 MB or smaller.', 413, 'FILE_TOO_LARGE');
     }
 
-    // Magic-byte verification (never trust client MIME type or filename alone)
+    // F14: Strict full magic-byte verification (never trust client MIME type or filename)
     let detectedMime: string | null = null;
     let ext = 'bin';
     if (
-      fileBytes.byteLength >= 4 &&
+      fileBytes.byteLength >= 5 &&
       fileBytes[0] === 0x25 &&
       fileBytes[1] === 0x50 &&
       fileBytes[2] === 0x44 &&
-      fileBytes[3] === 0x46
+      fileBytes[3] === 0x46 &&
+      fileBytes[4] === 0x2d
     ) {
       detectedMime = 'application/pdf';
       ext = 'pdf';
@@ -4660,7 +4944,11 @@ export async function handleOrderRoutes(
       fileBytes[0] === 0x89 &&
       fileBytes[1] === 0x50 &&
       fileBytes[2] === 0x4e &&
-      fileBytes[3] === 0x47
+      fileBytes[3] === 0x47 &&
+      fileBytes[4] === 0x0d &&
+      fileBytes[5] === 0x0a &&
+      fileBytes[6] === 0x1a &&
+      fileBytes[7] === 0x0a
     ) {
       detectedMime = 'image/png';
       ext = 'png';
@@ -4703,6 +4991,12 @@ export async function handleOrderRoutes(
           uploadedAt: nowIso,
         },
       });
+    } else if (isProductionEnv(env)) {
+      return jsonError(
+        'Durable object storage is unavailable; payment proof cannot be stored in production.',
+        503,
+        'STORAGE_UNAVAILABLE',
+      );
     } else {
       runtimeState.paymentProofs.set(proofKey, {
         data: fileBytes,
@@ -4715,7 +5009,7 @@ export async function handleOrderRoutes(
     // CRITICAL: Uploading proof NEVER marks an order as paid — admin verification is mandatory
     const updatedOrder: Record<string, unknown> = {
       ...order,
-      paymentStatus: order.paymentStatus === 'paid' ? 'paid' : 'pending',
+      paymentStatus: 'pending',
       paymentProofKey: proofKey,
       paymentProofUploadedAt: nowIso,
       ...(wireReference ? { transactionRef: wireReference } : {}),
@@ -4762,9 +5056,20 @@ export async function handleOrderRoutes(
     const orderNumber = decodeURIComponent(adminProofMatch[1]).trim();
     const order = await findOrderByNumber(env, orderNumber);
     const proofKey = typeof order?.paymentProofKey === 'string' ? order.paymentProofKey : '';
-    if (!order || !proofKey || !proofKey.startsWith('payment-proofs/')) {
+    const proofKeyMatch = proofKey.match(
+      /^payment-proofs\/([A-Za-z0-9_-]+)\/(\d+-[a-f0-9]+)\.(pdf|jpg|png|webp)$/,
+    );
+    if (!order || !proofKeyMatch) {
       return jsonError('No payment proof uploaded for this order.', 404, 'PROOF_NOT_FOUND');
     }
+
+    const downloadFilename = `payment-proof-${proofKeyMatch[1]}.${proofKeyMatch[3]}`;
+    const securityHeaders: Record<string, string> = {
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': `attachment; filename="${downloadFilename}"`,
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+    };
 
     if (env.MEDIA_BUCKET) {
       const obj = await env.MEDIA_BUCKET.get(proofKey);
@@ -4773,8 +5078,9 @@ export async function handleOrderRoutes(
       }
       const headers = new Headers();
       obj.writeHttpMetadata(headers);
-      headers.set('Cache-Control', 'private, no-store');
-      headers.set('X-Content-Type-Options', 'nosniff');
+      for (const [k, v] of Object.entries(securityHeaders)) {
+        headers.set(k, v);
+      }
       return new Response(obj.body, { status: 200, headers });
     }
 
@@ -4786,8 +5092,7 @@ export async function handleOrderRoutes(
       status: 200,
       headers: {
         'Content-Type': localObj.contentType,
-        'Cache-Control': 'private, no-store',
-        'X-Content-Type-Options': 'nosniff',
+        ...securityHeaders,
       },
     });
   }

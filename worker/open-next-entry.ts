@@ -14,6 +14,11 @@ const cloudflareUnifiedEntry = {
     env: Env,
     ctx: { waitUntil(promise: Promise<unknown>): void },
   ): Promise<Response> {
+    const pathname = new URL(request.url).pathname;
+    const externalApiUrl = typeof env.API_WORKER_URL === 'string' ? env.API_WORKER_URL.trim() : '';
+    if ((pathname === '/api' || pathname.startsWith('/api/')) && !externalApiUrl) {
+      return workerHandler.fetch(request, env, ctx);
+    }
     return openNextWorker.fetch(request, env, ctx);
   },
 

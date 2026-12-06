@@ -153,6 +153,7 @@ export interface Env {
   // Non-secret Worker environment variables
   APP_ENV?: string;
   APP_URL?: string;
+  API_WORKER_URL?: string;
   R2_PUBLIC_BASE_URL?: string;
   PAYMENT_PROVIDER?: string;
   ENABLE_COD?: string;
