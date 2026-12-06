@@ -1,4 +1,4 @@
-# MK Traders — Cloudflare Workers Deployment Guide (OpenNext + Bun)
+# MK Traders — Cloudflare Workers Deployment Guide (OpenNext + npm)
 
 This guide covers building, dry-run verifying, configuring secrets, and deploying MK Traders on **Cloudflare Workers** using `@opennextjs/cloudflare` and **Cloudflare R2**.
 
@@ -6,11 +6,11 @@ This guide covers building, dry-run verifying, configuring secrets, and deployin
 
 ## 1. Prerequisites
 
-- **Bun** (`bun.lock` is the repository lockfile)
+- **Node.js 22+ & npm** (`package.json` defines all scripts)
 - Cloudflare account with Workers & R2 enabled
 - Authenticated Wrangler CLI:
   ```bash
-  bunx wrangler login
+  npx wrangler login
   ```
 
 ## 2. Isolated Multi-Environment Worker Configuration (`wrangler.jsonc`)
@@ -31,9 +31,9 @@ MK Traders isolates **development**, **staging**, and **production** so default 
 ## 3. Provision Isolated Cloudflare R2 Buckets
 
 ```bash
-bunx wrangler r2 bucket create mk-traders-media-dev
-bunx wrangler r2 bucket create mk-traders-media-staging
-bunx wrangler r2 bucket create mk-traders-media
+npx wrangler r2 bucket create mk-traders-media-dev
+npx wrangler r2 bucket create mk-traders-media-staging
+npx wrangler r2 bucket create mk-traders-media
 ```
 
 Private payment-proof uploads are stored under `payment-proofs/` and are **never** served via public `/api/media/*` routes (accessible only to authenticated admins via `GET /api/admin/orders/:orderNumber/payment-proof`).
@@ -44,63 +44,63 @@ Set server-only secrets per environment (`--env staging` or `--env production`):
 
 ```bash
 # Required core security & Supabase persistence
-bunx wrangler secret put SESSION_SECRET --env production
-bunx wrangler secret put SUPABASE_URL --env production
-bunx wrangler secret put SUPABASE_ANON_KEY --env production
-bunx wrangler secret put SUPABASE_SERVICE_ROLE_KEY --env production
-bunx wrangler secret put TURNSTILE_SECRET_KEY --env production
+npx wrangler secret put SESSION_SECRET --env production
+npx wrangler secret put SUPABASE_URL --env production
+npx wrangler secret put SUPABASE_ANON_KEY --env production
+npx wrangler secret put SUPABASE_SERVICE_ROLE_KEY --env production
+npx wrangler secret put TURNSTILE_SECRET_KEY --env production
 
 # Primary Payment Gateway (Razorpay — Domestic INR + International Cards when merchant-activated)
-bunx wrangler secret put RAZORPAY_KEY_ID --env production
-bunx wrangler secret put RAZORPAY_KEY_SECRET --env production
-bunx wrangler secret put RAZORPAY_WEBHOOK_SECRET --env production
+npx wrangler secret put RAZORPAY_KEY_ID --env production
+npx wrangler secret put RAZORPAY_KEY_SECRET --env production
+npx wrangler secret put RAZORPAY_WEBHOOK_SECRET --env production
 
 # Optional International Provider: PayPal (requires PayPal India merchant approval)
-# bunx wrangler secret put PAYPAL_CLIENT_ID --env production
-# bunx wrangler secret put PAYPAL_CLIENT_SECRET --env production
-# bunx wrangler secret put PAYPAL_WEBHOOK_ID --env production
+# npx wrangler secret put PAYPAL_CLIENT_ID --env production
+# npx wrangler secret put PAYPAL_CLIENT_SECRET --env production
+# npx wrangler secret put PAYPAL_WEBHOOK_ID --env production
 
 # Server-Authoritative FX Feed (required for foreign-currency checkout in staging/production)
-# bunx wrangler secret put FX_RATE_API_URL --env production
+# npx wrangler secret put FX_RATE_API_URL --env production
 # (or FX_RATES_JSON as a controlled JSON map)
 
 # Optional Secondary Gateways (Stripe gated behind STRIPE_INDIA_ELIGIBLE=true)
-# bunx wrangler secret put STRIPE_SECRET_KEY --env production
-# bunx wrangler secret put STRIPE_WEBHOOK_SECRET --env production
-# bunx wrangler secret put CASHFREE_CLIENT_ID --env production
-# bunx wrangler secret put CASHFREE_CLIENT_SECRET --env production
-# bunx wrangler secret put CASHFREE_WEBHOOK_SECRET --env production
+# npx wrangler secret put STRIPE_SECRET_KEY --env production
+# npx wrangler secret put STRIPE_WEBHOOK_SECRET --env production
+# npx wrangler secret put CASHFREE_CLIENT_ID --env production
+# npx wrangler secret put CASHFREE_CLIENT_SECRET --env production
+# npx wrangler secret put CASHFREE_WEBHOOK_SECRET --env production
 
 # Transactional Emails (Resend + email_outbox)
-bunx wrangler secret put EMAIL_API_KEY --env production
-bunx wrangler secret put EMAIL_FROM --env production
+npx wrangler secret put EMAIL_API_KEY --env production
+npx wrangler secret put EMAIL_FROM --env production
 
 # Web Push Notifications (RFC 8291 + RFC 8292 VAPID)
-bunx wrangler secret put VAPID_PUBLIC_KEY --env production
-bunx wrangler secret put VAPID_PRIVATE_KEY --env production
-bunx wrangler secret put VAPID_SUBJECT --env production
+npx wrangler secret put VAPID_PUBLIC_KEY --env production
+npx wrangler secret put VAPID_PRIVATE_KEY --env production
+npx wrangler secret put VAPID_SUBJECT --env production
 ```
 
 ## 5. Local Development, Build & Dry-Run Verification
 
 ```bash
-bun install
-bun run dev
-bun run build
-bun run cf:build
+npm install
+npm run dev
+npm run build
+npm run cf:build
 
 # Verify all 3 isolated deployment targets without deploying
-bunx wrangler deploy --env="" --dry-run
-bunx wrangler deploy --env staging --dry-run
-bunx wrangler deploy --env production --dry-run
+npx wrangler deploy --env="" --dry-run
+npx wrangler deploy --env staging --dry-run
+npx wrangler deploy --env production --dry-run
 ```
 
 ## 6. Deploying Safely by Environment
 
 ```bash
-bun run cf:deploy:dev      # Deploys isolated mk-traders-dev (also default `bun run cf:deploy`)
-bun run cf:deploy:staging  # Deploys mk-traders-staging
-bun run cf:deploy:prod     # Explicit production deploy to mk-traders
+npm run cf:deploy:dev      # Deploys isolated mk-traders-dev (also default `npm run cf:deploy`)
+npm run cf:deploy:staging  # Deploys mk-traders-staging
+npm run cf:deploy:prod     # Explicit production deploy to mk-traders
 ```
 
 ## 7. Post-Deployment Verification Checklist
