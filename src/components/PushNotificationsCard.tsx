@@ -21,12 +21,15 @@ import {
   fetchPushPreferences,
   fetchServerPushSubscriptions,
   getCurrentBrowserPushSubscription,
+  getPendingPushRelinquishment,
   removePushSubscriptionById,
+  retryPendingPushRelinquishment,
   syncRenewedPushSubscription,
   updatePushPreferences,
   type AdminPushPreferences,
   type BrowserPushSupportState,
   type CustomerPushPreferences,
+  type PendingPushRelinquishment,
   type PushPreferencesMap,
   type PushRoleScope,
   type ServerPushSubscriptionSummary,
@@ -67,6 +70,10 @@ export function PushNotificationsCard({
       : { ...DEFAULT_CUSTOMER_PUSH_PREFERENCES },
   );
   const [savingPrefs, setSavingPrefs] = useState<boolean>(false);
+  const [retryingCleanup, setRetryingCleanup] = useState<boolean>(false);
+  const [pendingCleanup, setPendingCleanup] = useState<PendingPushRelinquishment | null>(() =>
+    getPendingPushRelinquishment(),
+  );
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null,
   );
@@ -74,6 +81,7 @@ export function PushNotificationsCard({
   const loadState = useCallback(async () => {
     const browserState = detectWebPushSupport();
     setSupport(browserState);
+    setPendingCleanup(getPendingPushRelinquishment());
 
     const [pubConfig, localSub] = await Promise.all([
       fetchPublicPushConfig(),
@@ -261,6 +269,52 @@ export function PushNotificationsCard({
     await loadState();
   };
 
+  const handleRetryPushCleanup = async () => {
+    if (!accessToken || retryingCleanup) return;
+    setFeedback(null);
+    setRetryingCleanup(true);
+    try {
+      let ok = false;
+      let errText: string | undefined;
+      if (optionalAuth?.retryPushCleanup) {
+        ok = await optionalAuth.retryPushCleanup();
+        if (!ok) {
+          errText =
+            getPendingPushRelinquishment()?.lastError ||
+            'Could not complete server cleanup for the previous account. Please try again.';
+        }
+      } else {
+        const res = await retryPendingPushRelinquishment({ accessToken });
+        ok = res.ok;
+        errText = res.error;
+      }
+      setPendingCleanup(getPendingPushRelinquishment());
+      if (ok) {
+        setFeedback({
+          type: 'success',
+          text: 'Previous account push notification cleanup completed on the server.',
+        });
+        await loadState();
+      } else {
+        setFeedback({
+          type: 'error',
+          text:
+            errText ||
+            'Could not complete server cleanup for the previous account. Please try again.',
+        });
+      }
+    } finally {
+      setRetryingCleanup(false);
+    }
+  };
+
+  const cleanupAlertMessage =
+    optionalAuth?.pushCleanupError ||
+    (pendingCleanup
+      ? pendingCleanup.lastError ||
+        'Previous account push notification cleanup did not complete on the server. Retry cleanup to ensure the prior account is detached from this browser.'
+      : null);
+
   const heading =
     roleScope === 'admin'
       ? 'Admin Browser Push Alerts'
@@ -352,6 +406,33 @@ export function PushNotificationsCard({
           <span>
             Browser push delivery is awaiting server VAPID key configuration. Email notifications continue working normally.
           </span>
+        </div>
+      )}
+
+      {cleanupAlertMessage && (
+        <div
+          role="alert"
+          data-testid="push-cleanup-alert"
+          className="p-3 rounded-lg bg-[#FDF2F2] border border-[#F2C6C6] text-xs text-[#9E2A2B] flex flex-wrap items-start justify-between gap-2.5"
+        >
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-semibold">Previous account notification cleanup incomplete</p>
+              <p className="text-[#7F1D1D]">{cleanupAlertMessage}</p>
+            </div>
+          </div>
+          {accessToken && (
+            <button
+              type="button"
+              onClick={() => void handleRetryPushCleanup()}
+              disabled={retryingCleanup}
+              className="h-8 px-3 rounded-lg border border-[#D89A9A] bg-white hover:bg-[#FFF5F5] text-[#8F2420] text-[11.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shrink-0"
+            >
+              {retryingCleanup && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{retryingCleanup ? 'Retrying...' : 'Retry Cleanup'}</span>
+            </button>
+          )}
         </div>
       )}
 

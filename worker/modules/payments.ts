@@ -1727,6 +1727,45 @@ async function recordPaymentDispute(
   }
 }
 
+/**
+ * N2: Computes the exact 2-decimal INR equivalent for a gateway refund webhook without
+ * fabricating INR 1 (`Math.max(1, ...)`) and without truncating sub-rupee INR refunds
+ * (e.g. 40 paise -> 0.40 INR) to 0.
+ *
+ * Returns `0` ONLY when:
+ *   1. `refundSubunits <= 0` (genuine zero/negative gateway refund), OR
+ *   2. `refundSubunits > 0` in a non-INR currency whose proportional INR equivalent is
+ *      strictly below 0.005 INR (rounds to 0.00 in NUMERIC(12,2)) or lacks an order baseline.
+ */
+export function computeWebhookRefundInrEquivalent(params: {
+  refundSubunits: number;
+  refundCurrency: string;
+  expectedSubunits: number;
+  orderTotalINR: number;
+  remainingRefundableINR?: number;
+}): number {
+  const refundSubunits = Math.max(0, Math.round(Number(params.refundSubunits) || 0));
+  if (refundSubunits <= 0) return 0;
+
+  const currency = String(params.refundCurrency || 'INR').trim().toUpperCase();
+  const orderTotalINR = Math.max(0, Number(params.orderTotalINR) || 0);
+  const expectedSubunits = Math.max(0, Math.round(Number(params.expectedSubunits) || 0));
+
+  if (currency === 'INR') {
+    return Number((refundSubunits / 100).toFixed(2));
+  }
+
+  if (expectedSubunits <= 0 || orderTotalINR <= 0) {
+    return 0;
+  }
+
+  if (refundSubunits >= expectedSubunits && typeof params.remainingRefundableINR === 'number') {
+    return Number(Math.max(0, params.remainingRefundableINR).toFixed(2));
+  }
+
+  return Number(((refundSubunits / expectedSubunits) * orderTotalINR).toFixed(2));
+}
+
 async function recordProcessedWebhookRefund(
   env: Env,
   params: {
@@ -1750,6 +1789,7 @@ async function recordProcessedWebhookRefund(
   alreadyRecorded: boolean;
   terminalConflict: boolean;
   ignoredInvalidAmount: boolean;
+  requiresManualReview: boolean;
   code?: string;
   cumulativeRefundedSubunits: number;
   cumulativeRefundedINR: number;
@@ -1780,6 +1820,7 @@ async function recordProcessedWebhookRefund(
   let alreadyRecorded = false;
   let terminalConflict = false;
   let ignoredInvalidAmount = false;
+  let requiresManualReview = false;
   let resultCode: string | undefined;
   let cumulativeSubunits = 0;
   let cumulativeINR = 0;
@@ -1789,6 +1830,7 @@ async function recordProcessedWebhookRefund(
     'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED',
     'INVALID_ZERO_AMOUNT_IGNORED',
   ]);
+  const REVIEW_REQUIRED_CODE = 'POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED';
 
   if (isSupabaseConfigured(env)) {
     if (persistProcessedRow && refundId.length > 0) {
@@ -1836,6 +1878,12 @@ async function recordProcessedWebhookRefund(
         } else {
           throw new Error(`Webhook refund persistence failed (${row.code || 'UNKNOWN'})`);
         }
+      } else if (resultCode === REVIEW_REQUIRED_CODE) {
+        requiresManualReview = true;
+        ignoredInvalidAmount = false;
+        alreadyRecorded = false;
+        cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
+        cumulativeINR = Number(row.cumulative_refunded_inr || 0);
       } else if (resultCode && ZERO_AMOUNT_IGNORE_CODES.has(resultCode)) {
         ignoredInvalidAmount = true;
         alreadyRecorded = false;
@@ -1885,11 +1933,13 @@ async function recordProcessedWebhookRefund(
       );
 
       if (persistProcessedRow && refundId.length > 0) {
-        const hasPositiveAmount = refundSubunits > 0 && refundInrEquivalent > 0;
+        const normalizedAmountINR = Number(Math.max(0, Number(refundInrEquivalent) || 0).toFixed(2));
+        const hasPositiveSubunits = refundSubunits > 0;
+        const hasPositiveInr = normalizedAmountINR > 0;
         const matchedRow =
           existingWithId ||
           (refundRecordId ? rows.find((r) => r.id === refundRecordId) : undefined) ||
-          (hasPositiveAmount
+          (hasPositiveSubunits
             ? rows
                 .filter(
                   (r) =>
@@ -1910,11 +1960,12 @@ async function recordProcessedWebhookRefund(
             terminalConflict = true;
             alreadyRecorded = true;
             resultCode = 'TERMINAL_STATE_CONFLICT';
-          } else if (targetStatus === 'processed' && !hasPositiveAmount) {
-            // D2: Never finalize or mutate a matched refund from a zero/negative-amount 'processed' event
+          } else if (targetStatus === 'processed' && !hasPositiveSubunits) {
+            // D2 + N2: Never finalize or mutate a matched refund from a genuine zero/negative-subunit 'processed' event
             ignoredInvalidAmount = true;
             resultCode = 'INVALID_ZERO_AMOUNT_IGNORED';
           } else {
+            // N2: Preserves existing row's authoritative amountINR & refundAmountSubunits (never overwritten)
             alreadyRecorded = matchedRow.status === targetStatus && matchedRow.gatewayRefundId === refundId;
             resultCode = alreadyRecorded ? 'UNCHANGED' : 'UPDATED';
             matchedRow.status = targetStatus;
@@ -1923,13 +1974,18 @@ async function recordProcessedWebhookRefund(
               targetStatus === 'processed' ? null : errorMessage || matchedRow.errorMessage || 'Gateway refund failed';
             matchedRow.updatedAt = nowIso;
           }
-        } else if (!hasPositiveAmount) {
-          // D2: Never insert an invalid zero/negative-amount refund row
+        } else if (!hasPositiveSubunits) {
+          // D2 + N2: Genuine zero/negative gateway subunit refund -> safe ignore without DB insert
           ignoredInvalidAmount = true;
           resultCode =
             targetStatus === 'failed'
               ? 'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED'
               : 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED';
+        } else if (!hasPositiveInr) {
+          // N2: Genuine positive gateway subunits whose INR equivalent rounds to 0.00 ->
+          // NEVER silently discard, NEVER fabricate INR 1, route to explicit deferred manual-review path.
+          requiresManualReview = true;
+          resultCode = REVIEW_REQUIRED_CODE;
         } else {
           resultCode = 'CREATED';
           runtimeState.orderRefunds.unshift({
@@ -1937,7 +1993,7 @@ async function recordProcessedWebhookRefund(
             orderNumber,
             provider,
             gatewayRefundId: refundId,
-            amountINR: refundInrEquivalent,
+            amountINR: normalizedAmountINR,
             refundCurrency,
             refundAmountSubunits: refundSubunits,
             idempotencyKey: `webhook:${provider}:${refundId}`,
@@ -1986,6 +2042,7 @@ async function recordProcessedWebhookRefund(
     alreadyRecorded,
     terminalConflict,
     ignoredInvalidAmount,
+    requiresManualReview,
     code: resultCode,
     cumulativeRefundedSubunits,
     cumulativeRefundedINR,
@@ -2001,6 +2058,7 @@ async function deferUnresolvedWebhook(
   reason: string,
   attemptCount = 1,
   orderNumberHint?: string,
+  extraBody?: Record<string, unknown>,
 ): Promise<{ kind: 'deferred'; response: Response }> {
   const backoffMs = Math.min(6 * 60 * 60_000, 5 * 60_000 * Math.pow(2, Math.max(0, attemptCount - 1)));
   const nextRetryIso = new Date(Date.now() + backoffMs).toISOString();
@@ -2022,10 +2080,106 @@ async function deferUnresolvedWebhook(
         eventId,
         eventType,
         nextRetryAt: nextRetryIso,
+        ...(extraBody || {}),
       },
       202,
     ),
   };
+}
+
+/**
+ * N2: Explicit, visible, idempotent deferred manual-review/reconciliation path for genuine
+ * positive-subunit gateway refunds whose INR equivalent rounds to 0.00.
+ * Never fabricates INR 1, never silently marks the webhook as `processed`, and preserves
+ * full gateway amount/currency/subunit/refundId/order details for admin review & replay.
+ */
+async function deferPositiveSubunitZeroInrRefund(
+  env: Env,
+  params: {
+    provider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree';
+    eventId: string;
+    eventType: string;
+    orderNumber: string;
+    refundId: string;
+    refundCurrency: string;
+    refundSubunits: number;
+    targetStatus: 'processed' | 'failed';
+    attemptCount: number;
+  },
+): Promise<{ kind: 'deferred'; response: Response }> {
+  const {
+    provider,
+    eventId,
+    eventType,
+    orderNumber,
+    refundId,
+    refundCurrency,
+    refundSubunits,
+    targetStatus,
+    attemptCount,
+  } = params;
+
+  const formattedAmount = formatCurrencyMinorUnits(
+    refundSubunits,
+    isSupportedCurrency(refundCurrency) ? (refundCurrency as SupportedCurrencyCode) : 'INR',
+  );
+  const reason = `POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED: ${provider.toUpperCase()} ${targetStatus} refund ${refundId} (${refundSubunits} ${refundCurrency} subunits / ${formattedAmount}) converts to 0.00 INR; deferred for manual review and reconciliation.`;
+
+  console.warn('[webhook] Deferred positive-subunit refund with zero rounded INR for manual review', {
+    provider,
+    eventId,
+    eventType,
+    orderNumber,
+    refundId,
+    refundCurrency,
+    refundSubunits,
+    targetStatus,
+    attemptCount,
+  });
+
+  if (attemptCount <= 1) {
+    await recordOrderEvent(env, {
+      orderNumber,
+      eventType: 'webhook_refund_review_required',
+      title: `${provider.toUpperCase()} micro-refund requires reconciliation (${formattedAmount})`,
+      details: {
+        provider,
+        eventId,
+        eventType,
+        refundId,
+        refundCurrency,
+        refundSubunits,
+        targetStatus,
+        reason: 'POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED',
+      },
+      actorRole: 'system',
+    });
+  }
+
+  await dispatchAdminAlertPush(env, {
+    event: 'admin_refund_action',
+    orderNumber,
+    provider,
+    eventKeySuffix: `tiny-review:${provider}:${refundId}`,
+  });
+
+  return deferUnresolvedWebhook(
+    env,
+    provider,
+    eventId,
+    eventType,
+    reason,
+    attemptCount,
+    orderNumber,
+    {
+      manualReviewRequired: true,
+      reason: 'POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED',
+      orderNumber,
+      refundId,
+      refundCurrency,
+      refundSubunits,
+    },
+  );
 }
 
 type VerifiedWebhookOutcome =
@@ -2324,16 +2478,13 @@ async function processVerifiedWebhookEvent(
         const orderTotalINR = Number(match.totalINR) || 0;
         const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
         const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
-        const refundINR =
-          refundSubunits <= 0
-            ? 0
-            : refundCurrency === 'INR'
-            ? Math.round(refundSubunits / 100)
-            : expectedSubunits > 0 && refundSubunits >= expectedSubunits
-            ? remainingRefundableINR
-            : expectedSubunits > 0
-            ? Math.max(1, Math.round((refundSubunits / expectedSubunits) * orderTotalINR))
-            : 0;
+        const refundINR = computeWebhookRefundInrEquivalent({
+          refundSubunits,
+          refundCurrency,
+          expectedSubunits,
+          orderTotalINR,
+          remainingRefundableINR,
+        });
 
         const refundNotes = (refundEntity.notes || {}) as Record<string, unknown>;
         const refundRecordIdHint =
@@ -2362,6 +2513,20 @@ async function processVerifiedWebhookEvent(
                 ? refundEntity.error_description.trim()
                 : 'Razorpay reported refund failure via webhook.',
           });
+
+          if (failTotals.requiresManualReview) {
+            return deferPositiveSubunitZeroInrRefund(env, {
+              provider: 'razorpay',
+              eventId,
+              eventType,
+              orderNumber: String(match.orderNumber),
+              refundId,
+              refundCurrency,
+              refundSubunits,
+              targetStatus: 'failed',
+              attemptCount,
+            });
+          }
 
           if (failTotals.ignoredInvalidAmount) {
             console.warn('[webhook] Ignored unmatched zero-amount refund event', {
@@ -2459,6 +2624,20 @@ async function processVerifiedWebhookEvent(
             targetStatus: 'processed',
             refundRecordId: refundRecordIdHint,
           });
+
+          if (totals.requiresManualReview) {
+            return deferPositiveSubunitZeroInrRefund(env, {
+              provider: 'razorpay',
+              eventId,
+              eventType,
+              orderNumber: String(match.orderNumber),
+              refundId,
+              refundCurrency,
+              refundSubunits,
+              targetStatus: 'processed',
+              attemptCount,
+            });
+          }
 
           if (totals.ignoredInvalidAmount) {
             console.warn('[webhook] Ignored invalid zero-amount refund event', {
@@ -2843,14 +3022,14 @@ async function processVerifiedWebhookEvent(
         const refundCurrency = String(piObj?.currency || expectedCurrency).trim().toUpperCase();
         const orderTotalINR = Number(match.totalINR) || 0;
         const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
-        const refundInrEquivalent =
-          refundSubunits <= 0
-            ? 0
-            : refundCurrency === 'INR'
-            ? Math.round(refundSubunits / 100)
-            : expectedSubunits > 0
-            ? Math.max(1, Math.round((refundSubunits / expectedSubunits) * orderTotalINR))
-            : 0;
+        const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
+        const refundInrEquivalent = computeWebhookRefundInrEquivalent({
+          refundSubunits,
+          refundCurrency,
+          expectedSubunits,
+          orderTotalINR,
+          remainingRefundableINR,
+        });
         const targetStatus: 'processed' | 'failed' =
           stripeStatus === 'succeeded' ? 'processed' : 'failed';
 
@@ -2874,6 +3053,20 @@ async function processVerifiedWebhookEvent(
               ? String(piObj?.failure_reason || `Stripe refund ${stripeStatus}`)
               : null,
         });
+
+        if (totals.requiresManualReview) {
+          return deferPositiveSubunitZeroInrRefund(env, {
+            provider: 'stripe',
+            eventId,
+            eventType,
+            orderNumber: String(match.orderNumber),
+            refundId: stripeRefundId,
+            refundCurrency,
+            refundSubunits,
+            targetStatus,
+            attemptCount,
+          });
+        }
 
         if (totals.ignoredInvalidAmount) {
           console.warn('[webhook] Ignored invalid/unmatched zero-amount refund event', {
@@ -3135,11 +3328,21 @@ async function processVerifiedWebhookEvent(
         if (providerMismatch) return { kind: 'rejected', response: providerMismatch };
 
         const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
-        const refundAmountMajor = Math.max(0, Number(refundObj.refund_amount) || 0);
-        const refundSubunits = Math.round(refundAmountMajor * 100);
         const refundCurrency = String(refundObj.refund_currency || expectedCurrency).trim().toUpperCase();
+        const refundAmountMajor = Math.max(0, Number(refundObj.refund_amount) || 0);
+        const refundSubunits = isSupportedCurrency(refundCurrency)
+          ? majorToMinorUnits(refundAmountMajor, refundCurrency)
+          : Math.round(refundAmountMajor * 100);
         const orderTotalINR = Number(match.totalINR) || 0;
         const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
+        const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
+        const refundInrEquivalent = computeWebhookRefundInrEquivalent({
+          refundSubunits,
+          refundCurrency,
+          expectedSubunits,
+          orderTotalINR,
+          remainingRefundableINR,
+        });
         const targetStatus: 'processed' | 'failed' =
           cfRefundStatus === 'SUCCESS' ? 'processed' : 'failed';
 
@@ -3149,7 +3352,7 @@ async function processVerifiedWebhookEvent(
           refundId: cfRefundId,
           refundCurrency,
           refundSubunits,
-          refundInrEquivalent: refundSubunits <= 0 ? 0 : Math.round(refundAmountMajor),
+          refundInrEquivalent,
           expectedCurrency,
           expectedSubunits,
           orderTotalINR,
@@ -3162,6 +3365,20 @@ async function processVerifiedWebhookEvent(
               ? String(refundObj.status_description || `Cashfree refund ${cfRefundStatus}`)
               : null,
         });
+
+        if (totals.requiresManualReview) {
+          return deferPositiveSubunitZeroInrRefund(env, {
+            provider: 'cashfree',
+            eventId,
+            eventType,
+            orderNumber: String(match.orderNumber),
+            refundId: cfRefundId,
+            refundCurrency,
+            refundSubunits,
+            targetStatus,
+            attemptCount,
+          });
+        }
 
         if (totals.ignoredInvalidAmount) {
           console.warn('[webhook] Ignored invalid/unmatched zero-amount refund event', {
@@ -3472,21 +3689,26 @@ async function processVerifiedWebhookEvent(
       const refundId = String(resource.id || eventId).trim();
       const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
       const refundCurrency = String(amountObj.currency_code || expectedCurrency).toUpperCase();
+      const hasExplicitPayPalAmount =
+        amountObj.value !== undefined &&
+        amountObj.value !== null &&
+        String(amountObj.value).trim() !== '';
       const refundSubunits =
-        isSupportedCurrency(refundCurrency) && amountObj.value
+        isSupportedCurrency(refundCurrency) && hasExplicitPayPalAmount
           ? majorToMinorUnits(Number(amountObj.value), refundCurrency)
+          : hasExplicitPayPalAmount
+          ? Math.max(0, Math.round(Number(amountObj.value) * 100))
           : expectedSubunits;
       const orderTotalINR = Number(match.totalINR) || 0;
       const prevRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
       const remainingRefundableINR = Math.max(0, orderTotalINR - prevRefundedINR);
-      const refundInrEquivalent =
-        refundSubunits <= 0
-          ? 0
-          : expectedSubunits > 0 && refundSubunits >= expectedSubunits
-          ? remainingRefundableINR
-          : expectedSubunits > 0
-          ? Math.max(1, Math.round((refundSubunits / expectedSubunits) * orderTotalINR))
-          : 0;
+      const refundInrEquivalent = computeWebhookRefundInrEquivalent({
+        refundSubunits,
+        refundCurrency,
+        expectedSubunits,
+        orderTotalINR,
+        remainingRefundableINR,
+      });
 
       const totals = await recordProcessedWebhookRefund(env, {
         orderNumber: String(match.orderNumber),
@@ -3502,6 +3724,20 @@ async function processVerifiedWebhookEvent(
         persistProcessedRow: true,
         reason: 'PayPal refund webhook',
       });
+
+      if (totals.requiresManualReview) {
+        return deferPositiveSubunitZeroInrRefund(env, {
+          provider: 'paypal',
+          eventId,
+          eventType,
+          orderNumber: String(match.orderNumber),
+          refundId,
+          refundCurrency,
+          refundSubunits,
+          targetStatus: 'processed',
+          attemptCount,
+        });
+      }
 
       if (totals.ignoredInvalidAmount) {
         console.warn('[webhook] Ignored invalid zero-amount refund event', {

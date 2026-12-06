@@ -162,6 +162,19 @@ export async function fetchPublicPushConfig(): Promise<{
 }
 
 export const PUSH_OWNER_STORAGE_KEY = 'mkt_push_owner_uid';
+export const PUSH_PENDING_RELINQUISH_STORAGE_KEY = 'mkt_push_pending_relinquish';
+
+/**
+ * N5: Minimal retry record for failed account-switch server relinquishment.
+ * Stores strictly the prior browser push endpoint URL and retry metadata —
+ * NEVER stores access tokens, refresh tokens, user credentials, or push encryption keys.
+ */
+export interface PendingPushRelinquishment {
+  endpoint: string;
+  failedAt: string;
+  attempts: number;
+  lastError?: string;
+}
 
 export function getStoredPushOwnerUserId(): string | null {
   if (typeof window === 'undefined') return null;
@@ -189,6 +202,69 @@ export function clearStoredPushOwnerUserId(): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.removeItem(PUSH_OWNER_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
+export function getPendingPushRelinquishment(): PendingPushRelinquishment | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(PUSH_PENDING_RELINQUISH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingPushRelinquishment> | null;
+    if (
+      !parsed ||
+      typeof parsed.endpoint !== 'string' ||
+      !parsed.endpoint.trim().startsWith('https://')
+    ) {
+      window.localStorage.removeItem(PUSH_PENDING_RELINQUISH_STORAGE_KEY);
+      return null;
+    }
+    return {
+      endpoint: parsed.endpoint.trim(),
+      failedAt: typeof parsed.failedAt === 'string' ? parsed.failedAt : new Date().toISOString(),
+      attempts: Math.max(1, Math.floor(Number(parsed.attempts) || 1)),
+      lastError: typeof parsed.lastError === 'string' ? parsed.lastError.slice(0, 240) : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function savePendingPushRelinquishment(params: {
+  endpoint: string;
+  lastError?: string;
+}): PendingPushRelinquishment | null {
+  if (typeof window === 'undefined') return null;
+  const endpoint = params.endpoint.trim();
+  if (!endpoint.startsWith('https://')) return null;
+
+  const existing = getPendingPushRelinquishment();
+  const attempts =
+    existing && existing.endpoint === endpoint ? existing.attempts + 1 : 1;
+  const record: PendingPushRelinquishment = {
+    endpoint,
+    failedAt: new Date().toISOString(),
+    attempts,
+    lastError: params.lastError ? params.lastError.slice(0, 240) : undefined,
+  };
+  try {
+    window.localStorage.setItem(PUSH_PENDING_RELINQUISH_STORAGE_KEY, JSON.stringify(record));
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingPushRelinquishment(onlyIfEndpoint?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (onlyIfEndpoint) {
+      const existing = getPendingPushRelinquishment();
+      if (existing && existing.endpoint !== onlyIfEndpoint.trim()) return;
+    }
+    window.localStorage.removeItem(PUSH_PENDING_RELINQUISH_STORAGE_KEY);
   } catch {
     // Ignore storage removal errors
   }
@@ -243,23 +319,105 @@ export async function relinquishForeignBrowserPushEndpoint(params: {
   }
 }
 
+/**
+ * N5: Safely and idempotently retries server-side relinquishment for a previously failed
+ * account-switch browser push endpoint. Strictly limited to that exact stored endpoint;
+ * never auto-subscribes the newly signed-in account.
+ */
+export async function retryPendingPushRelinquishment(params: {
+  accessToken: string;
+}): Promise<{
+  ok: boolean;
+  pending: boolean;
+  relinquished: boolean;
+  endpoint?: string;
+  error?: string;
+}> {
+  const pending = getPendingPushRelinquishment();
+  if (!pending) {
+    return { ok: true, pending: false, relinquished: false };
+  }
+
+  const relRes = await relinquishForeignBrowserPushEndpoint({
+    accessToken: params.accessToken,
+    endpoint: pending.endpoint,
+  });
+
+  if (!relRes.ok) {
+    savePendingPushRelinquishment({
+      endpoint: pending.endpoint,
+      lastError: relRes.error,
+    });
+    return {
+      ok: false,
+      pending: true,
+      relinquished: false,
+      endpoint: pending.endpoint,
+      error: relRes.error || 'Could not complete server push cleanup for the previous account.',
+    };
+  }
+
+  clearPendingPushRelinquishment(pending.endpoint);
+
+  // Defensively ensure the browser is also locally unsubscribed if it still holds the old endpoint.
+  const current = await getCurrentBrowserPushSubscription();
+  if (current && current.endpoint === pending.endpoint) {
+    const unsubOk = await current.unsubscribe().catch(() => false);
+    if (unsubOk) {
+      clearStoredPushOwnerUserId();
+    }
+  }
+
+  return {
+    ok: true,
+    pending: false,
+    relinquished: relRes.relinquished,
+    endpoint: pending.endpoint,
+  };
+}
+
 export async function cleanupPushOnAccountSwitch(params: {
   accessToken?: string | null;
 }): Promise<{
   ok: boolean;
   unsubscribed: boolean;
   relinquished: boolean;
+  pendingRetry: boolean;
   error?: string;
 }> {
   const current = await getCurrentBrowserPushSubscription();
   if (!current) {
-    clearStoredPushOwnerUserId();
-    return { ok: true, unsubscribed: false, relinquished: false };
+    const existingPending = getPendingPushRelinquishment();
+    if (existingPending && params.accessToken) {
+      const retryRes = await retryPendingPushRelinquishment({ accessToken: params.accessToken });
+      if (retryRes.ok) {
+        clearStoredPushOwnerUserId();
+      }
+      return {
+        ok: retryRes.ok,
+        unsubscribed: false,
+        relinquished: retryRes.relinquished,
+        pendingRetry: retryRes.pending,
+        error: retryRes.error,
+      };
+    }
+    if (!existingPending) {
+      clearStoredPushOwnerUserId();
+      return { ok: true, unsubscribed: false, relinquished: false, pendingRetry: false };
+    }
+    return {
+      ok: false,
+      unsubscribed: false,
+      relinquished: false,
+      pendingRetry: true,
+      error: existingPending.lastError || 'Server push cleanup for the previous account is still pending.',
+    };
   }
 
-  let serverOk = true;
+  let serverOk = false;
   let relinquished = false;
   let serverError: string | undefined;
+  let pendingRetry = false;
 
   if (params.accessToken && current.endpoint) {
     const relRes = await relinquishForeignBrowserPushEndpoint({
@@ -269,6 +427,23 @@ export async function cleanupPushOnAccountSwitch(params: {
     serverOk = relRes.ok;
     relinquished = relRes.relinquished;
     serverError = relRes.error;
+    if (relRes.ok) {
+      clearPendingPushRelinquishment(current.endpoint);
+    } else {
+      // N5: Persist the old endpoint BEFORE local unsubscribe so retries can complete server cleanup.
+      savePendingPushRelinquishment({
+        endpoint: current.endpoint,
+        lastError: relRes.error,
+      });
+      pendingRetry = true;
+    }
+  } else if (current.endpoint) {
+    serverError = 'Server push cleanup is pending an authenticated session.';
+    savePendingPushRelinquishment({
+      endpoint: current.endpoint,
+      lastError: serverError,
+    });
+    pendingRetry = true;
   }
 
   let unsubscribed = false;
@@ -293,6 +468,7 @@ export async function cleanupPushOnAccountSwitch(params: {
     ok,
     unsubscribed,
     relinquished,
+    pendingRetry,
     error: serverError || unsubError,
   };
 }
@@ -470,6 +646,153 @@ function shouldUnsubscribeLocally(
   return true;
 }
 
+/**
+ * N6: Queries the server for the authoritative remaining active push scopes for a browser endpoint
+ * belonging to the authenticated caller.
+ */
+export async function fetchRemainingActiveScopesForEndpoint(params: {
+  accessToken: string;
+  endpoint: string;
+}): Promise<{
+  ok: boolean;
+  remainingActiveScopes: PushRoleScope[] | null;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(
+      `/api/push/endpoint-scopes?endpoint=${encodeURIComponent(params.endpoint)}`,
+      {
+        headers: { Authorization: `Bearer ${params.accessToken}` },
+        cache: 'no-store',
+      },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        remainingActiveScopes: null,
+        error: data?.error || 'Could not verify remaining active notification scopes.',
+      };
+    }
+    const parsed = parseRemainingActiveScopes(data);
+    return {
+      ok: Array.isArray(parsed),
+      remainingActiveScopes: Array.isArray(parsed) ? parsed : null,
+    };
+  } catch {
+    return {
+      ok: false,
+      remainingActiveScopes: null,
+      error: 'Network error verifying remaining notification scopes.',
+    };
+  }
+}
+
+interface EndpointDisableCoordinator {
+  pendingCount: number;
+  hadConcurrentOverlap: boolean;
+  queue: Promise<void>;
+}
+
+const endpointDisableCoordinators = new Map<string, EndpointDisableCoordinator>();
+
+/**
+ * N6: Serializes disable operations per browser push endpoint and detects concurrent
+ * customer + admin disable overlap so local unsubscribe decisions never race on stale
+ * server scope snapshots.
+ */
+async function withEndpointDisableLock<T>(
+  endpoint: string | null | undefined,
+  task: (ctx: { hadConcurrentOverlap: () => boolean; isLastInBatch: () => boolean }) => Promise<T>,
+): Promise<T> {
+  const key = endpoint?.trim();
+  if (!key) {
+    return task({
+      hadConcurrentOverlap: () => false,
+      isLastInBatch: () => true,
+    });
+  }
+
+  let coord = endpointDisableCoordinators.get(key);
+  if (!coord) {
+    coord = { pendingCount: 0, hadConcurrentOverlap: false, queue: Promise.resolve() };
+    endpointDisableCoordinators.set(key, coord);
+  }
+  coord.pendingCount += 1;
+  if (coord.pendingCount > 1) {
+    coord.hadConcurrentOverlap = true;
+  }
+
+  const prevQueue = coord.queue;
+  let releaseQueue!: () => void;
+  coord.queue = new Promise<void>((resolve) => {
+    releaseQueue = resolve;
+  });
+
+  await prevQueue;
+  try {
+    return await task({
+      hadConcurrentOverlap: () => Boolean(coord?.hadConcurrentOverlap),
+      isLastInBatch: () => (coord?.pendingCount ?? 1) <= 1,
+    });
+  } finally {
+    coord.pendingCount -= 1;
+    if (coord.pendingCount <= 0) {
+      endpointDisableCoordinators.delete(key);
+    }
+    releaseQueue();
+  }
+}
+
+async function reconcileLocalUnsubscribeAfterDisable(params: {
+  accessToken: string;
+  endpoint: string | null | undefined;
+  initialRemainingScopes: PushRoleScope[] | null | undefined;
+  hadConcurrentOverlap: boolean;
+  isLastInBatch: boolean;
+  skipLocalUnsubscribe?: boolean;
+  currentSub?: PushSubscription | null;
+}): Promise<{
+  localUnsubscribed: boolean;
+  remainingActiveScopes: PushRoleScope[] | null | undefined;
+}> {
+  let effectiveRemaining = params.initialRemainingScopes;
+  const targetEndpoint = params.endpoint?.trim() || null;
+
+  if (params.skipLocalUnsubscribe || !targetEndpoint) {
+    return { localUnsubscribed: false, remainingActiveScopes: effectiveRemaining };
+  }
+
+  // N6: If concurrent disables overlapped on this endpoint and the last operation still saw
+  // non-empty remaining scopes (e.g. due to interleaved server reads/replicas), perform an
+  // authoritative post-quiesce scope check before leaving a stale local subscription behind.
+  if (
+    params.hadConcurrentOverlap &&
+    params.isLastInBatch &&
+    !shouldUnsubscribeLocally(effectiveRemaining, false)
+  ) {
+    const recheck = await fetchRemainingActiveScopesForEndpoint({
+      accessToken: params.accessToken,
+      endpoint: targetEndpoint,
+    });
+    effectiveRemaining = recheck.ok ? recheck.remainingActiveScopes : null;
+  }
+
+  let localUnsubscribed = false;
+  if (shouldUnsubscribeLocally(effectiveRemaining, false)) {
+    const subToClear =
+      (await getCurrentBrowserPushSubscription()) ?? params.currentSub ?? null;
+    if (subToClear && subToClear.endpoint === targetEndpoint) {
+      localUnsubscribed = await subToClear.unsubscribe().catch(() => false);
+      if (localUnsubscribed) {
+        clearStoredPushOwnerUserId();
+      }
+    }
+  }
+
+  return { localUnsubscribed, remainingActiveScopes: effectiveRemaining };
+}
+
 export async function removePushSubscriptionById(params: {
   accessToken: string;
   roleScope: PushRoleScope;
@@ -482,37 +805,51 @@ export async function removePushSubscriptionById(params: {
   error?: string;
 }> {
   try {
-    // D4: Delete on server FIRST so server returns authoritative remainingActiveScopes for this endpoint.
-    const res = await fetch(
-      `${getPushApiBase(params.roleScope)}/${encodeURIComponent(params.subscriptionId)}`,
-      {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${params.accessToken}` },
-      },
-    );
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return { ok: false, localUnsubscribed: false, error: data?.error || 'Could not remove this device.' };
-    }
+    const initialCurrent = await getCurrentBrowserPushSubscription();
+    const lockEndpoint =
+      params.endpointToUnsubscribeLocally?.trim() || initialCurrent?.endpoint || null;
 
-    const remainingActiveScopes = parseRemainingActiveScopes(data);
-    const deletedEndpoint =
-      typeof data?.deletedEndpoint === 'string' && data.deletedEndpoint.trim()
-        ? data.deletedEndpoint.trim()
-        : params.endpointToUnsubscribeLocally || null;
-
-    let localUnsubscribed = false;
-    if (deletedEndpoint && shouldUnsubscribeLocally(remainingActiveScopes, false)) {
-      const current = await getCurrentBrowserPushSubscription();
-      if (current && current.endpoint === deletedEndpoint) {
-        localUnsubscribed = await current.unsubscribe().catch(() => false);
-        if (localUnsubscribed) {
-          clearStoredPushOwnerUserId();
-        }
+    return await withEndpointDisableLock(lockEndpoint, async (lockCtx) => {
+      // D4 + N6: Delete on server FIRST (serialized per endpoint) so server returns
+      // authoritative remainingActiveScopes for this endpoint.
+      const res = await fetch(
+        `${getPushApiBase(params.roleScope)}/${encodeURIComponent(params.subscriptionId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${params.accessToken}` },
+        },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          localUnsubscribed: false,
+          error: data?.error || 'Could not remove this device.',
+        };
       }
-    }
 
-    return { ok: true, localUnsubscribed, remainingActiveScopes };
+      const initialRemainingScopes = parseRemainingActiveScopes(data);
+      const deletedEndpoint =
+        typeof data?.deletedEndpoint === 'string' && data.deletedEndpoint.trim()
+          ? data.deletedEndpoint.trim()
+          : params.endpointToUnsubscribeLocally || null;
+
+      const reconciled = await reconcileLocalUnsubscribeAfterDisable({
+        accessToken: params.accessToken,
+        endpoint: deletedEndpoint,
+        initialRemainingScopes,
+        hadConcurrentOverlap: lockCtx.hadConcurrentOverlap(),
+        isLastInBatch: lockCtx.isLastInBatch(),
+        skipLocalUnsubscribe: false,
+        currentSub: initialCurrent,
+      });
+
+      return {
+        ok: true,
+        localUnsubscribed: reconciled.localUnsubscribed,
+        remainingActiveScopes: reconciled.remainingActiveScopes,
+      };
+    });
   } catch {
     return { ok: false, localUnsubscribed: false, error: 'Network error while removing device.' };
   }
@@ -536,35 +873,53 @@ export async function disablePushOnCurrentDevice(params: {
       return { ok: true, localUnsubscribed: false, remainingActiveScopes: [] };
     }
 
-    // D4: Remove scope on server FIRST and only unsubscribe browser locally if NO active scope remains.
-    const res = await fetch(
-      `${getPushApiBase(params.roleScope)}?endpoint=${encodeURIComponent(endpoint)}`,
-      {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${params.accessToken}` },
-      },
-    );
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        ok: false,
-        localUnsubscribed: false,
-        error: data?.error || 'Could not disable notifications on this device.',
-      };
-    }
-
-    const remainingActiveScopes = parseRemainingActiveScopes(data);
-    let localUnsubscribed = false;
-    if (shouldUnsubscribeLocally(remainingActiveScopes, params.skipLocalUnsubscribe)) {
-      if (current && current.endpoint === endpoint) {
-        localUnsubscribed = await current.unsubscribe().catch(() => false);
-        if (localUnsubscribed) {
-          clearStoredPushOwnerUserId();
-        }
+    const runDisable = async (lockCtx: {
+      hadConcurrentOverlap: () => boolean;
+      isLastInBatch: () => boolean;
+    }) => {
+      // D4 + N6: Remove scope on server FIRST and only unsubscribe browser locally if NO active scope remains.
+      const res = await fetch(
+        `${getPushApiBase(params.roleScope)}?endpoint=${encodeURIComponent(endpoint)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${params.accessToken}` },
+        },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          localUnsubscribed: false,
+          error: data?.error || 'Could not disable notifications on this device.',
+        };
       }
+
+      const initialRemainingScopes = parseRemainingActiveScopes(data);
+      const reconciled = await reconcileLocalUnsubscribeAfterDisable({
+        accessToken: params.accessToken,
+        endpoint,
+        initialRemainingScopes,
+        hadConcurrentOverlap: lockCtx.hadConcurrentOverlap(),
+        isLastInBatch: lockCtx.isLastInBatch(),
+        skipLocalUnsubscribe: params.skipLocalUnsubscribe,
+        currentSub: current,
+      });
+
+      return {
+        ok: true,
+        localUnsubscribed: reconciled.localUnsubscribed,
+        remainingActiveScopes: reconciled.remainingActiveScopes,
+      };
+    };
+
+    if (params.skipLocalUnsubscribe) {
+      return await runDisable({
+        hadConcurrentOverlap: () => false,
+        isLastInBatch: () => true,
+      });
     }
 
-    return { ok: true, localUnsubscribed, remainingActiveScopes };
+    return await withEndpointDisableLock(endpoint, runDisable);
   } catch {
     return { ok: false, localUnsubscribed: false, error: 'Network error disabling push notifications.' };
   }
@@ -581,35 +936,43 @@ export async function disableAllPushDevices(params: {
 }> {
   try {
     const current = await getCurrentBrowserPushSubscription();
-    const checkParam = current?.endpoint
-      ? `?checkEndpoint=${encodeURIComponent(current.endpoint)}`
-      : '';
+    const endpoint = current?.endpoint || null;
 
-    // D4: Delete all devices in this scope on server FIRST, passing checkEndpoint so the server
-    // authoritatively confirms whether the other scope (customer/admin) still needs this browser endpoint.
-    const res = await fetch(`${getPushApiBase(params.roleScope)}${checkParam}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${params.accessToken}` },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        ok: false,
-        localUnsubscribed: false,
-        error: data?.error || 'Could not disable push notifications.',
-      };
-    }
+    return await withEndpointDisableLock(endpoint, async (lockCtx) => {
+      const checkParam = endpoint ? `?checkEndpoint=${encodeURIComponent(endpoint)}` : '';
 
-    const remainingActiveScopes = parseRemainingActiveScopes(data);
-    let localUnsubscribed = false;
-    if (current && shouldUnsubscribeLocally(remainingActiveScopes, false)) {
-      localUnsubscribed = await current.unsubscribe().catch(() => false);
-      if (localUnsubscribed) {
-        clearStoredPushOwnerUserId();
+      // D4 + N6: Delete all devices in this scope on server FIRST, passing checkEndpoint so the server
+      // authoritatively confirms whether the other scope (customer/admin) still needs this browser endpoint.
+      const res = await fetch(`${getPushApiBase(params.roleScope)}${checkParam}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${params.accessToken}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          localUnsubscribed: false,
+          error: data?.error || 'Could not disable push notifications.',
+        };
       }
-    }
 
-    return { ok: true, localUnsubscribed, remainingActiveScopes };
+      const initialRemainingScopes = parseRemainingActiveScopes(data);
+      const reconciled = await reconcileLocalUnsubscribeAfterDisable({
+        accessToken: params.accessToken,
+        endpoint,
+        initialRemainingScopes,
+        hadConcurrentOverlap: lockCtx.hadConcurrentOverlap(),
+        isLastInBatch: lockCtx.isLastInBatch(),
+        skipLocalUnsubscribe: false,
+        currentSub: current,
+      });
+
+      return {
+        ok: true,
+        localUnsubscribed: reconciled.localUnsubscribed,
+        remainingActiveScopes: reconciled.remainingActiveScopes,
+      };
+    });
   } catch {
     return {
       ok: false,

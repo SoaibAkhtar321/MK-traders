@@ -1997,6 +1997,52 @@ export async function handlePushRoutes(
     });
   }
 
+  // 1c. N6: Authoritative post-disable scope check for a browser endpoint belonging to the
+  // authenticated caller. Allows the client to safely reconcile concurrent customer + admin
+  // disables without leaving a stale local PushSubscription or prematurely unsubscribing
+  // while another scope remains active.
+  if (pathname === '/api/push/endpoint-scopes' && request.method === 'GET') {
+    const auth = await requireCustomer(request, env);
+    if (!auth.authorized) return auth.response;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'push_endpoint_scopes',
+      limit: 60,
+      windowSeconds: 300,
+      identifier: auth.user.id,
+      identifierLimit: 60,
+    });
+    if (rateLimited) return rateLimited;
+
+    const url = new URL(request.url);
+    const rawEndpoint = url.searchParams.get('endpoint')?.trim() || '';
+    if (!rawEndpoint || !isValidPushEndpointUrl(rawEndpoint)) {
+      return jsonError(
+        'A valid browser push subscription endpoint is required.',
+        400,
+        'INVALID_PUSH_ENDPOINT',
+      );
+    }
+
+    const remainingLookup = await listActiveScopesForUserEndpoint(
+      env,
+      auth.user.id,
+      rawEndpoint,
+    );
+    if (!remainingLookup.ok) {
+      return jsonError(
+        'Could not verify remaining active push scopes for this browser.',
+        503,
+        'PUSH_SCOPE_CHECK_FAILED',
+      );
+    }
+
+    return jsonResponse({
+      ok: true,
+      remainingActiveScopes: remainingLookup.scopes,
+    });
+  }
+
   // 2. Customer Push Subscriptions (`requireCustomer`)
   if (pathname === '/api/customer/push/subscriptions' && request.method === 'GET') {
     const auth = await requireCustomer(request, env);

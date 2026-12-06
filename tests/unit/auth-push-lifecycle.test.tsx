@@ -45,6 +45,12 @@ vi.mock('../../src/services/pushNotifications', () => ({
   relinquishForeignBrowserPushEndpoint: (...args: unknown[]) =>
     mocks.relinquishForeignBrowserPushEndpoint(...args),
   cleanupPushOnAccountSwitch: (...args: unknown[]) => mocks.cleanupPushOnAccountSwitch(...args),
+  getPendingPushRelinquishment: () => null,
+  retryPendingPushRelinquishment: async () => ({
+    ok: true,
+    pending: false,
+    relinquished: false,
+  }),
   getStoredPushOwnerUserId: () => mocks.storedOwnerId,
   setStoredPushOwnerUserId: (id: string | null | undefined) => {
     mocks.storedOwnerId = id ? id.trim() : null;

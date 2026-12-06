@@ -9,8 +9,10 @@ import {
   clearStoredPushOwnerUserId,
   disablePushOnCurrentDevice,
   getCurrentBrowserPushSubscription,
+  getPendingPushRelinquishment,
   getStoredPushOwnerUserId,
   relinquishForeignBrowserPushEndpoint,
+  retryPendingPushRelinquishment,
   setStoredPushOwnerUserId,
 } from '../services/pushNotifications';
 
@@ -22,18 +24,44 @@ interface AuthContextValue {
   profile: AuthUserProfile | null;
   role: UserRole;
   accessToken: string | null;
+  pushCleanupError: string | null;
+  retryPushCleanup: () => Promise<boolean>;
   refreshAuth: () => Promise<void>;
   signOut: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
+function isOAuthCallbackInProgress(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const pathname = window.location.pathname || '';
+    if (pathname.startsWith('/auth/callback')) return true;
+    const search = window.location.search || '';
+    if (search && new URLSearchParams(search).has('code')) return true;
+    const hash = window.location.hash || '';
+    if (hash.includes('access_token=') || hash.includes('refresh_token=')) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<AuthUserProfile | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(isSupabaseClientConfigured);
+  const [pushCleanupError, setPushCleanupError] = useState<string | null>(() => {
+    const pending = getPendingPushRelinquishment();
+    return pending
+      ? pending.lastError ||
+          'Previous account push notification cleanup did not complete on the server. Retry cleanup to ensure notifications from the prior account are detached.'
+      : null;
+  });
   const activeUserIdRef = useRef<string | null>(null);
   const activeRoleRef = useRef<UserRole>('guest');
+  const hasConfirmedAuthenticatedUserRef = useRef<boolean>(false);
+  const authTransitionSeqRef = useRef<number>(0);
   const pushSyncChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const enqueuePushSync = useCallback((task: () => Promise<void>): Promise<void> => {
@@ -80,15 +108,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
-        // D3: Detect account switch both in-memory AND across hard reloads / OAuth callbacks.
+        // D3 + N5: Detect account switch both in-memory AND across hard reloads / OAuth callbacks.
         if (priorOwnerId && priorOwnerId !== nextUserId) {
           const cleanupRes = await cleanupPushOnAccountSwitch({ accessToken });
           if (!cleanupRes.ok) {
-            console.error('[push] Account-switch push cleanup completed with errors:', cleanupRes.error);
+            const msg =
+              cleanupRes.error ||
+              'Could not complete server push cleanup for the previous account. Retry cleanup to ensure the prior account is detached.';
+            console.error('[push] Account-switch push cleanup completed with errors:', msg);
+            setPushCleanupError(msg);
+          } else {
+            setPushCleanupError(null);
           }
           activeRoleRef.current = 'guest';
           activeUserIdRef.current = nextUserId;
           return;
+        }
+
+        // N5: Automatically retry any previously failed account-switch server relinquishment
+        // once an authenticated session is available, without auto-subscribing the new account.
+        if (accessToken && getPendingPushRelinquishment()) {
+          const retryRes = await retryPendingPushRelinquishment({ accessToken });
+          if (retryRes.ok) {
+            setPushCleanupError(null);
+          } else if (retryRes.pending) {
+            setPushCleanupError(
+              retryRes.error ||
+                'Previous account push notification cleanup is still pending. Please retry cleanup.',
+            );
+          }
         }
 
         // Same-account reload OR first load on a browser with an existing PushSubscription:
@@ -123,6 +171,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     },
     [clearLocalBrowserPushSubscription, enqueuePushSync],
   );
+
+  const retryPushCleanup = useCallback(async (): Promise<boolean> => {
+    const token = session?.access_token || null;
+    if (!token) {
+      setPushCleanupError('Sign in to retry server push cleanup for the previous account.');
+      return false;
+    }
+
+    let succeeded = false;
+    await enqueuePushSync(async () => {
+      const retryRes = await retryPendingPushRelinquishment({ accessToken: token });
+      if (retryRes.ok) {
+        setPushCleanupError(null);
+        succeeded = true;
+      } else {
+        setPushCleanupError(
+          retryRes.error ||
+            'Could not complete server push cleanup for the previous account. Please try again.',
+        );
+        succeeded = false;
+      }
+    });
+    return succeeded;
+  }, [enqueuePushSync, session]);
 
   const syncProfileWithRoleTransition = useCallback(
     async (user: NonNullable<Session['user']>, accessToken?: string | null) => {
@@ -160,21 +232,35 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    const loadSeq = ++authTransitionSeqRef.current;
     setIsLoading(true);
     try {
       const { session: activeSession, user } = await authService.getSession();
+      // N4: Ignore stale getSession() completion if a newer authoritative auth state change arrived.
+      if (authTransitionSeqRef.current !== loadSeq) {
+        return;
+      }
+
       setSession(activeSession);
       if (user) {
-        await reconcilePushIdentity(user.id, activeSession?.access_token);
+        hasConfirmedAuthenticatedUserRef.current = true;
+        await reconcilePushIdentity(user.id, activeSession?.access_token, false);
+        if (authTransitionSeqRef.current !== loadSeq) return;
         await syncProfileWithRoleTransition(user, activeSession?.access_token);
+      } else if (isOAuthCallbackInProgress()) {
+        // N4: Do not destroy browser push subscriptions while an OAuth code/token callback is still exchanging.
+        setProfile(null);
       } else {
-        // F8 + D3: No active authenticated session (including after session expiry while tab was closed)
+        // F8 + D3 + N4: Confirmed unauthenticated initial session (e.g. session expired while tab was closed)
         // — clear any orphaned browser PushSubscription so prior account notifications cannot persist.
+        hasConfirmedAuthenticatedUserRef.current = false;
         await reconcilePushIdentity(null, null, true);
         setProfile(null);
       }
     } finally {
-      setIsLoading(false);
+      if (authTransitionSeqRef.current === loadSeq) {
+        setIsLoading(false);
+      }
     }
   }, [reconcilePushIdentity, syncProfileWithRoleTransition]);
 
@@ -184,25 +270,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!supabase) return;
     const { data: listener } = supabase.auth.onAuthStateChange((event, nextSession) => {
       const nextUserId = nextSession?.user?.id || null;
-      const isSignedOutOrExpired =
-        event === 'SIGNED_OUT' || !nextUserId;
 
-      setSession(nextSession);
+      if (nextUserId) {
+        authTransitionSeqRef.current += 1;
+        hasConfirmedAuthenticatedUserRef.current = true;
+        setSession(nextSession);
 
-      void reconcilePushIdentity(
-        nextUserId,
-        nextSession?.access_token,
-        isSignedOutOrExpired,
-      ).then(() => {
-        if (nextSession?.user) {
-          return syncProfileWithRoleTransition(nextSession.user, nextSession.access_token).catch(() => {
-            activeRoleRef.current = 'guest';
-            setProfile(null);
-          });
-        }
+        void reconcilePushIdentity(
+          nextUserId,
+          nextSession?.access_token,
+          false,
+        ).then(() => {
+          if (nextSession?.user) {
+            return syncProfileWithRoleTransition(nextSession.user, nextSession.access_token).catch(() => {
+              activeRoleRef.current = 'guest';
+              setProfile(null);
+            });
+          }
+          return undefined;
+        });
+        setIsLoading(false);
+        return;
+      }
+
+      // N4: Distinguish confirmed sign-out / confirmed session expiry from transient null sessions
+      // (such as INITIAL_SESSION(null) before storage hydration or OAuth exchange).
+      const isConfirmedSignOutOrExpiry =
+        event === 'SIGNED_OUT' ||
+        (event === 'TOKEN_REFRESHED' && hasConfirmedAuthenticatedUserRef.current);
+
+      if (!isConfirmedSignOutOrExpiry) {
+        // Transient null event: never destroy the browser PushSubscription or owner marker.
+        // Authoritative loadSessionProfile() or a subsequent auth event will settle state cleanly.
+        return;
+      }
+
+      authTransitionSeqRef.current += 1;
+      hasConfirmedAuthenticatedUserRef.current = false;
+      setSession(null);
+
+      void reconcilePushIdentity(null, null, true).then(() => {
         activeRoleRef.current = 'guest';
         setProfile(null);
-        return undefined;
       });
       setIsLoading(false);
     });
@@ -213,6 +322,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [loadSessionProfile, reconcilePushIdentity, syncProfileWithRoleTransition]);
 
   const signOut = useCallback(async () => {
+    authTransitionSeqRef.current += 1;
+    hasConfirmedAuthenticatedUserRef.current = false;
+
     await enqueuePushSync(async () => {
       const token = session?.access_token || null;
       const currentSub = await getCurrentBrowserPushSubscription().catch(() => null);
@@ -260,10 +372,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       profile,
       role: profile?.role || 'guest',
       accessToken: session?.access_token || null,
+      pushCleanupError,
+      retryPushCleanup,
       refreshAuth: loadSessionProfile,
       signOut,
     }),
-    [isLoading, session, profile, loadSessionProfile, signOut],
+    [isLoading, session, profile, pushCleanupError, retryPushCleanup, loadSessionProfile, signOut],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

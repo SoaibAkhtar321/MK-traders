@@ -18,19 +18,20 @@ async function restCall(path: string, init?: RequestInit) {
   });
 }
 
-describe('SQL migration chain static integrity (0001-0020)', () => {
-  it('maintains sequential forward-only migrations 0001..0020 with durable 0017-0020 tables, RPCs, and service_role grants', () => {
+describe('SQL migration chain static integrity (0001-0021)', () => {
+  it('maintains sequential forward-only migrations 0001..0021 with durable 0017-0021 tables, RPCs, and service_role grants', () => {
     const migrationsDir = join(process.cwd(), 'supabase', 'migrations');
     expect(existsSync(migrationsDir)).toBe(true);
     const files = readdirSync(migrationsDir)
       .filter((f) => f.endsWith('.sql'))
       .sort();
-    expect(files.length).toBeGreaterThanOrEqual(20);
+    expect(files.length).toBeGreaterThanOrEqual(21);
     expect(files.some((f) => f.startsWith('0016_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0017_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0018_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0019_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0020_'))).toBe(true);
+    expect(files.some((f) => f.startsWith('0021_'))).toBe(true);
 
     const sql17 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0017_'))!), 'utf8');
     expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.reserve_order_refund_atomic');
@@ -75,6 +76,21 @@ describe('SQL migration chain static integrity (0001-0020)', () => {
     expect(sql20).toContain('CREATE OR REPLACE FUNCTION public.relinquish_push_endpoint_atomic');
     expect(sql20).toContain('REVOKE ALL ON FUNCTION public.relinquish_push_endpoint_atomic');
     expect(sql20).toContain('GRANT EXECUTE ON FUNCTION public.relinquish_push_endpoint_atomic');
+
+    const sql21 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0021_'))!), 'utf8');
+    // N1: Explicitly qualified table aliases in claim_due_push_outbox (no #variable_conflict shortcut)
+    expect(sql21).toContain('CREATE OR REPLACE FUNCTION public.claim_due_push_outbox');
+    expect(sql21).toContain('UPDATE public.push_notification_outbox AS o');
+    expect(sql21).toContain('AND o.attempt_count >= o.max_attempts');
+    expect(sql21).toContain('AND o.attempt_count < o.max_attempts');
+    expect(sql21).not.toMatch(/^\s*#variable_conflict\b/m);
+    expect(sql21).toContain('REVOKE ALL ON FUNCTION public.claim_due_push_outbox(integer)');
+    expect(sql21).toContain('GRANT EXECUTE ON FUNCTION public.claim_due_push_outbox(integer)');
+    // N2: Distinct handling of positive-subunit refunds converting to 0.00 INR
+    expect(sql21).toContain('CREATE OR REPLACE FUNCTION public.record_webhook_refund_atomic');
+    expect(sql21).toContain('POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED');
+    expect(sql21).toContain('REVOKE ALL ON FUNCTION public.record_webhook_refund_atomic');
+    expect(sql21).toContain('GRANT EXECUTE ON FUNCTION public.record_webhook_refund_atomic');
   });
 });
 
