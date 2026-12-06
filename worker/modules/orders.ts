@@ -3099,7 +3099,9 @@ export async function handleOrderRoutes(
 
     let events = runtimeState.orderEvents.filter((e) => e.orderNumber === orderNumber);
     let notes = runtimeState.orderNotes.filter((n) => n.orderNumber === orderNumber);
-    let refunds = runtimeState.orderRefunds.filter((r) => r.orderNumber === orderNumber);
+    let refunds = runtimeState.orderRefunds.filter(
+      (r) => r.orderNumber === orderNumber && r.status !== 'merged',
+    );
     let disputes = runtimeState.paymentDisputes.filter((d) => d.orderNumber === orderNumber);
     const payments = await listPaymentsForOrder(
       env,
@@ -3507,59 +3509,125 @@ export async function handleOrderRoutes(
         return jsonError(inspected.safeMessage, 503, 'REFUND_HISTORY_UNAVAILABLE');
       }
       const rows = (await refListRes.json()) as Record<string, unknown>[];
-      existingRefundRows = rows.map((r) => ({
-        id: String(r.id),
-        orderNumber: String(r.order_number || orderNumber),
-        provider: String(r.provider || ''),
-        gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
-        amountINR: Number(r.amount_inr) || 0,
-        refundCurrency: r.refund_currency ? String(r.refund_currency).toUpperCase() : orderCurrency,
-        refundAmountSubunits:
-          typeof r.refund_amount_subunits === 'number'
-            ? r.refund_amount_subunits
-            : Math.round((Number(r.amount_inr) || 0) * 100),
-        idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
-        reason: String(r.reason || ''),
-        status: (r.status as OrderRefundRecord['status']) || 'processed',
-        errorMessage: r.error_message ? String(r.error_message) : null,
-        actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
-        createdAt: String(r.created_at || ''),
-      }));
+      existingRefundRows = rows
+        .filter((r) => String(r.status || '') !== 'merged')
+        .map((r) => ({
+          id: String(r.id),
+          orderNumber: String(r.order_number || orderNumber),
+          provider: String(r.provider || ''),
+          gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
+          amountINR: Number(r.amount_inr) || 0,
+          refundCurrency: r.refund_currency ? String(r.refund_currency).toUpperCase() : orderCurrency,
+          refundAmountSubunits:
+            typeof r.refund_amount_subunits === 'number'
+              ? r.refund_amount_subunits
+              : Math.round((Number(r.amount_inr) || 0) * 100),
+          idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
+          reason: String(r.reason || ''),
+          status: (r.status as OrderRefundRecord['status']) || 'processed',
+          errorMessage: r.error_message ? String(r.error_message) : null,
+          actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+          createdAt: String(r.created_at || ''),
+        }));
     } else {
-      existingRefundRows = runtimeState.orderRefunds.filter((r) => r.orderNumber === orderNumber);
+      existingRefundRows = runtimeState.orderRefunds.filter(
+        (r) => r.orderNumber === orderNumber && r.status !== 'merged',
+      );
     }
 
-    const sumReservedSubunits = existingRefundRows
-      .filter(
-        (r) =>
-          (r.status === 'processed' || r.status === 'pending' || r.status === 'unknown') &&
-          String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
-      )
-      .reduce(
-        (sum, r) => sum + (Number(r.refundAmountSubunits) || Math.round((Number(r.amountINR) || 0) * 100)),
-        0,
-      );
+    const activeGatewayPairs = new Set(
+      existingRefundRows
+        .filter((r) => r.gatewayRefundId)
+        .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`),
+    );
+
+    let extraPrProcessedSubunits = 0;
+    let extraPrInflightSubunits = 0;
+    if (isSupabaseConfigured(env)) {
+      try {
+        const prRes = await supabaseAdminFetch(
+          env,
+          `provider_refund_ledger?order_number=eq.${encodeURIComponent(orderNumber)}&status=in.(processed,pending,unknown)&select=provider,gateway_refund_id,currency,minor_units,status`,
+          { method: 'GET' },
+        );
+        if (prRes && prRes.ok) {
+          const prRows = (await prRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          if (Array.isArray(prRows)) {
+            for (const pr of prRows) {
+              const prCur = String(pr.currency || orderCurrency).toUpperCase();
+              const pairKey = `${String(pr.provider || '').toLowerCase()}:${String(pr.gateway_refund_id || '')}`;
+              if (prCur !== orderCurrency || activeGatewayPairs.has(pairKey)) continue;
+              const units = Number(pr.minor_units) || 0;
+              if (String(pr.status || '') === 'processed') {
+                extraPrProcessedSubunits += units;
+              } else {
+                extraPrInflightSubunits += units;
+              }
+            }
+          }
+        }
+      } catch {
+        // Optional best-effort read if mock doesn't expose provider_refund_ledger; DB RPC still enforces atomically
+      }
+    } else {
+      for (const pr of runtimeState.providerRefundLedger) {
+        if (pr.orderNumber !== orderNumber) continue;
+        if (String(pr.currency || orderCurrency).toUpperCase() !== orderCurrency) continue;
+        const pairKey = `${pr.provider.toLowerCase()}:${pr.gatewayRefundId}`;
+        if (activeGatewayPairs.has(pairKey)) continue;
+        if (pr.status === 'processed') {
+          extraPrProcessedSubunits += Number(pr.minorUnits) || 0;
+        } else if (pr.status === 'pending' || pr.status === 'unknown') {
+          extraPrInflightSubunits += Number(pr.minorUnits) || 0;
+        }
+      }
+    }
+
+    const sumProcessedSubunits =
+      existingRefundRows
+        .filter(
+          (r) =>
+            r.status === 'processed' &&
+            String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
+        )
+        .reduce(
+          (sum, r) => sum + (Number(r.refundAmountSubunits) || Math.round((Number(r.amountINR) || 0) * 100)),
+          0,
+        ) + extraPrProcessedSubunits;
+    const sumInflightSubunits =
+      existingRefundRows
+        .filter(
+          (r) =>
+            (r.status === 'pending' || r.status === 'unknown') &&
+            String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
+        )
+        .reduce(
+          (sum, r) => sum + (Number(r.refundAmountSubunits) || Math.round((Number(r.amountINR) || 0) * 100)),
+          0,
+        ) + extraPrInflightSubunits;
     const sumProcessedINR = Number(
       existingRefundRows
         .filter((r) => r.status === 'processed')
         .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0)
         .toFixed(2),
     );
-    const sumReservedINR = Number(
+    const sumInflightINR = Number(
       existingRefundRows
-        .filter((r) => r.status === 'processed' || r.status === 'pending' || r.status === 'unknown')
+        .filter((r) => r.status === 'pending' || r.status === 'unknown')
         .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0)
         .toFixed(2),
     );
 
     const legacyRefundedINR = Number(Math.max(0, Number(existing.refundedINR) || 0).toFixed(2));
-    const alreadyReservedSubunits =
-      sumReservedSubunits > 0
-        ? Math.min(orderTotalSubunits, sumReservedSubunits)
-        : orderTotal > 0 && legacyRefundedINR > 0
+    const legacySubunits =
+      orderTotal > 0 && legacyRefundedINR > 0
         ? Math.min(orderTotalSubunits, Math.round((legacyRefundedINR / orderTotal) * orderTotalSubunits))
         : 0;
-    const alreadyReservedINR = Math.max(legacyRefundedINR, sumReservedINR);
+    const settledSubunits = Math.max(sumProcessedSubunits, legacySubunits);
+    const alreadyReservedSubunits = settledSubunits + sumInflightSubunits;
+    const alreadyReservedINR = Number(
+      (Math.max(legacyRefundedINR, sumProcessedINR) + sumInflightINR).toFixed(2),
+    );
     const remainingRefundableSubunits = Math.max(0, orderTotalSubunits - alreadyReservedSubunits);
     const remainingRefundableINR = Number(Math.max(0, orderTotal - alreadyReservedINR).toFixed(2));
 
@@ -3878,7 +3946,10 @@ export async function handleOrderRoutes(
       const localReserve = await withKeyLock(`order_refund:${orderNumber}`, async () => {
         if (refundIdempotencyKey) {
           const dup = runtimeState.orderRefunds.find(
-            (r) => r.orderNumber === orderNumber && r.idempotencyKey === refundIdempotencyKey,
+            (r) =>
+              r.orderNumber === orderNumber &&
+              r.idempotencyKey === refundIdempotencyKey &&
+              r.status !== 'merged',
           );
           if (dup) {
             if (
@@ -3890,14 +3961,61 @@ export async function handleOrderRoutes(
             return { ok: false as const, code: 'IDEMPOTENT_REPLAY' as const, existing: dup };
           }
         }
-        const reservedNow = runtimeState.orderRefunds
+        const activeOrderRows = runtimeState.orderRefunds.filter(
+          (r) => r.orderNumber === orderNumber && r.status !== 'merged',
+        );
+        const localGatewayPairs = new Set(
+          activeOrderRows
+            .filter((r) => r.gatewayRefundId)
+            .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`),
+        );
+        const prProcessedSub = runtimeState.providerRefundLedger
           .filter(
-            (r) =>
-              r.orderNumber === orderNumber &&
-              (r.status === 'processed' || r.status === 'pending' || r.status === 'unknown'),
+            (pl) =>
+              pl.orderNumber === orderNumber &&
+              pl.status === 'processed' &&
+              String(pl.currency || orderCurrency).toUpperCase() === orderCurrency &&
+              !localGatewayPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
           )
-          .reduce((s, r) => s + (Number(r.refundAmountSubunits) || 0), 0);
-        if (reservedNow + refundSubunits > orderTotalSubunits) {
+          .reduce((s, pl) => s + (Number(pl.minorUnits) || 0), 0);
+        const prInflightSub = runtimeState.providerRefundLedger
+          .filter(
+            (pl) =>
+              pl.orderNumber === orderNumber &&
+              (pl.status === 'pending' || pl.status === 'unknown') &&
+              String(pl.currency || orderCurrency).toUpperCase() === orderCurrency &&
+              !localGatewayPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
+          )
+          .reduce((s, pl) => s + (Number(pl.minorUnits) || 0), 0);
+        const processedNow =
+          activeOrderRows
+            .filter(
+              (r) =>
+                r.status === 'processed' &&
+                String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
+            )
+            .reduce((s, r) => s + (Number(r.refundAmountSubunits) || 0), 0) + prProcessedSub;
+        const inflightNow =
+          activeOrderRows
+            .filter(
+              (r) =>
+                (r.status === 'pending' || r.status === 'unknown') &&
+                String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
+            )
+            .reduce((s, r) => s + (Number(r.refundAmountSubunits) || 0), 0) + prInflightSub;
+        const localLegacyINR = Math.max(0, Number(existing.refundedINR) || 0);
+        const localLegacySub =
+          orderTotal > 0 && localLegacyINR > 0 && orderTotalSubunits > 0
+            ? Math.min(orderTotalSubunits, Math.round((localLegacyINR / orderTotal) * orderTotalSubunits))
+            : 0;
+        const effectiveReservedNow = Math.max(processedNow, localLegacySub) + inflightNow;
+        if (
+          existing.paymentStatus === 'refunded' ||
+          (orderTotalSubunits > 0 && effectiveReservedNow >= orderTotalSubunits)
+        ) {
+          return { ok: false as const, code: 'ALREADY_REFUNDED' as const };
+        }
+        if (orderTotalSubunits > 0 && effectiveReservedNow + refundSubunits > orderTotalSubunits) {
           return { ok: false as const, code: 'EXCEEDS_REFUNDABLE_BALANCE' as const };
         }
         const pendingRecord: OrderRefundRecord = {
@@ -3949,6 +4067,9 @@ export async function handleOrderRoutes(
             409,
             'REFUND_OUTCOME_UNKNOWN',
           );
+        }
+        if (localReserve.code === 'ALREADY_REFUNDED') {
+          return jsonError('Order has already been fully refunded.', 409, 'ALREADY_REFUNDED');
         }
         return jsonError(
           `Refund amount exceeds remaining refundable balance (${formatCurrencyMinorUnits(remainingRefundableSubunits, orderCurrency)}).`,
@@ -4172,7 +4293,7 @@ export async function handleOrderRoutes(
         order_payment_status?: string;
       }>;
       const finRow = Array.isArray(finRows) ? finRows[0] : finRows;
-      const finCode = finRow?.code || finRow?.status;
+      const finCode = finRow?.code || undefined;
       if (!finRow || finRow.ok !== true) {
         if (finCode === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT') {
           if (gatewayRefundId) {
@@ -4187,7 +4308,7 @@ export async function handleOrderRoutes(
             );
           }
           await upsertFinancialReconciliationRecord(env, {
-            dedupKey: `cross_order_refund:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`,
+            dedupKey: `cross_order:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`,
             recordType: 'cross_order_refund_conflict',
             orderNumber,
             provider,
@@ -4267,16 +4388,35 @@ export async function handleOrderRoutes(
         );
         if (target) {
           if (gatewayRefundId) {
-            const crossOrderDup = runtimeState.orderRefunds.find(
-              (r) =>
-                r.provider === provider &&
-                r.gatewayRefundId === gatewayRefundId &&
-                r.id !== reservedRefundId &&
-                r.orderNumber !== orderNumber,
-            );
+            const crossOrderDup =
+              runtimeState.orderRefunds.find(
+                (r) =>
+                  r.provider === provider &&
+                  r.gatewayRefundId === gatewayRefundId &&
+                  r.id !== reservedRefundId &&
+                  r.orderNumber !== orderNumber &&
+                  r.status !== 'merged',
+              ) ||
+              runtimeState.providerRefundLedger.find(
+                (pl) =>
+                  pl.provider === provider &&
+                  pl.gatewayRefundId === gatewayRefundId &&
+                  pl.orderNumber !== orderNumber,
+              );
             if (crossOrderDup) {
               localCrossOrderConflict = true;
               conflictingOrderNumber = crossOrderDup.orderNumber;
+              if (target.status === 'pending' || target.status === 'unknown') {
+                target.status = 'failed';
+                target.errorMessage = `CROSS_ORDER_GATEWAY_REFUND_CONFLICT: Gateway refund ID ${gatewayRefundId} belongs to order ${crossOrderDup.orderNumber}`.slice(0, 500);
+                target.rawMeta = {
+                  ...(target.rawMeta || {}),
+                  conflictCode: 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+                  owningOrderNumber: crossOrderDup.orderNumber,
+                  releasedAt: finalizedAt,
+                };
+                target.updatedAt = finalizedAt;
+              }
               return;
             }
           }
@@ -4296,11 +4436,26 @@ export async function handleOrderRoutes(
         const processedRows = runtimeState.orderRefunds.filter(
           (r) => r.orderNumber === orderNumber && r.status === 'processed',
         );
-        cumulativeRefundedSubunits = processedRows
+        const processedGwPairs = new Set(
+          processedRows
+            .filter((r) => r.gatewayRefundId)
+            .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`),
+        );
+        const prProcessedSub = runtimeState.providerRefundLedger
           .filter(
-            (r) => String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
+            (pl) =>
+              pl.orderNumber === orderNumber &&
+              pl.status === 'processed' &&
+              String(pl.currency || orderCurrency).toUpperCase() === orderCurrency &&
+              !processedGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
           )
-          .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
+          .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
+        cumulativeRefundedSubunits =
+          processedRows
+            .filter(
+              (r) => String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
+            )
+            .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0) + prProcessedSub;
         const postProcessedINR = Number(
           processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0).toFixed(2),
         );
@@ -4346,7 +4501,7 @@ export async function handleOrderRoutes(
           );
         }
         await upsertFinancialReconciliationRecord(env, {
-          dedupKey: `cross_order_refund:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`,
+          dedupKey: `cross_order:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`,
           recordType: 'cross_order_refund_conflict',
           orderNumber,
           relatedOrderNumber: conflictingOrderNumber,

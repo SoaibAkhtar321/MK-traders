@@ -11,6 +11,7 @@ import type {
   PaymentLedgerStatus,
   PaymentRefundStatus,
   PendingPaymentSession,
+  ProviderRefundLedgerRecord,
   WebhookProcessingRecord,
 } from '../types';
 
@@ -145,7 +146,9 @@ export interface OrderRefundRecord {
   refundAmountSubunits?: number;
   idempotencyKey?: string | null;
   reason: string;
-  status: 'pending' | 'processed' | 'failed' | 'unknown';
+  status: 'pending' | 'processed' | 'failed' | 'unknown' | 'merged';
+  supersededByRefundId?: string | null;
+  supersededAt?: string | null;
   errorMessage?: string | null;
   rawMeta?: Record<string, unknown>;
   actorUserId?: string | null;
@@ -258,6 +261,7 @@ export interface WorkerRuntimeState {
   orderEvents: OrderTimelineEvent[];
   orderNotes: OrderInternalNote[];
   orderRefunds: OrderRefundRecord[];
+  providerRefundLedger: ProviderRefundLedgerRecord[];
   financialReconciliationRecords: FinancialReconciliationRecord[];
   returnRestocks: Map<string, LocalOrderReturnRestockRecord>;
   paymentDisputes: PaymentDisputeRecord[];
@@ -302,6 +306,7 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     orderEvents: [],
     orderNotes: [],
     orderRefunds: [],
+    providerRefundLedger: [],
     financialReconciliationRecords: [],
     returnRestocks: new Map<string, LocalOrderReturnRestockRecord>(),
     paymentDisputes: [],
@@ -775,6 +780,7 @@ export async function completeWebhookProcessing(
       ...existing,
       status: 'processed',
       reviewRequired: false,
+      quarantineReason: null,
       lastError: null,
       nextRetryAt: null,
       processedAt: nowIso,
@@ -870,7 +876,7 @@ export async function deferWebhookProcessing(
     runtimeState.webhookEvents.set(memKey, {
       ...existing,
       status: 'unresolved',
-      lastError: safeError,
+      lastError: existing.reviewRequired ? existing.lastError : safeError,
       nextRetryAt: existing.reviewRequired ? null : nextRetryAtIso,
       orderNumber: orderNumber || existing.orderNumber || null,
       processedAt: null,
@@ -1125,6 +1131,98 @@ export async function listUnresolvedWebhooks(
   };
 }
 
+export function extractWebhookOrderIdentifiers(
+  provider: string,
+  payload: Record<string, unknown> | null | undefined,
+): { orderNumbers: string[]; gatewayIds: string[] } {
+  const normalizedProvider = String(provider || '').trim().toLowerCase();
+  const orderNumsRaw: unknown[] = [];
+  const gatewayIdsRaw: unknown[] = [];
+  if (!payload || typeof payload !== 'object') {
+    return { orderNumbers: [], gatewayIds: [] };
+  }
+
+  const obj = payload as Record<string, unknown>;
+  const asObj = (v: unknown): Record<string, unknown> | undefined =>
+    v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+
+  if (normalizedProvider === 'razorpay') {
+    const p = asObj(obj.payload);
+    const ordEnt = asObj(asObj(p?.order)?.entity);
+    const payEnt = asObj(asObj(p?.payment)?.entity);
+    const payNotes = asObj(payEnt?.notes);
+    const refEnt = asObj(asObj(p?.refund)?.entity);
+    const refNotes = asObj(refEnt?.notes);
+    const dispEnt = asObj(asObj(p?.dispute)?.entity);
+    orderNumsRaw.push(
+      ordEnt?.receipt,
+      payNotes?.order_number,
+      payNotes?.orderNumber,
+      refNotes?.order_number,
+      refNotes?.orderNumber,
+    );
+    gatewayIdsRaw.push(
+      ordEnt?.id,
+      payEnt?.order_id,
+      payEnt?.id,
+      refEnt?.id,
+      refEnt?.payment_id,
+      dispEnt?.id,
+      dispEnt?.payment_id,
+    );
+  } else if (normalizedProvider === 'stripe') {
+    const dataObj = asObj(asObj(obj.data)?.object);
+    const meta = asObj(dataObj?.metadata);
+    orderNumsRaw.push(meta?.order_number, meta?.orderNumber);
+    gatewayIdsRaw.push(dataObj?.id, dataObj?.payment_intent);
+  } else if (normalizedProvider === 'cashfree') {
+    const data = asObj(obj.data);
+    const ord = asObj(data?.order);
+    const ordTags = asObj(ord?.order_tags);
+    const pay = asObj(data?.payment);
+    const ref = asObj(data?.refund);
+    orderNumsRaw.push(ordTags?.order_number, ordTags?.orderNumber);
+    gatewayIdsRaw.push(
+      ord?.order_id,
+      pay?.cf_payment_id,
+      ref?.order_id,
+      ref?.cf_refund_id,
+      ref?.refund_id,
+    );
+  } else if (normalizedProvider === 'paypal') {
+    const res = asObj(obj.resource);
+    const relIds = asObj(asObj(res?.supplementary_data)?.related_ids);
+    const disputed = Array.isArray(res?.disputed_transactions)
+      ? asObj(res.disputed_transactions[0])
+      : undefined;
+    orderNumsRaw.push(res?.custom_id, disputed?.custom);
+    gatewayIdsRaw.push(
+      res?.id,
+      res?.order_id,
+      relIds?.order_id,
+      relIds?.capture_id,
+      res?.dispute_id,
+      disputed?.seller_transaction_id,
+    );
+  }
+
+  const orderNumbers: string[] = [];
+  for (const val of orderNumsRaw) {
+    if (typeof val === 'string') {
+      const clean = val.trim().toUpperCase();
+      if (clean && !orderNumbers.includes(clean)) orderNumbers.push(clean);
+    }
+  }
+  const gatewayIds: string[] = [];
+  for (const val of gatewayIdsRaw) {
+    if (typeof val === 'string') {
+      const clean = val.trim();
+      if (clean && !gatewayIds.includes(clean)) gatewayIds.push(clean);
+    }
+  }
+  return { orderNumbers, gatewayIds };
+}
+
 export async function resolveUnresolvedWebhookEvent(
   env: Env,
   params: {
@@ -1228,33 +1326,50 @@ export async function resolveUnresolvedWebhookEvent(
       ) {
         return { ok: false, code: 'ORDER_ASSOCIATION_MISMATCH', status: existing.status };
       }
-      const payloadText = existing.payload ? JSON.stringify(existing.payload) : '';
+      const { orderNumbers: extractedOrderNums, gatewayIds: extractedGatewayIds } =
+        extractWebhookOrderIdentifiers(provider, existing.payload);
+      if (
+        extractedOrderNums.length > 0 &&
+        !extractedOrderNums.includes(orderNumHint.trim().toUpperCase())
+      ) {
+        return { ok: false, code: 'UNVERIFIED_ORDER_ASSOCIATION', status: existing.status };
+      }
       const gwOrderId = String(orderMatch.gatewayOrderId || '').trim();
       const gwPaymentId = String(orderMatch.gatewayPaymentId || '').trim();
       const verified =
         Boolean(
           existing.orderNumber &&
-            existing.orderNumber.trim().toUpperCase() === orderNumHint.toUpperCase(),
+            existing.orderNumber.trim().toUpperCase() === orderNumHint.trim().toUpperCase(),
         ) ||
-        Boolean(payloadText && payloadText.includes(orderNumHint)) ||
-        Boolean(gwOrderId && payloadText && payloadText.includes(gwOrderId)) ||
-        Boolean(gwPaymentId && payloadText && payloadText.includes(gwPaymentId)) ||
+        extractedOrderNums.includes(orderNumHint.trim().toUpperCase()) ||
+        (provider === 'cashfree' &&
+          extractedGatewayIds.some(
+            (id) => id.trim().toUpperCase() === orderNumHint.trim().toUpperCase(),
+          )) ||
+        Boolean(gwOrderId && extractedGatewayIds.includes(gwOrderId)) ||
+        Boolean(gwPaymentId && extractedGatewayIds.includes(gwPaymentId)) ||
         runtimeState.paymentLedger.some(
           (p) =>
             p.orderNumber === orderNumHint &&
             (p.webhookEventId === eventId ||
-              Boolean(p.gatewayOrderId && payloadText.includes(p.gatewayOrderId)) ||
-              Boolean(p.gatewayPaymentId && payloadText.includes(p.gatewayPaymentId))),
+              Boolean(p.gatewayOrderId && extractedGatewayIds.includes(p.gatewayOrderId.trim())) ||
+              Boolean(p.gatewayPaymentId && extractedGatewayIds.includes(p.gatewayPaymentId.trim()))),
         ) ||
         runtimeState.orderRefunds.some(
           (r) =>
             r.orderNumber === orderNumHint &&
-            Boolean(r.gatewayRefundId && payloadText.includes(r.gatewayRefundId)),
+            r.status !== 'merged' &&
+            Boolean(r.gatewayRefundId && extractedGatewayIds.includes(r.gatewayRefundId.trim())),
+        ) ||
+        runtimeState.providerRefundLedger.some(
+          (pl) =>
+            pl.orderNumber === orderNumHint &&
+            Boolean(pl.gatewayRefundId && extractedGatewayIds.includes(pl.gatewayRefundId.trim())),
         ) ||
         runtimeState.paymentDisputes.some(
           (d) =>
             d.orderNumber === orderNumHint &&
-            Boolean(d.providerDisputeId && payloadText.includes(d.providerDisputeId)),
+            Boolean(d.providerDisputeId && extractedGatewayIds.includes(d.providerDisputeId.trim())),
         );
       if (!verified) {
         return { ok: false, code: 'UNVERIFIED_ORDER_ASSOCIATION', status: existing.status };

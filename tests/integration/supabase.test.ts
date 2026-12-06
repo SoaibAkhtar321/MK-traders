@@ -18,14 +18,14 @@ async function restCall(path: string, init?: RequestInit) {
   });
 }
 
-describe('SQL migration chain static integrity (0001-0023)', () => {
-  it('maintains sequential forward-only migrations 0001..0023 with durable 0017-0023 tables, RPCs, and service_role grants', () => {
+describe('SQL migration chain static integrity (0001-0024)', () => {
+  it('maintains sequential forward-only migrations 0001..0024 with durable 0017-0024 tables, RPCs, and service_role grants', () => {
     const migrationsDir = join(process.cwd(), 'supabase', 'migrations');
     expect(existsSync(migrationsDir)).toBe(true);
     const files = readdirSync(migrationsDir)
       .filter((f) => f.endsWith('.sql'))
       .sort();
-    expect(files.length).toBeGreaterThanOrEqual(23);
+    expect(files.length).toBeGreaterThanOrEqual(24);
     expect(files.some((f) => f.startsWith('0016_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0017_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0018_'))).toBe(true);
@@ -34,6 +34,7 @@ describe('SQL migration chain static integrity (0001-0023)', () => {
     expect(files.some((f) => f.startsWith('0021_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0022_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0023_'))).toBe(true);
+    expect(files.some((f) => f.startsWith('0024_'))).toBe(true);
 
     const sql17 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0017_'))!), 'utf8');
     expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.reserve_order_refund_atomic');
@@ -118,8 +119,8 @@ describe('SQL migration chain static integrity (0001-0023)', () => {
     expect(sql23).toContain('CREATE TABLE IF NOT EXISTS public.financial_reconciliation_records');
     expect(sql23).toContain('REVOKE ALL ON TABLE public.financial_reconciliation_records FROM PUBLIC, anon, authenticated');
     expect(sql23).toContain('GRANT ALL ON TABLE public.financial_reconciliation_records TO service_role');
-    expect(sql23).toContain('legacy_refund_discrepancy');
-    expect(sql23).toContain('legacy_over_refund');
+    expect(sql23).toContain('backfill_legacy_refund_discrepancy');
+    expect(sql23).toContain('backfill_over_refund_discrepancy');
     // F5-A / F5-B / F5-C: Webhook lifecycle & quarantine/resolve hardening
     expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.begin_webhook_processing');
     expect(sql23).toContain('p_allow_quarantined_retry boolean DEFAULT false');
@@ -134,9 +135,23 @@ describe('SQL migration chain static integrity (0001-0023)', () => {
     expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.finalize_order_refund_atomic');
     expect(sql23).toContain('CREATE OR REPLACE FUNCTION public.record_webhook_refund_atomic');
     expect(sql23).toContain('EXCEPTION WHEN unique_violation');
-    expect(sql23).toContain('OVER_REFUND_BLOCKED');
-    expect(sql23).toContain('GRANT EXECUTE ON FUNCTION public.begin_webhook_processing(text, text, text, jsonb, boolean) TO service_role');
-    expect(sql23).toContain('GRANT EXECUTE ON FUNCTION public.complete_webhook_processing(text, text, text, uuid) TO service_role');
+    expect(sql23).toContain('over_refund_blocked');
+    const sql23Flat = sql23.replace(/\s+/g, ' ');
+    expect(sql23Flat).toContain('GRANT EXECUTE ON FUNCTION public.begin_webhook_processing( text, text, text, jsonb, boolean ) TO service_role');
+    expect(sql23Flat).toContain('GRANT EXECUTE ON FUNCTION public.complete_webhook_processing( text, text, text, uuid ) TO service_role');
+
+    const sql24 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0024_'))!), 'utf8');
+    expect(sql24).not.toMatch(/DELETE\s+FROM\s+public\.order_refunds/i);
+    expect(sql24).toContain("'merged'");
+    expect(sql24).toContain('refund_backfill_evaluated_at');
+    expect(sql24).toContain('CREATE TABLE IF NOT EXISTS public.provider_refund_ledger');
+    expect(sql24).toContain('REVOKE ALL ON TABLE public.provider_refund_ledger FROM PUBLIC, anon, authenticated');
+    expect(sql24).toContain('GRANT ALL ON TABLE public.provider_refund_ledger TO service_role');
+    expect(sql24).toContain('CREATE OR REPLACE FUNCTION public.extract_webhook_order_identifiers');
+    expect(sql24).toContain('GREATEST(v_processed_sub, v_legacy_sub) + v_inflight_sub');
+    expect(sql24).toContain('GRANT EXECUTE ON FUNCTION public.reserve_order_refund_atomic(text, text, numeric, text, bigint, text, text, uuid) TO service_role');
+    expect(sql24).toContain('GRANT EXECUTE ON FUNCTION public.finalize_order_refund_atomic(uuid, text, text, text, text, jsonb) TO service_role');
+    expect(sql24).toContain('GRANT EXECUTE ON FUNCTION public.record_webhook_refund_atomic(text, text, text, text, text, bigint, numeric, uuid, text, text, jsonb) TO service_role');
   });
 });
 

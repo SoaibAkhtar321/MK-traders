@@ -211,8 +211,8 @@ describe('F4 — Migration 0023 SQL & non-lowering legacy refund floor guarantee
     );
     expect(sql23).toContain('CREATE TABLE IF NOT EXISTS public.financial_reconciliation_records');
     expect(sql23).toContain('GREATEST(v_prev_refunded_inr, v_next_refunded_inr)');
-    expect(sql23).toContain('legacy_refund_discrepancy');
-    expect(sql23).toContain('legacy_over_refund');
+    expect(sql23).toContain('backfill_legacy_refund_discrepancy');
+    expect(sql23).toContain('backfill_over_refund_discrepancy');
     expect(sql23).toContain('ambiguous_refund_pair');
     expect(sql23).toContain('backfill_0022_payload_mismatch');
     expect(sql23).toContain('IF v_pair.u_cnt = 1 AND v_pair.w_cnt = 1 THEN');

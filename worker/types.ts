@@ -152,12 +152,31 @@ export type FinancialReconciliationRecordType =
   | 'backfill_legacy_refund_discrepancy'
   | 'backfill_over_refund_discrepancy'
   | 'backfill_0022_payload_mismatch'
+  | 'backfill_refund_total_increased'
+  | 'backfill_status_inconsistency'
   | 'ambiguous_refund_pair'
   | 'linked_refund_pair'
   | 'cross_order_refund_conflict'
   | 'tiny_positive_zero_inr_refund'
+  | 'tiny_positive_refund_recorded'
   | 'over_refund_blocked'
+  | 'stale_refund_unmatched'
   | 'fx_rounding_residual';
+
+export interface ProviderRefundLedgerRecord {
+  id: string;
+  orderNumber: string;
+  provider: string;
+  gatewayRefundId: string;
+  currency: string;
+  minorUnits: number;
+  amountINR: number;
+  status: 'pending' | 'processed' | 'failed' | 'unknown';
+  source: string;
+  rawMeta?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt?: string;
+}
 
 export type FinancialReconciliationStatus = 'open' | 'acknowledged' | 'resolved' | 'dismissed';
 

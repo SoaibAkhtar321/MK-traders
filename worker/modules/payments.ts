@@ -47,6 +47,7 @@ import {
   completeWebhookProcessing,
   deferWebhookProcessing,
   deletePendingPaymentSession,
+  extractWebhookOrderIdentifiers,
   failWebhookProcessing,
   getPendingPaymentSession,
   inspectSupabaseError,
@@ -928,6 +929,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
       if (refRes && refRes.ok) {
         const rows = (await refRes.json()) as Array<Record<string, unknown>>;
         for (const r of rows) {
+          if (String(r.status || '') === 'merged') continue;
           dueRefunds.push({
             id: String(r.id),
             orderNumber: String(r.order_number || ''),
@@ -951,6 +953,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
     }
   } else {
     for (const r of runtimeState.orderRefunds) {
+      if (r.status === 'merged') continue;
       if (r.status === 'unknown') {
         dueRefunds.push(r);
       } else if (r.status === 'pending') {
@@ -972,23 +975,24 @@ export async function reconcilePendingPayments(env: Env): Promise<{
       if (isSupabaseConfigured(env)) {
         const res = await supabaseAdminFetch(
           env,
-          `order_refunds?order_number=eq.${encodeURIComponent(orderNum)}&gateway_refund_id=not.is.null&select=id,gateway_refund_id&limit=100`,
+          `order_refunds?order_number=eq.${encodeURIComponent(orderNum)}&gateway_refund_id=not.is.null&select=id,gateway_refund_id,status&limit=100`,
           { method: 'GET' },
         );
         if (res && res.ok) {
           const rows = (await res.json().catch(() => [])) as Array<{
             id?: string;
             gateway_refund_id?: string | null;
+            status?: string | null;
           }>;
           for (const row of rows) {
-            if (row.gateway_refund_id && row.id !== excludeRefundId) {
+            if (row.status !== 'merged' && row.gateway_refund_id && row.id !== excludeRefundId) {
               set.add(String(row.gateway_refund_id));
             }
           }
         }
       } else {
         for (const r of runtimeState.orderRefunds) {
-          if (r.orderNumber === orderNum && r.gatewayRefundId && r.id !== excludeRefundId) {
+          if (r.status !== 'merged' && r.orderNumber === orderNum && r.gatewayRefundId && r.id !== excludeRefundId) {
             set.add(r.gatewayRefundId);
           }
         }
@@ -1230,6 +1234,27 @@ export async function reconcilePendingPayments(env: Env): Promise<{
       }
     } catch {
       errors.push(`Refund reconciliation lookup failed for ${ref.orderNumber} (${provider}).`);
+      const refUpdatedMs = Date.parse(ref.updatedAt || ref.createdAt || '');
+      const isStale15m = Number.isFinite(refUpdatedMs) && Date.now() - refUpdatedMs >= 15 * 60_000;
+      if (ref.status === 'unknown' || isStale15m) {
+        await upsertFinancialReconciliationRecord(env, {
+          dedupKey: `stale_refund:${ref.id}:${ref.orderNumber}`,
+          recordType: 'stale_refund_unmatched',
+          status: 'open',
+          orderNumber: ref.orderNumber,
+          provider,
+          gatewayRefundId: ref.gatewayRefundId || null,
+          refundId: ref.id,
+          currency: ref.refundCurrency || expectedCurrency,
+          minorUnits: ref.refundAmountSubunits ?? Math.round((Number(ref.amountINR) || 0) * 100),
+          observedINR: Number(ref.amountINR) || 0,
+          details: {
+            source: 'reconcilePendingPayments',
+            refundStatus: ref.status,
+            reason: 'Gateway refund lookup failed during reconciliation',
+          },
+        });
+      }
       continue;
     }
 
@@ -1254,7 +1279,30 @@ export async function reconcilePendingPayments(env: Env): Promise<{
       continue;
     }
 
-    if (!resolvedStatus) continue;
+    if (!resolvedStatus) {
+      const refUpdatedMs = Date.parse(ref.updatedAt || ref.createdAt || '');
+      const isStale15m = Number.isFinite(refUpdatedMs) && Date.now() - refUpdatedMs >= 15 * 60_000;
+      if (ref.status === 'unknown' || isStale15m) {
+        await upsertFinancialReconciliationRecord(env, {
+          dedupKey: `stale_refund:${ref.id}:${ref.orderNumber}`,
+          recordType: 'stale_refund_unmatched',
+          status: 'open',
+          orderNumber: ref.orderNumber,
+          provider,
+          gatewayRefundId: resolvedGatewayRefundId || null,
+          refundId: ref.id,
+          currency: ref.refundCurrency || expectedCurrency,
+          minorUnits: ref.refundAmountSubunits ?? Math.round((Number(ref.amountINR) || 0) * 100),
+          observedINR: Number(ref.amountINR) || 0,
+          details: {
+            source: 'reconcilePendingPayments',
+            refundStatus: ref.status,
+            reason: 'Unresolved refund aged >= 15m or unknown without gateway settlement',
+          },
+        });
+      }
+      continue;
+    }
 
     let cumulativeSubunits = 0;
     let cumulativeINR = Number(match.refundedINR || 0);
@@ -1303,13 +1351,21 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         const localRow = runtimeState.orderRefunds.find((item) => item.id === ref.id);
         if (localRow) {
           if (resolvedGatewayRefundId) {
-            const crossOrderOwner = runtimeState.orderRefunds.find(
-              (item) =>
-                item.provider === provider &&
-                item.gatewayRefundId === resolvedGatewayRefundId &&
-                item.id !== ref.id &&
-                item.orderNumber !== ref.orderNumber,
-            );
+            const crossOrderOwner =
+              runtimeState.orderRefunds.find(
+                (item) =>
+                  item.status !== 'merged' &&
+                  item.provider === provider &&
+                  item.gatewayRefundId === resolvedGatewayRefundId &&
+                  item.id !== ref.id &&
+                  item.orderNumber !== ref.orderNumber,
+              ) ||
+              runtimeState.providerRefundLedger.find(
+                (pl) =>
+                  pl.provider === provider &&
+                  pl.gatewayRefundId === resolvedGatewayRefundId &&
+                  pl.orderNumber !== ref.orderNumber,
+              );
             if (crossOrderOwner) {
               localRejectedReason = `Cross-order gateway_refund_id conflict (${resolvedGatewayRefundId}) belongs to ${crossOrderOwner.orderNumber}.`;
               return;
@@ -1358,6 +1414,12 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         continue;
       }
     }
+
+    await markFinancialReconciliationResolvedByDedupKey(
+      env,
+      `stale_refund:${ref.id}:${ref.orderNumber}`,
+      'Resolved after refund reconciliation',
+    );
 
     if (resolvedStatus === 'processed') {
       const isFull = nextPaymentStatus === 'refunded';
@@ -1858,51 +1920,93 @@ async function getProcessedRefundSubunitsForOrder(
   match: Record<string, unknown>,
   expectedCurrency: string,
   expectedSubunits: number,
+  excludePair?: { provider: string; gatewayRefundId: string } | null,
 ): Promise<number> {
   const orderNumber = String(match.orderNumber || '').trim();
   if (!orderNumber) return 0;
+  const excludePairKey =
+    excludePair?.provider && excludePair?.gatewayRefundId
+      ? `${excludePair.provider.toLowerCase()}:${excludePair.gatewayRefundId}`
+      : null;
   let rowsSubunits = 0;
-  let hasProcessedRows = false;
+  const seenPairs = new Set<string>();
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(
       env,
       `order_refunds?order_number=eq.${encodeURIComponent(
         orderNumber,
-      )}&status=eq.processed&select=refund_currency,refund_amount_subunits`,
+      )}&status=eq.processed&select=provider,gateway_refund_id,refund_currency,refund_amount_subunits`,
       { method: 'GET' },
     );
     if (res && res.ok) {
       const rows = (await res.json().catch(() => [])) as Array<Record<string, unknown>>;
-      hasProcessedRows = rows.length > 0;
-      rowsSubunits = rows
-        .filter(
-          (r) => String(r.refund_currency || expectedCurrency).toUpperCase() === expectedCurrency,
-        )
-        .reduce((sum, r) => sum + (Number(r.refund_amount_subunits) || 0), 0);
+      for (const r of rows) {
+        const pairKey =
+          r.provider && r.gateway_refund_id
+            ? `${String(r.provider).toLowerCase()}:${String(r.gateway_refund_id)}`
+            : null;
+        if (pairKey) {
+          seenPairs.add(pairKey);
+          if (excludePairKey && pairKey === excludePairKey) continue;
+        }
+        if (String(r.refund_currency || expectedCurrency).toUpperCase() === expectedCurrency) {
+          rowsSubunits += Number(r.refund_amount_subunits) || 0;
+        }
+      }
+    }
+    try {
+      const prRes = await supabaseAdminFetch(
+        env,
+        `provider_refund_ledger?order_number=eq.${encodeURIComponent(orderNumber)}&status=eq.processed&select=provider,gateway_refund_id,currency,minor_units`,
+        { method: 'GET' },
+      );
+      if (prRes && prRes.ok) {
+        const prRows = (await prRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+        if (Array.isArray(prRows)) {
+          for (const pl of prRows) {
+            const pairKey = `${String(pl.provider || '').toLowerCase()}:${String(pl.gateway_refund_id || '')}`;
+            if (seenPairs.has(pairKey) || (excludePairKey && pairKey === excludePairKey)) continue;
+            if (String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency) {
+              rowsSubunits += Number(pl.minor_units) || 0;
+            }
+          }
+        }
+      }
+    } catch {
+      // Optional best-effort read
     }
   } else {
     const rows = runtimeState.orderRefunds.filter(
       (r) => r.orderNumber === orderNumber && r.status === 'processed',
     );
-    hasProcessedRows = rows.length > 0;
-    rowsSubunits = rows
-      .filter(
-        (r) => String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency,
-      )
-      .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
-  }
-  if (hasProcessedRows) {
-    return rowsSubunits;
+    for (const r of rows) {
+      const pairKey = r.gatewayRefundId
+        ? `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`
+        : null;
+      if (pairKey) {
+        seenPairs.add(pairKey);
+        if (excludePairKey && pairKey === excludePairKey) continue;
+      }
+      if (String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency) {
+        rowsSubunits += Number(r.refundAmountSubunits) || 0;
+      }
+    }
+    for (const pl of runtimeState.providerRefundLedger) {
+      if (pl.orderNumber !== orderNumber || pl.status !== 'processed') continue;
+      const pairKey = `${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`;
+      if (seenPairs.has(pairKey) || (excludePairKey && pairKey === excludePairKey)) continue;
+      if (String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency) {
+        rowsSubunits += Number(pl.minorUnits) || 0;
+      }
+    }
   }
   const legacyRefundedINR = Math.max(0, Number(match.refundedINR) || 0);
   const orderTotalINR = Math.max(0, Number(match.totalINR) || 0);
-  if (legacyRefundedINR > 0 && orderTotalINR > 0 && expectedSubunits > 0) {
-    return Math.min(
-      expectedSubunits,
-      Math.round((legacyRefundedINR / orderTotalINR) * expectedSubunits),
-    );
-  }
-  return 0;
+  const legacySubunits =
+    legacyRefundedINR > 0 && orderTotalINR > 0 && expectedSubunits > 0
+      ? Math.min(expectedSubunits, Math.round((legacyRefundedINR / orderTotalINR) * expectedSubunits))
+      : 0;
+  return Math.max(rowsSubunits, legacySubunits);
 }
 
 async function quarantineWebhookEvent(
@@ -2298,62 +2402,124 @@ async function recordProcessedWebhookRefund(
         env,
         `order_refunds?order_number=eq.${encodeURIComponent(
           orderNumber,
-        )}&status=eq.processed&select=refund_currency,refund_amount_subunits,amount_inr`,
+        )}&status=eq.processed&select=provider,gateway_refund_id,refund_currency,refund_amount_subunits,amount_inr`,
         { method: 'GET' },
       );
       const rows =
         existingRes && existingRes.ok
           ? ((await existingRes.json().catch(() => [])) as Array<Record<string, unknown>>)
           : [];
-      const legacyFloor = Number(Math.max(0, Number(legacyRefundedINR) || 0).toFixed(2));
-      if (rows.length > 0) {
-        cumulativeSubunits = rows
-          .filter(
-            (r) => String(r.refund_currency || expectedCurrency).toUpperCase() === expectedCurrency,
-          )
-          .reduce((sum, r) => sum + (Number(r.refund_amount_subunits) || 0), 0);
-        const rowsInr = Number(
-          rows.reduce((sum, r) => sum + (Number(r.amount_inr) || 0), 0).toFixed(2),
-        );
-        cumulativeINR = Number(
-          Math.max(legacyFloor, Math.min(orderTotalINR, rowsInr)).toFixed(2),
-        );
-      } else if (legacyFloor > 0 && orderTotalINR > 0) {
-        cumulativeSubunits = Math.min(
-          expectedSubunits,
-          Math.round((legacyFloor / orderTotalINR) * expectedSubunits),
-        );
-        cumulativeINR = legacyFloor;
+      const seenPairs = new Set<string>();
+      let rowsSubunits = 0;
+      for (const r of rows) {
+        if (r.provider && r.gateway_refund_id) {
+          seenPairs.add(`${String(r.provider).toLowerCase()}:${String(r.gateway_refund_id)}`);
+        }
+        if (String(r.refund_currency || expectedCurrency).toUpperCase() === expectedCurrency) {
+          rowsSubunits += Number(r.refund_amount_subunits) || 0;
+        }
       }
+      try {
+        const prRes = await supabaseAdminFetch(
+          env,
+          `provider_refund_ledger?order_number=eq.${encodeURIComponent(orderNumber)}&status=eq.processed&select=provider,gateway_refund_id,currency,minor_units`,
+          { method: 'GET' },
+        );
+        if (prRes && prRes.ok) {
+          const prRows = (await prRes.json().catch(() => [])) as Array<Record<string, unknown>>;
+          if (Array.isArray(prRows)) {
+            for (const pl of prRows) {
+              const pairKey = `${String(pl.provider || '').toLowerCase()}:${String(pl.gateway_refund_id || '')}`;
+              if (seenPairs.has(pairKey)) continue;
+              if (String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency) {
+                rowsSubunits += Number(pl.minor_units) || 0;
+              }
+            }
+          }
+        }
+      } catch {
+        // Optional best-effort read
+      }
+      const legacyFloor = Number(Math.max(0, Number(legacyRefundedINR) || 0).toFixed(2));
+      const legacySubunits =
+        legacyFloor > 0 && orderTotalINR > 0 && expectedSubunits > 0
+          ? Math.min(expectedSubunits, Math.round((legacyFloor / orderTotalINR) * expectedSubunits))
+          : 0;
+      cumulativeSubunits = Math.max(rowsSubunits, legacySubunits);
+      const rowsInr = Number(
+        rows.reduce((sum, r) => sum + (Number(r.amount_inr) || 0), 0).toFixed(2),
+      );
+      cumulativeINR = Number(
+        Math.max(legacyFloor, Math.min(orderTotalINR, rowsInr)).toFixed(2),
+      );
     }
   } else {
     await withKeyLock(`order_refund:${orderNumber}`, async () => {
       const legacyFloorINR = Number(Math.max(0, Number(legacyRefundedINR) || 0).toFixed(2));
       const orderLocal = runtimeState.orders.find((o) => String(o.orderNumber || '') === orderNumber);
       isAlreadyRefundedOrder = String(orderLocal?.paymentStatus || '') === 'refunded';
-      const preRows = runtimeState.orderRefunds.filter(
-        (r) => r.orderNumber === orderNumber && r.status === 'processed',
+      const activeRows = runtimeState.orderRefunds.filter(
+        (r) => r.orderNumber === orderNumber && r.status !== 'merged',
       );
-      const preProcessedSub = preRows
-        .filter((r) => String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency)
-        .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
+      const activeGwPairs = new Set(
+        activeRows
+          .filter((r) => r.gatewayRefundId)
+          .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`),
+      );
+      const preRows = activeRows.filter((r) => r.status === 'processed');
+      const inflightRows = activeRows.filter(
+        (r) => r.status === 'pending' || r.status === 'unknown',
+      );
+      const prPreProcessedSub = runtimeState.providerRefundLedger
+        .filter(
+          (pl) =>
+            pl.orderNumber === orderNumber &&
+            pl.status === 'processed' &&
+            String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency &&
+            !activeGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
+        )
+        .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
+      const prPreInflightSub = runtimeState.providerRefundLedger
+        .filter(
+          (pl) =>
+            pl.orderNumber === orderNumber &&
+            (pl.status === 'pending' || pl.status === 'unknown') &&
+            String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency &&
+            !activeGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
+        )
+        .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
+
+      const preProcessedSub =
+        preRows
+          .filter((r) => String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency)
+          .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0) + prPreProcessedSub;
+      const preInflightSub =
+        inflightRows
+          .filter((r) => String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency)
+          .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0) + prPreInflightSub;
       const preProcessedINR = Number(
         preRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0).toFixed(2),
       );
-      const effectivePreSub =
-        preProcessedSub > 0
-          ? preProcessedSub
-          : orderTotalINR > 0 && legacyFloorINR > 0 && expectedSubunits > 0
+      const legacySub =
+        orderTotalINR > 0 && legacyFloorINR > 0 && expectedSubunits > 0
           ? Math.min(expectedSubunits, Math.round((legacyFloorINR / orderTotalINR) * expectedSubunits))
           : 0;
+      const effectivePreSub = Math.max(preProcessedSub, legacySub) + preInflightSub;
 
       const crossOrderOwner =
         persistProcessedRow && refundId.length > 0
           ? runtimeState.orderRefunds.find(
               (r) =>
+                r.status !== 'merged' &&
                 r.provider === provider &&
                 r.gatewayRefundId === refundId &&
                 r.orderNumber !== orderNumber,
+            ) ||
+            runtimeState.providerRefundLedger.find(
+              (pl) =>
+                pl.provider === provider &&
+                pl.gatewayRefundId === refundId &&
+                pl.orderNumber !== orderNumber,
             )
           : undefined;
 
@@ -2377,7 +2543,7 @@ async function recordProcessedWebhookRefund(
           },
         });
       } else {
-        const rows = runtimeState.orderRefunds.filter((r) => r.orderNumber === orderNumber);
+        const rows = activeRows;
         const existingWithId = rows.find(
           (r) => r.provider === provider && r.gatewayRefundId === refundId && refundId.length > 0,
         );
@@ -2462,74 +2628,138 @@ async function recordProcessedWebhookRefund(
                 );
               }
             }
-          } else if (!hasPositiveSubunits) {
-            ignoredInvalidAmount = true;
-            resultCode =
-              targetStatus === 'failed'
-                ? 'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED'
-                : 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED';
-          } else if (
-            targetStatus === 'processed' &&
-            (isAlreadyRefundedOrder ||
-              (expectedSubunits > 0 && effectivePreSub + refundSubunits > expectedSubunits))
-          ) {
-            overRefundBlocked = true;
-            resultCode =
-              isAlreadyRefundedOrder || (expectedSubunits > 0 && effectivePreSub >= expectedSubunits)
-                ? 'ALREADY_REFUNDED'
-                : 'EXCEEDS_REFUNDABLE_BALANCE';
-            await upsertFinancialReconciliationRecord(env, {
-              dedupKey: `over_refund:${provider}:${refundId}:${orderNumber}`,
-              recordType: 'over_refund_blocked',
-              status: 'open',
-              orderNumber,
-              provider,
-              gatewayRefundId: refundId,
-              currency: refundCurrency,
-              minorUnits: refundSubunits,
-              expectedINR: orderTotalINR,
-              observedINR: Number((Math.max(legacyFloorINR, preProcessedINR) + normalizedAmountINR).toFixed(2)),
-              details: {
-                source: 'local_record_webhook_refund',
-                processedSubunits: effectivePreSub,
-                incomingSubunits: refundSubunits,
-                orderTotalSubunits: expectedSubunits,
-              },
-            });
-          } else if (!hasPositiveInr) {
-            requiresManualReview = true;
-            resultCode = REVIEW_REQUIRED_CODE;
           } else {
-            resultCode = 'CREATED';
-            runtimeState.orderRefunds.unshift({
-              id: `rfnd_${Date.now()}_${randomHex(3)}`,
-              orderNumber,
-              provider,
-              gatewayRefundId: refundId,
-              amountINR: normalizedAmountINR,
-              refundCurrency,
-              refundAmountSubunits: refundSubunits,
-              idempotencyKey: `webhook:${provider}:${refundId}`,
-              reason,
-              status: targetStatus,
-              errorMessage: targetStatus === 'failed' ? errorMessage || 'Gateway refund failed' : null,
-              createdAt: nowIso,
-              updatedAt: nowIso,
-            });
+            const existingPr = runtimeState.providerRefundLedger.find(
+              (pl) =>
+                pl.provider === provider &&
+                pl.gatewayRefundId === refundId &&
+                pl.orderNumber === orderNumber,
+            );
+            if (existingPr) {
+              if (
+                (existingPr.status === 'processed' && targetStatus !== 'processed') ||
+                (existingPr.status === 'failed' && targetStatus !== 'failed')
+              ) {
+                terminalConflict = true;
+                alreadyRecorded = true;
+                resultCode = 'TERMINAL_STATE_CONFLICT';
+              } else if ((Number(existingPr.amountINR) || 0) <= 0 || !hasPositiveInr) {
+                requiresManualReview = true;
+                resultCode = REVIEW_REQUIRED_CODE;
+                await upsertFinancialReconciliationRecord(env, {
+                  dedupKey: `tiny_positive:${provider}:${refundId}:${orderNumber}`,
+                  recordType: 'tiny_positive_zero_inr_refund',
+                  status: 'open',
+                  orderNumber,
+                  provider,
+                  gatewayRefundId: refundId,
+                  currency: refundCurrency,
+                  minorUnits: refundSubunits,
+                  expectedINR: 0,
+                  observedINR: 0,
+                  details: { source: 'local_record_webhook_refund_replay', targetStatus },
+                });
+              }
+            } else if (!hasPositiveSubunits) {
+              ignoredInvalidAmount = true;
+              resultCode =
+                targetStatus === 'failed'
+                  ? 'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED'
+                  : 'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED';
+            } else if (
+              targetStatus === 'processed' &&
+              (isAlreadyRefundedOrder ||
+                (expectedSubunits > 0 && effectivePreSub + refundSubunits > expectedSubunits))
+            ) {
+              overRefundBlocked = true;
+              resultCode =
+                isAlreadyRefundedOrder || (expectedSubunits > 0 && effectivePreSub >= expectedSubunits)
+                  ? 'ALREADY_REFUNDED'
+                  : 'EXCEEDS_REFUNDABLE_BALANCE';
+              await upsertFinancialReconciliationRecord(env, {
+                dedupKey: `over_refund:${provider}:${refundId}:${orderNumber}`,
+                recordType: 'over_refund_blocked',
+                status: 'open',
+                orderNumber,
+                provider,
+                gatewayRefundId: refundId,
+                currency: refundCurrency,
+                minorUnits: refundSubunits,
+                expectedINR: orderTotalINR,
+                observedINR: Number((Math.max(legacyFloorINR, preProcessedINR) + normalizedAmountINR).toFixed(2)),
+                details: {
+                  source: 'local_record_webhook_refund',
+                  processedSubunits: effectivePreSub,
+                  incomingSubunits: refundSubunits,
+                  orderTotalSubunits: expectedSubunits,
+                },
+              });
+            } else if (!hasPositiveInr) {
+              runtimeState.providerRefundLedger.unshift({
+                id: `prl_${Date.now()}_${randomHex(3)}`,
+                orderNumber,
+                provider,
+                gatewayRefundId: refundId,
+                currency: refundCurrency,
+                minorUnits: refundSubunits,
+                amountINR: 0,
+                status: targetStatus,
+                source: 'webhook',
+                rawMeta: { reason, recordedAt: nowIso },
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+              requiresManualReview = true;
+              resultCode = REVIEW_REQUIRED_CODE;
+            } else {
+              resultCode = 'CREATED';
+              runtimeState.orderRefunds.unshift({
+                id: `rfnd_${Date.now()}_${randomHex(3)}`,
+                orderNumber,
+                provider,
+                gatewayRefundId: refundId,
+                amountINR: normalizedAmountINR,
+                refundCurrency,
+                refundAmountSubunits: refundSubunits,
+                idempotencyKey: `webhook:${provider}:${refundId}`,
+                reason,
+                status: targetStatus,
+                errorMessage: targetStatus === 'failed' ? errorMessage || 'Gateway refund failed' : null,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+            }
           }
         }
       }
 
-      const processedRows = runtimeState.orderRefunds.filter(
-        (r) => r.orderNumber === orderNumber && r.status === 'processed',
+      const postActiveRows = runtimeState.orderRefunds.filter(
+        (r) => r.orderNumber === orderNumber && r.status !== 'merged',
       );
-      if (processedRows.length > 0) {
-        cumulativeSubunits = processedRows
-          .filter(
-            (r) =>
-              String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency,
-          )
-          .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
+      const postGwPairs = new Set(
+        postActiveRows
+          .filter((r) => r.gatewayRefundId)
+          .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`),
+      );
+      const processedRows = postActiveRows.filter((r) => r.status === 'processed');
+      const prPostProcessedSub = runtimeState.providerRefundLedger
+        .filter(
+          (pl) =>
+            pl.orderNumber === orderNumber &&
+            pl.status === 'processed' &&
+            String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency &&
+            !postGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
+        )
+        .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
+
+      if (processedRows.length > 0 || prPostProcessedSub > 0) {
+        cumulativeSubunits =
+          processedRows
+            .filter(
+              (r) =>
+                String(r.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency,
+            )
+            .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0) + prPostProcessedSub;
         const postProcessedINR = Number(
           processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0).toFixed(2),
         );
@@ -2808,7 +3038,6 @@ async function processVerifiedWebhookEvent(
       const parsedAmount = parseProviderAmountStrict({
         rawAmount: paymentEntity?.amount ?? orderEntity?.amount_paid,
         rawCurrency: paymentEntity?.currency ?? orderEntity?.currency,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'subunits',
         required: true,
       });
@@ -2942,7 +3171,6 @@ async function processVerifiedWebhookEvent(
       const parsedAuthAmt = parseProviderAmountStrict({
         rawAmount: paymentEntity?.amount,
         rawCurrency: paymentEntity?.currency,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'subunits',
         required: false,
       });
@@ -2991,7 +3219,6 @@ async function processVerifiedWebhookEvent(
       const parsedFailAmt = parseProviderAmountStrict({
         rawAmount: paymentEntity?.amount,
         rawCurrency: paymentEntity?.currency,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'subunits',
         required: false,
       });
@@ -3086,7 +3313,6 @@ async function processVerifiedWebhookEvent(
         const parsedRefundAmt = parseProviderAmountStrict({
           rawAmount: refundEntity.amount,
           rawCurrency: refundEntity.currency,
-          fallbackCurrency: expectedCurrency,
           unitMode: 'subunits',
           required: true,
         });
@@ -3128,6 +3354,7 @@ async function processVerifiedWebhookEvent(
           match,
           expectedCurrency,
           expectedSubunits,
+          { provider: 'razorpay', gatewayRefundId: refundId },
         );
         const refundINR = computeWebhookRefundInrEquivalent({
           refundSubunits,
@@ -3589,7 +3816,6 @@ async function processVerifiedWebhookEvent(
       const parsedStripeAmt = parseProviderAmountStrict({
         rawAmount: piObj?.amount_received ?? piObj?.amount,
         rawCurrency: piObj?.currency,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'subunits',
         required: true,
       });
@@ -3711,7 +3937,6 @@ async function processVerifiedWebhookEvent(
       const parsedFail = parseProviderAmountStrict({
         rawAmount: piObj?.amount,
         rawCurrency: piObj?.currency,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'subunits',
         required: false,
       });
@@ -3789,7 +4014,6 @@ async function processVerifiedWebhookEvent(
         const parsedRefundAmt = parseProviderAmountStrict({
           rawAmount: piObj?.amount,
           rawCurrency: piObj?.currency,
-          fallbackCurrency: expectedCurrency,
           unitMode: 'subunits',
           required: true,
         });
@@ -3831,6 +4055,7 @@ async function processVerifiedWebhookEvent(
           match,
           expectedCurrency,
           expectedSubunits,
+          { provider: 'stripe', gatewayRefundId: stripeRefundId },
         );
         const refundInrEquivalent = computeWebhookRefundInrEquivalent({
           refundSubunits,
@@ -4045,7 +4270,6 @@ async function processVerifiedWebhookEvent(
       const parsedCashfreeCap = parseProviderAmountStrict({
         rawAmount: paymentObj.payment_amount ?? orderObj.order_amount,
         rawCurrency: paymentObj.payment_currency ?? orderObj.order_currency,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'major',
         required: true,
       });
@@ -4166,7 +4390,6 @@ async function processVerifiedWebhookEvent(
       const parsedFailCf = parseProviderAmountStrict({
         rawAmount: paymentObj.payment_amount ?? orderObj.order_amount,
         rawCurrency: paymentObj.payment_currency ?? orderObj.order_currency,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'major',
         required: false,
       });
@@ -4229,7 +4452,6 @@ async function processVerifiedWebhookEvent(
         const parsedRefundCf = parseProviderAmountStrict({
           rawAmount: refundObj.refund_amount,
           rawCurrency: refundObj.refund_currency,
-          fallbackCurrency: expectedCurrency,
           unitMode: 'major',
           required: true,
         });
@@ -4271,6 +4493,7 @@ async function processVerifiedWebhookEvent(
           match,
           expectedCurrency,
           expectedSubunits,
+          { provider: 'cashfree', gatewayRefundId: cfRefundId },
         );
         const refundInrEquivalent = computeWebhookRefundInrEquivalent({
           refundSubunits,
@@ -4489,7 +4712,6 @@ async function processVerifiedWebhookEvent(
       const parsedPayPalCap = parseProviderAmountStrict({
         rawAmount: amountObj.value,
         rawCurrency: amountObj.currency_code,
-        fallbackCurrency: expectedCurrency,
         unitMode: 'major',
         required: true,
       });
@@ -4717,6 +4939,7 @@ async function processVerifiedWebhookEvent(
         match,
         expectedCurrency,
         expectedSubunits,
+        { provider: 'paypal', gatewayRefundId: refundId },
       );
       const refundInrEquivalent = computeWebhookRefundInrEquivalent({
         refundSubunits,
@@ -5445,73 +5668,114 @@ export async function handlePaymentRoutes(
         );
       }
 
-      const payloadText = existingWebhook.payload ? JSON.stringify(existingWebhook.payload) : '';
+      const { orderNumbers: extractedOrderNums, gatewayIds: extractedGatewayIds } =
+        extractWebhookOrderIdentifiers(whProvider, existingWebhook.payload);
       const gwOrderId = String(targetOrder.gatewayOrderId || '').trim();
       const gwPaymentId = String(targetOrder.gatewayPaymentId || '').trim();
-      let evidenceVerified =
-        Boolean(
-          existingWebhook.orderNumber &&
-            existingWebhook.orderNumber.trim().toUpperCase() === orderNumberHint.toUpperCase(),
-        ) ||
-        Boolean(payloadText && payloadText.includes(orderNumberHint)) ||
-        Boolean(gwOrderId && payloadText && payloadText.includes(gwOrderId)) ||
-        Boolean(gwPaymentId && payloadText && payloadText.includes(gwPaymentId));
+      const normalizedTargetOrderNum = orderNumberHint.trim().toUpperCase();
+      let evidenceVerified = false;
 
-      if (!evidenceVerified) {
-        const ledgerEntries = await listPaymentsForOrder(
-          env,
-          orderNumberHint,
-          typeof targetOrder.id === 'string' ? targetOrder.id : null,
-        );
-        evidenceVerified = ledgerEntries.some(
-          (p) =>
-            p.webhookEventId === whEventId ||
-            Boolean(p.gatewayOrderId && payloadText && payloadText.includes(p.gatewayOrderId)) ||
-            Boolean(p.gatewayPaymentId && payloadText && payloadText.includes(p.gatewayPaymentId)),
-        );
-      }
+      if (
+        extractedOrderNums.length === 0 ||
+        extractedOrderNums.includes(normalizedTargetOrderNum)
+      ) {
+        evidenceVerified =
+          Boolean(
+            existingWebhook.orderNumber &&
+              existingWebhook.orderNumber.trim().toUpperCase() === normalizedTargetOrderNum,
+          ) ||
+          extractedOrderNums.includes(normalizedTargetOrderNum) ||
+          (whProvider === 'cashfree' &&
+            extractedGatewayIds.some(
+              (id) => id.trim().toUpperCase() === normalizedTargetOrderNum,
+            )) ||
+          Boolean(gwOrderId && extractedGatewayIds.includes(gwOrderId)) ||
+          Boolean(gwPaymentId && extractedGatewayIds.includes(gwPaymentId));
 
-      if (!evidenceVerified && payloadText) {
-        if (isSupabaseConfigured(env)) {
-          const [refRes, dispRes] = await Promise.all([
-            supabaseAdminFetch(
-              env,
-              `order_refunds?order_number=eq.${encodeURIComponent(orderNumberHint)}&select=gateway_refund_id`,
-              { method: 'GET' },
-            ),
-            supabaseAdminFetch(
-              env,
-              `payment_disputes?order_number=eq.${encodeURIComponent(orderNumberHint)}&select=provider_dispute_id`,
-              { method: 'GET' },
-            ),
-          ]);
-          const refRows =
-            refRes && refRes.ok
-              ? ((await refRes.json().catch(() => [])) as Array<{ gateway_refund_id?: string }>)
-              : [];
-          const dispRows =
-            dispRes && dispRes.ok
-              ? ((await dispRes.json().catch(() => [])) as Array<{ provider_dispute_id?: string }>)
-              : [];
-          evidenceVerified =
-            refRows.some(
-              (r) => r.gateway_refund_id && payloadText.includes(String(r.gateway_refund_id)),
-            ) ||
-            dispRows.some(
-              (d) => d.provider_dispute_id && payloadText.includes(String(d.provider_dispute_id)),
-            );
-        } else {
-          evidenceVerified =
-            runtimeState.orderRefunds.some(
-              (r) =>
-                r.orderNumber === orderNumberHint &&
-                Boolean(r.gatewayRefundId && payloadText.includes(r.gatewayRefundId)),
-            ) ||
-            runtimeState.paymentDisputes.some(
-              (d) =>
-                d.orderNumber === orderNumberHint &&
-                Boolean(d.providerDisputeId && payloadText.includes(d.providerDisputeId)),
-            );
+        if (!evidenceVerified) {
+          const ledgerEntries = await listPaymentsForOrder(
+            env,
+            orderNumberHint,
+            typeof targetOrder.id === 'string' ? targetOrder.id : null,
+          );
+          evidenceVerified = ledgerEntries.some(
+            (p) =>
+              p.webhookEventId === whEventId ||
+              Boolean(p.gatewayOrderId && extractedGatewayIds.includes(p.gatewayOrderId.trim())) ||
+              Boolean(p.gatewayPaymentId && extractedGatewayIds.includes(p.gatewayPaymentId.trim())),
+          );
+        }
+
+        if (!evidenceVerified && extractedGatewayIds.length > 0) {
+          if (isSupabaseConfigured(env)) {
+            const [refRes, prRes, dispRes] = await Promise.all([
+              supabaseAdminFetch(
+                env,
+                `order_refunds?order_number=eq.${encodeURIComponent(orderNumberHint)}&select=gateway_refund_id,status`,
+                { method: 'GET' },
+              ),
+              supabaseAdminFetch(
+                env,
+                `provider_refund_ledger?order_number=eq.${encodeURIComponent(orderNumberHint)}&select=gateway_refund_id`,
+                { method: 'GET' },
+              ).catch(() => null),
+              supabaseAdminFetch(
+                env,
+                `payment_disputes?order_number=eq.${encodeURIComponent(orderNumberHint)}&select=provider_dispute_id`,
+                { method: 'GET' },
+              ),
+            ]);
+            const refRows =
+              refRes && refRes.ok
+                ? ((await refRes.json().catch(() => [])) as Array<{
+                    gateway_refund_id?: string;
+                    status?: string;
+                  }>)
+                : [];
+            const prRows =
+              prRes && prRes.ok
+                ? ((await prRes.json().catch(() => [])) as Array<{ gateway_refund_id?: string }>)
+                : [];
+            const dispRows =
+              dispRes && dispRes.ok
+                ? ((await dispRes.json().catch(() => [])) as Array<{ provider_dispute_id?: string }>)
+                : [];
+            evidenceVerified =
+              refRows.some(
+                (r) =>
+                  r.status !== 'merged' &&
+                  r.gateway_refund_id &&
+                  extractedGatewayIds.includes(String(r.gateway_refund_id).trim()),
+              ) ||
+              prRows.some(
+                (pl) =>
+                  pl.gateway_refund_id &&
+                  extractedGatewayIds.includes(String(pl.gateway_refund_id).trim()),
+              ) ||
+              dispRows.some(
+                (d) =>
+                  d.provider_dispute_id &&
+                  extractedGatewayIds.includes(String(d.provider_dispute_id).trim()),
+              );
+          } else {
+            evidenceVerified =
+              runtimeState.orderRefunds.some(
+                (r) =>
+                  r.orderNumber === orderNumberHint &&
+                  r.status !== 'merged' &&
+                  Boolean(r.gatewayRefundId && extractedGatewayIds.includes(r.gatewayRefundId.trim())),
+              ) ||
+              runtimeState.providerRefundLedger.some(
+                (pl) =>
+                  pl.orderNumber === orderNumberHint &&
+                  Boolean(pl.gatewayRefundId && extractedGatewayIds.includes(pl.gatewayRefundId.trim())),
+              ) ||
+              runtimeState.paymentDisputes.some(
+                (d) =>
+                  d.orderNumber === orderNumberHint &&
+                  Boolean(d.providerDisputeId && extractedGatewayIds.includes(d.providerDisputeId.trim())),
+              );
+          }
         }
       }
 
