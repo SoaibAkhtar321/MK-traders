@@ -734,4 +734,23 @@ export interface ProductReviewRecord {
   createdAt: string;
 }
 
-
+export interface UnresolvedWebhookRecord {
+  provider: string;
+  eventId: string;
+  eventType: string | null;
+  status: 'processing' | 'processed' | 'failed' | 'unresolved';
+  attemptCount: number;
+  reviewRequired: boolean;
+  quarantineReason: string | null;
+  lastError: string | null;
+  nextRetryAt: string | null;
+  orderNumber: string | null;
+  resolvedAt: string | null;
+  resolvedBy: string | null;
+  resolvedAction: string | null;
+  resolutionNotes: string | null;
+  startedAt: string;
+  processedAt: string | null;
+  updatedAt: string;
+  hasPayload: boolean;
+}

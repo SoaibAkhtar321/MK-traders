@@ -450,7 +450,9 @@ export type KnownDbErrorSentinel =
   | 'RETURN_QTY_EXCEEDS_REMAINING'
   | 'RETURN_ITEM_NOT_IN_ORDER'
   | 'IDEMPOTENCY_CONFLICT'
-  | 'DUPLICATE_KEY';
+  | 'DUPLICATE_KEY'
+  | 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT'
+  | 'REFUND_CURRENCY_MISMATCH';
 
 export interface SanitizedSupabaseError {
   safeMessage: string;
@@ -511,6 +513,10 @@ export async function inspectSupabaseError(
     sentinel = 'RETURN_ITEM_NOT_IN_ORDER';
   } else if (combined.includes('IDEMPOTENCY_CONFLICT')) {
     sentinel = 'IDEMPOTENCY_CONFLICT';
+  } else if (combined.includes('CROSS_ORDER_GATEWAY_REFUND_CONFLICT')) {
+    sentinel = 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT';
+  } else if (combined.includes('REFUND_CURRENCY_MISMATCH')) {
+    sentinel = 'REFUND_CURRENCY_MISMATCH';
   } else if (combined.includes('ORDER_NOT_FOUND')) {
     sentinel = 'ORDER_NOT_FOUND';
   } else if (pgCode === '23505' || combined.includes('DUPLICATE KEY')) {
@@ -666,6 +672,11 @@ export async function beginWebhookProcessing(
         nextRetryAt: null,
         resolvedAt: null,
         orderNumber: null,
+        reviewRequired: false,
+        quarantineReason: null,
+        resolvedBy: null,
+        resolvedAction: null,
+        resolutionNotes: null,
         payload: payload ? (sanitizeWebhookPayload(payload) as Record<string, unknown>) : null,
         startedAt: nowIso,
         processedAt: null,
@@ -731,10 +742,12 @@ export async function completeWebhookProcessing(
     runtimeState.webhookEvents.set(memKey, {
       ...existing,
       status: 'processed',
+      reviewRequired: false,
       lastError: null,
       nextRetryAt: null,
       processedAt: nowIso,
       resolvedAt: existing.resolvedAt || nowIso,
+      resolvedAction: existing.resolvedAction || 'auto_replayed',
       updatedAt: nowIso,
     });
   }
@@ -828,6 +841,354 @@ export async function deferWebhookProcessing(
     });
   }
   return true;
+}
+
+/**
+ * Phase 2d: Durably quarantine a malformed, mismatched, conflicting, or unrecoverable webhook
+ * as `status = 'unresolved'` with `review_required = true` and `quarantine_reason`.
+ * Never marks the event `processed` and returns `false` if Supabase persistence fails.
+ */
+export async function quarantineWebhookProcessing(
+  env: Env,
+  provider: string,
+  eventId: string,
+  quarantineReason: string,
+  errorMessage: string,
+  orderNumber?: string | null,
+  reviewRequired = true,
+): Promise<boolean> {
+  const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
+  const normalizedEventId = eventId.trim().slice(0, 200);
+  const memKey = `${normalizedProvider}:${normalizedEventId}`;
+  const nowIso = new Date().toISOString();
+  const safeReason = String(quarantineReason || 'MANUAL_REVIEW_REQUIRED').trim().slice(0, 120);
+  const safeError = String(errorMessage || 'Webhook quarantined for manual review').slice(0, 1000);
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(env, 'rpc/quarantine_webhook_processing', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: normalizedProvider,
+        p_event_id: normalizedEventId,
+        p_quarantine_reason: safeReason,
+        p_error: safeError,
+        p_order_number: orderNumber || null,
+        p_review_required: reviewRequired,
+      }),
+    });
+    if (!res || !res.ok) return false;
+    const rpcOk = (await res.json().catch(() => false)) as boolean;
+    if (!rpcOk) return false;
+  } else if (isProductionEnv(env)) {
+    return false;
+  }
+
+  runtimeState.processedWebhookIds.delete(memKey);
+  const existing = runtimeState.webhookEvents.get(memKey);
+  if (existing) {
+    if (existing.status === 'processed') {
+      return true;
+    }
+    runtimeState.webhookEvents.set(memKey, {
+      ...existing,
+      status: 'unresolved',
+      reviewRequired,
+      quarantineReason: safeReason,
+      lastError: safeError,
+      nextRetryAt: null,
+      orderNumber: orderNumber || existing.orderNumber || null,
+      processedAt: null,
+      updatedAt: nowIso,
+    });
+  } else {
+    runtimeState.webhookEvents.set(memKey, {
+      provider: normalizedProvider,
+      eventId: normalizedEventId,
+      eventType: null,
+      status: 'unresolved',
+      attemptCount: 1,
+      reviewRequired,
+      quarantineReason: safeReason,
+      lastError: safeError,
+      nextRetryAt: null,
+      resolvedAt: null,
+      orderNumber: orderNumber || null,
+      resolvedBy: null,
+      resolvedAction: null,
+      resolutionNotes: null,
+      payload: null,
+      startedAt: nowIso,
+      processedAt: null,
+      updatedAt: nowIso,
+    });
+  }
+  return true;
+}
+
+export interface UnresolvedWebhookItem {
+  provider: string;
+  eventId: string;
+  eventType: string | null;
+  status: 'processing' | 'processed' | 'failed' | 'unresolved';
+  attemptCount: number;
+  reviewRequired: boolean;
+  quarantineReason: string | null;
+  lastError: string | null;
+  nextRetryAt: string | null;
+  orderNumber: string | null;
+  resolvedAt: string | null;
+  resolvedBy: string | null;
+  resolvedAction: string | null;
+  resolutionNotes: string | null;
+  startedAt: string;
+  processedAt: string | null;
+  updatedAt: string;
+  hasPayload: boolean;
+}
+
+function mapSupabaseWebhookRow(r: Record<string, unknown>): UnresolvedWebhookItem {
+  const lastError = r.last_error ? String(r.last_error) : null;
+  const rawQuarantine = r.quarantine_reason ? String(r.quarantine_reason) : null;
+  const inferredQuarantine =
+    !rawQuarantine && lastError?.startsWith('POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED')
+      ? 'POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED'
+      : rawQuarantine;
+  return {
+    provider: String(r.provider || ''),
+    eventId: String(r.event_id || ''),
+    eventType: r.event_type ? String(r.event_type) : null,
+    status: (r.status as UnresolvedWebhookItem['status']) || 'unresolved',
+    attemptCount: Number(r.attempt_count || 1),
+    reviewRequired: Boolean(r.review_required) || Boolean(inferredQuarantine),
+    quarantineReason: inferredQuarantine,
+    lastError,
+    nextRetryAt: r.next_retry_at ? String(r.next_retry_at) : null,
+    orderNumber: r.order_number ? String(r.order_number) : null,
+    resolvedAt: r.resolved_at ? String(r.resolved_at) : null,
+    resolvedBy: r.resolved_by ? String(r.resolved_by) : null,
+    resolvedAction: r.resolved_action ? String(r.resolved_action) : null,
+    resolutionNotes: r.resolution_notes ? String(r.resolution_notes) : null,
+    startedAt: String(r.started_at || ''),
+    processedAt: r.processed_at ? String(r.processed_at) : null,
+    updatedAt: String(r.updated_at || ''),
+    hasPayload: Boolean(r.payload && typeof r.payload === 'object'),
+  };
+}
+
+export async function listUnresolvedWebhooks(
+  env: Env,
+  options: {
+    queue?: 'action_required' | 'resolved' | 'all';
+    provider?: string;
+    limit?: number;
+    offset?: number;
+  } = {},
+): Promise<{
+  ok: boolean;
+  items: UnresolvedWebhookItem[];
+  total: number;
+  source: 'supabase' | 'worker-memory';
+  error?: string;
+}> {
+  const queue = options.queue || 'action_required';
+  const provider = options.provider?.trim().toLowerCase() || '';
+  const limit = Math.max(1, Math.min(100, options.limit ?? 25));
+  const offset = Math.max(0, options.offset ?? 0);
+
+  if (isSupabaseConfigured(env)) {
+    const filters: string[] = [];
+    if (provider) {
+      filters.push(`provider=eq.${encodeURIComponent(provider)}`);
+    }
+    if (queue === 'action_required') {
+      filters.push('or=(status.in.(unresolved,failed),review_required.is.true)');
+    } else if (queue === 'resolved') {
+      filters.push('status=eq.processed&resolved_action=not.is.null');
+    }
+
+    const query = [
+      ...filters,
+      'select=provider,event_id,event_type,status,attempt_count,review_required,quarantine_reason,last_error,next_retry_at,order_number,resolved_at,resolved_by,resolved_action,resolution_notes,started_at,processed_at,updated_at,payload',
+      'order=updated_at.desc',
+      `limit=${limit}`,
+      `offset=${offset}`,
+    ].join('&');
+
+    const res = await supabaseAdminFetch(env, `processed_webhooks?${query}`, {
+      method: 'GET',
+      headers: { Prefer: 'count=exact' },
+    });
+    if (!res || !res.ok) {
+      const inspected = await inspectSupabaseError(
+        'list_unresolved_webhooks',
+        res,
+        'Unable to load unresolved webhook queue.',
+      );
+      return { ok: false, items: [], total: 0, source: 'supabase', error: inspected.safeMessage };
+    }
+    const rows = (await res.json().catch(() => [])) as Record<string, unknown>[];
+    const rangeHeader = res.headers.get('content-range') || '';
+    const slashIdx = rangeHeader.indexOf('/');
+    const parsedTotal = slashIdx >= 0 ? Number(rangeHeader.slice(slashIdx + 1)) : rows.length;
+    const total = Number.isFinite(parsedTotal) ? parsedTotal : rows.length;
+
+    return {
+      ok: true,
+      items: rows.map(mapSupabaseWebhookRow),
+      total,
+      source: 'supabase',
+    };
+  }
+
+  let items: UnresolvedWebhookItem[] = Array.from(runtimeState.webhookEvents.values()).map((r) => {
+    const inferredQuarantine =
+      !r.quarantineReason && r.lastError?.startsWith('POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED')
+        ? 'POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED'
+        : r.quarantineReason || null;
+    return {
+      provider: r.provider,
+      eventId: r.eventId,
+      eventType: r.eventType,
+      status: r.status,
+      attemptCount: r.attemptCount,
+      reviewRequired: Boolean(r.reviewRequired) || Boolean(inferredQuarantine),
+      quarantineReason: inferredQuarantine,
+      lastError: r.lastError,
+      nextRetryAt: r.nextRetryAt || null,
+      orderNumber: r.orderNumber || null,
+      resolvedAt: r.resolvedAt || null,
+      resolvedBy: r.resolvedBy || null,
+      resolvedAction: r.resolvedAction || null,
+      resolutionNotes: r.resolutionNotes || null,
+      startedAt: r.startedAt,
+      processedAt: r.processedAt,
+      updatedAt: r.updatedAt,
+      hasPayload: Boolean(r.payload && typeof r.payload === 'object'),
+    };
+  });
+
+  if (provider) {
+    items = items.filter((w) => w.provider.toLowerCase() === provider);
+  }
+  if (queue === 'action_required') {
+    items = items.filter(
+      (w) => w.status === 'unresolved' || w.status === 'failed' || w.reviewRequired,
+    );
+  } else if (queue === 'resolved') {
+    items = items.filter((w) => w.status === 'processed' && Boolean(w.resolvedAction));
+  }
+
+  items.sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''));
+
+  return {
+    ok: true,
+    items: items.slice(offset, offset + limit),
+    total: items.length,
+    source: 'worker-memory',
+  };
+}
+
+export async function resolveUnresolvedWebhookEvent(
+  env: Env,
+  params: {
+    provider: string;
+    eventId: string;
+    action: 'mark_resolved' | 'dismiss';
+    actorUserId: string | null;
+    resolutionNotes?: string | null;
+    orderNumber?: string | null;
+  },
+): Promise<{
+  ok: boolean;
+  code: string;
+  status?: string | null;
+  resolvedAction?: string | null;
+  resolvedAt?: string | null;
+  error?: string;
+}> {
+  const provider = params.provider.trim().toLowerCase().slice(0, 32);
+  const eventId = params.eventId.trim().slice(0, 200);
+  const memKey = `${provider}:${eventId}`;
+
+  if (isSupabaseConfigured(env)) {
+    const isUuid =
+      typeof params.actorUserId === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(params.actorUserId);
+    const res = await supabaseAdminFetch(env, 'rpc/resolve_unresolved_webhook_event_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_provider: provider,
+        p_event_id: eventId,
+        p_action: params.action,
+        p_actor_user_id: isUuid ? params.actorUserId : null,
+        p_resolution_notes: params.resolutionNotes || null,
+        p_order_number: params.orderNumber || null,
+      }),
+    });
+    if (!res || !res.ok) {
+      const inspected = await inspectSupabaseError(
+        'resolve_unresolved_webhook',
+        res,
+        'Unable to update webhook resolution status.',
+      );
+      return { ok: false, code: 'RESOLVE_RPC_FAILED', error: inspected.safeMessage };
+    }
+    const rows = (await res.json().catch(() => [])) as Array<{
+      ok?: boolean;
+      code?: string;
+      status?: string;
+      resolved_action?: string;
+      resolved_at?: string;
+    }>;
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    if (!row || row.ok !== true) {
+      return {
+        ok: false,
+        code: row?.code || 'RESOLVE_REJECTED',
+        status: row?.status || null,
+      };
+    }
+    runtimeState.processedWebhookIds.add(memKey);
+    return {
+      ok: true,
+      code: row.code || 'RESOLVED',
+      status: row.status || 'processed',
+      resolvedAction: row.resolved_action || params.action,
+      resolvedAt: row.resolved_at || new Date().toISOString(),
+    };
+  }
+
+  return withKeyLock(`webhook:${memKey}`, async () => {
+    const existing = runtimeState.webhookEvents.get(memKey);
+    if (!existing) {
+      return { ok: false, code: 'WEBHOOK_NOT_FOUND' };
+    }
+    if (existing.status === 'processed') {
+      return { ok: false, code: 'ALREADY_RESOLVED', status: existing.status };
+    }
+    const nowIso = new Date().toISOString();
+    runtimeState.processedWebhookIds.add(memKey);
+    runtimeState.webhookEvents.set(memKey, {
+      ...existing,
+      status: 'processed',
+      reviewRequired: false,
+      nextRetryAt: null,
+      processedAt: existing.processedAt || nowIso,
+      resolvedAt: nowIso,
+      resolvedBy: params.actorUserId || existing.resolvedBy || null,
+      resolvedAction: params.action,
+      resolutionNotes: params.resolutionNotes || existing.resolutionNotes || null,
+      orderNumber: params.orderNumber || existing.orderNumber || null,
+      updatedAt: nowIso,
+    });
+    return {
+      ok: true,
+      code: 'RESOLVED',
+      status: 'processed',
+      resolvedAction: params.action,
+      resolvedAt: nowIso,
+    };
+  });
 }
 
 /**

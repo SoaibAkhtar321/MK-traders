@@ -137,6 +137,11 @@ export interface WebhookProcessingRecord {
   nextRetryAt?: string | null;
   resolvedAt?: string | null;
   orderNumber?: string | null;
+  reviewRequired?: boolean;
+  quarantineReason?: string | null;
+  resolvedBy?: string | null;
+  resolvedAction?: string | null;
+  resolutionNotes?: string | null;
   payload?: Record<string, unknown> | null;
   startedAt: string;
   processedAt: string | null;

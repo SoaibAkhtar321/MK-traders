@@ -19,7 +19,10 @@ import {
   fetchAdminDisputes,
   fetchAdminPaymentChecklist,
   fetchAdminPaymentsLedger,
+  fetchAdminUnresolvedWebhooks,
   patchAdminGatewaySettings,
+  resolveAdminUnresolvedWebhook,
+  retryAdminUnresolvedWebhook,
   triggerAdminPaymentReconcile,
 } from '../../services/paymentGateway';
 import {
@@ -29,6 +32,7 @@ import {
   PaymentMethodId,
   PaymentReconcileResult,
   PaymentSetupChecklist,
+  UnresolvedWebhookRecord,
 } from '../../types/store';
 
 interface AdminPaymentsTabProps {
@@ -63,19 +67,27 @@ export function AdminPaymentsTab({
   const [checklist, setChecklist] = useState<PaymentSetupChecklist | null>(null);
   const [ledgerRows, setLedgerRows] = useState<PaymentLedgerRecord[]>([]);
   const [disputeRows, setDisputeRows] = useState<PaymentDisputeRecord[]>([]);
+  const [unresolvedWebhooks, setUnresolvedWebhooks] = useState<UnresolvedWebhookRecord[]>([]);
+  const [webhookQueueFilter, setWebhookQueueFilter] = useState<
+    'action_required' | 'resolved' | 'all'
+  >('action_required');
+  const [webhookNotesByKey, setWebhookNotesByKey] = useState<Record<string, string>>({});
+  const [webhookBusyKey, setWebhookBusyKey] = useState<string | null>(null);
   const [reconciling, setReconciling] = useState(false);
   const [lastReconcile, setLastReconcile] = useState<PaymentReconcileResult | null>(null);
 
   const loadChecklist = useCallback(async () => {
-    const [chkRes, ledgerRes, disputesRes] = await Promise.all([
+    const [chkRes, ledgerRes, disputesRes, webhooksRes] = await Promise.all([
       fetchAdminPaymentChecklist(adminToken),
       fetchAdminPaymentsLedger(adminToken, { limit: 20 }),
       fetchAdminDisputes(adminToken, { limit: 20 }),
+      fetchAdminUnresolvedWebhooks(adminToken, { queue: webhookQueueFilter, limit: 25 }),
     ]);
     if (chkRes) setChecklist(chkRes);
     if (ledgerRes) setLedgerRows(ledgerRes.payments);
     if (disputesRes) setDisputeRows(disputesRes.disputes);
-  }, [adminToken]);
+    if (webhooksRes) setUnresolvedWebhooks(webhooksRes.items);
+  }, [adminToken, webhookQueueFilter]);
 
   useEffect(() => {
     setOrigin(window.location.origin);
@@ -144,6 +156,53 @@ export function AdminPaymentsTab({
 
   const handleFullRefresh = async () => {
     await Promise.all([onRefresh(), loadChecklist()]);
+  };
+
+  const handleRetryWebhook = async (item: UnresolvedWebhookRecord) => {
+    const key = `${item.provider}:${item.eventId}`;
+    setWebhookBusyKey(key);
+    const res = await retryAdminUnresolvedWebhook(adminToken, item.provider, item.eventId);
+    setWebhookBusyKey(null);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    showToast(
+      res.kind === 'processed'
+        ? `Webhook ${item.eventId} replayed cleanly.`
+        : `Webhook ${item.eventId} remains unresolved (${res.kind}).`,
+    );
+    await loadChecklist();
+  };
+
+  const handleResolveWebhook = async (
+    item: UnresolvedWebhookRecord,
+    action: 'mark_resolved' | 'dismiss',
+  ) => {
+    const key = `${item.provider}:${item.eventId}`;
+    const notes = (webhookNotesByKey[key] || '').trim();
+    setWebhookBusyKey(key);
+    const res = await resolveAdminUnresolvedWebhook(adminToken, item.provider, item.eventId, {
+      action,
+      resolutionNotes: notes || undefined,
+      orderNumber: item.orderNumber || undefined,
+    });
+    setWebhookBusyKey(null);
+    if (!res.ok) {
+      showToast(res.error);
+      return;
+    }
+    showToast(
+      action === 'dismiss'
+        ? `Webhook ${item.eventId} dismissed and removed from retry queue.`
+        : `Webhook ${item.eventId} marked manually resolved.`,
+    );
+    setWebhookNotesByKey((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    await loadChecklist();
   };
 
   const providerCards = [
@@ -637,6 +696,158 @@ export function AdminPaymentsTab({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Quarantined & Unresolved Webhook Review Queue */}
+      <div className="bg-white rounded-xl border border-[#DFD7C8] overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#EFEAE0] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-[#141914]">
+              Quarantined &amp; Unresolved Webhook Review Queue
+            </h3>
+            <p className="text-[11px] text-[#2E352D] mt-0.5">
+              Malicious, malformed, cross-order refund conflict, currency mismatch, or review-flagged webhook events isolated from automatic cron replay until verified by an administrator.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'action_required', label: 'Action Required' },
+                { id: 'resolved', label: 'Resolved' },
+                { id: 'all', label: 'All' },
+              ] as const
+            ).map((tab) => {
+              const active = webhookQueueFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setWebhookQueueFilter(tab.id)}
+                  className={`h-8 px-3 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#173F32] text-white'
+                      : 'bg-[#F8F6F1] border border-[#D4CBB9] text-[#141914] hover:border-[#173F32]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {unresolvedWebhooks.length === 0 ? (
+          <div className="p-6 text-xs text-[#2E352D] text-center">
+            No {webhookQueueFilter === 'resolved' ? 'resolved' : webhookQueueFilter === 'all' ? '' : 'unresolved or quarantined '}webhook events in this queue.
+          </div>
+        ) : (
+          <div className="divide-y divide-[#EFEAE0]">
+            {unresolvedWebhooks.map((item) => {
+              const rowKey = `${item.provider}:${item.eventId}`;
+              const isBusy = webhookBusyKey === rowKey;
+              const isResolved = Boolean(item.resolvedAt || item.status === 'processed');
+              return (
+                <div key={rowKey} className="p-4 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded bg-[#F4F0E7] border border-[#D4CBB9] text-[10.5px] font-bold uppercase text-[#141914]">
+                          {item.provider}
+                        </span>
+                        <span className="font-mono font-bold text-[#141914] break-all">
+                          {item.eventId}
+                        </span>
+                        {item.eventType && (
+                          <span className="text-[11px] text-[#2E352D] font-mono">
+                            ({item.eventType})
+                          </span>
+                        )}
+                        {item.orderNumber && (
+                          <span className="px-2 py-0.5 rounded bg-[#EDF3EF] border border-[#173F32]/25 text-[10.5px] font-mono font-bold text-[#173F32]">
+                            {item.orderNumber}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#2E352D]">
+                        <span>
+                          Status: <strong className="uppercase text-[#141914]">{item.status}</strong>
+                        </span>
+                        <span>·</span>
+                        <span>
+                          Attempts: <strong className="text-[#141914]">{item.attemptCount}</strong>
+                        </span>
+                        {item.reviewRequired && (
+                          <>
+                            <span>·</span>
+                            <span className="px-2 py-0.5 rounded bg-[#FAF2E1] border border-[#C4A46A] text-[#4E3611] font-bold uppercase text-[10px]">
+                              {item.quarantineReason || 'REVIEW_REQUIRED'}
+                            </span>
+                          </>
+                        )}
+                        {item.resolvedAction && (
+                          <>
+                            <span>·</span>
+                            <span className="px-2 py-0.5 rounded bg-[#EDF3EF] border border-[#173F32]/30 text-[#173F32] font-bold uppercase text-[10px]">
+                              {item.resolvedAction}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      {item.lastError && (
+                        <p className="text-[11.5px] text-[#8F2420] bg-[#FDF5F5] border border-[#EBCBCB] rounded px-2.5 py-1.5 break-words">
+                          {item.lastError}
+                        </p>
+                      )}
+                      {item.resolutionNotes && (
+                        <p className="text-[11px] text-[#2E352D]">
+                          <strong>Resolution note:</strong> {item.resolutionNotes}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {!isResolved && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        placeholder="Optional resolution notes (e.g. verified in Razorpay dashboard)..."
+                        value={webhookNotesByKey[rowKey] || ''}
+                        onChange={(e) =>
+                          setWebhookNotesByKey((prev) => ({ ...prev, [rowKey]: e.target.value }))
+                        }
+                        className="flex-1 min-w-[220px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] text-[#141914]"
+                      />
+                      <button
+                        type="button"
+                        disabled={isBusy || !item.hasPayload}
+                        onClick={() => handleRetryWebhook(item)}
+                        className="h-8 px-3 rounded-md border border-[#173F32] text-[#173F32] hover:bg-[#EDF3EF] text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Retry Replay
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleResolveWebhook(item, 'mark_resolved')}
+                        className="h-8 px-3 rounded-md bg-[#173F32] hover:bg-[#102B24] text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Mark Resolved
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleResolveWebhook(item, 'dismiss')}
+                        className="h-8 px-3 rounded-md border border-[#C9BFA9] bg-[#F8F6F1] hover:border-[#8F2420] hover:text-[#8F2420] text-[#141914] text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

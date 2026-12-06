@@ -355,7 +355,7 @@ describe('N2 — Positive-subunit refunds & non-fabricated INR conversion across
     const rzpOrder = findRuntimeOrder('MKT-N2-PAISE-RZP')!;
     expect(rzpOrder.paymentStatus).toBe('partially_refunded');
     expect(rzpOrder.refundedSubunits).toBe(40);
-    expect(rzpOrder.refundedINR).toBe(0); // NOT fabricated to ₹1!
+    expect(rzpOrder.refundedINR).toBe(0.4); // F4: exact 2-decimal precision (NOT truncated to 0, NOT fabricated to 1)
 
     // Cashfree 0.40 INR refund
     runtimeState.orders.push(
@@ -387,7 +387,7 @@ describe('N2 — Positive-subunit refunds & non-fabricated INR conversion across
     expect(cfRefunds[0].refundAmountSubunits).toBe(40);
     expect(cfRefunds[0].amountINR).toBe(0.4);
     expect(findRuntimeOrder('MKT-N2-PAISE-CF')!.paymentStatus).toBe('partially_refunded');
-    expect(findRuntimeOrder('MKT-N2-PAISE-CF')!.refundedINR).toBe(0);
+    expect(findRuntimeOrder('MKT-N2-PAISE-CF')!.refundedINR).toBe(0.4); // F4: exact 2-decimal precision
   });
 
   it('defers positive-subunit refund whose INR equivalent rounds to 0.00 for manual review instead of discarding or fabricating INR 1 (Stripe)', async () => {
@@ -560,7 +560,7 @@ describe('N2 — Positive-subunit refunds & non-fabricated INR conversion across
     expect(refunds[0].amountINR).toBe(0.01);
     expect(refunds[0].refundAmountSubunits).toBe(1);
     expect(findRuntimeOrder('MKT-N2-RECONCILE-001')!.paymentStatus).toBe('partially_refunded');
-    expect(findRuntimeOrder('MKT-N2-RECONCILE-001')!.refundedINR).toBe(0);
+    expect(findRuntimeOrder('MKT-N2-RECONCILE-001')!.refundedINR).toBe(0.01); // F4: exact 2-decimal precision
   });
 
   it('distinguishes genuine zero-subunit refund from tiny-positive refund (PayPal & Razorpay)', async () => {

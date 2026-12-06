@@ -1257,7 +1257,7 @@ export async function updateAuthoritativeOrder(
           courier_name: order.courierName ? String(order.courierName) : null,
           tracking_number: order.trackingNumber ? String(order.trackingNumber) : null,
           fulfillment_notes: order.fulfillmentNotes ? String(order.fulfillmentNotes) : null,
-          refunded_inr: Math.max(0, Math.round(Number(order.refundedINR) || 0)),
+          refunded_inr: Number(Math.max(0, Number(order.refundedINR) || 0).toFixed(2)),
           dispute_status: order.disputeStatus ? String(order.disputeStatus) : 'none',
           payment_proof_key: order.paymentProofKey ? String(order.paymentProofKey) : null,
           payment_proof_uploaded_at: order.paymentProofUploadedAt
@@ -3434,10 +3434,32 @@ export async function handleOrderRoutes(
         ? Math.round(existing.providerAmountSubunits)
         : Math.round(orderTotal * 100);
 
+    const ledgerEntries = await listPaymentsForOrder(
+      env,
+      orderNumber,
+      typeof existing.id === 'string' ? existing.id : null,
+    );
+    const capturedPaymentEntry = ledgerEntries.find((entry) =>
+      ['captured', 'partially_refunded', 'fully_refunded', 'refunded'].includes(
+        String(entry.status || '').toLowerCase(),
+      ),
+    );
+    const capturedCurrency = capturedPaymentEntry?.currency
+      ? String(capturedPaymentEntry.currency).trim().toUpperCase()
+      : null;
+
+    if (capturedCurrency && capturedCurrency !== orderCurrency) {
+      return jsonError(
+        `Order currency "${orderCurrency}" conflicts with captured payment ledger currency "${capturedCurrency}".`,
+        400,
+        'REFUND_CURRENCY_MISMATCH',
+      );
+    }
+
     // Optional explicit currency check (prevents refunding in wrong currency)
     if (typeof parsed.data.currency === 'string' && parsed.data.currency.trim()) {
       const requestedCurrency = parsed.data.currency.trim().toUpperCase();
-      if (requestedCurrency !== orderCurrency) {
+      if (requestedCurrency !== orderCurrency || (capturedCurrency && requestedCurrency !== capturedCurrency)) {
         return jsonError(
           `Refund currency "${requestedCurrency}" does not match order payment currency "${orderCurrency}".`,
           400,
@@ -3506,16 +3528,29 @@ export async function handleOrderRoutes(
     }
 
     const sumReservedSubunits = existingRefundRows
-      .filter((r) => r.status === 'processed' || r.status === 'pending' || r.status === 'unknown')
-      .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || Math.round((Number(r.amountINR) || 0) * 100)), 0);
-    const sumProcessedINR = existingRefundRows
-      .filter((r) => r.status === 'processed')
-      .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0);
-    const sumReservedINR = existingRefundRows
-      .filter((r) => r.status === 'processed' || r.status === 'pending' || r.status === 'unknown')
-      .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0);
+      .filter(
+        (r) =>
+          (r.status === 'processed' || r.status === 'pending' || r.status === 'unknown') &&
+          String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
+      )
+      .reduce(
+        (sum, r) => sum + (Number(r.refundAmountSubunits) || Math.round((Number(r.amountINR) || 0) * 100)),
+        0,
+      );
+    const sumProcessedINR = Number(
+      existingRefundRows
+        .filter((r) => r.status === 'processed')
+        .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0)
+        .toFixed(2),
+    );
+    const sumReservedINR = Number(
+      existingRefundRows
+        .filter((r) => r.status === 'processed' || r.status === 'pending' || r.status === 'unknown')
+        .reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0)
+        .toFixed(2),
+    );
 
-    const legacyRefundedINR = Math.max(0, Number(existing.refundedINR) || 0);
+    const legacyRefundedINR = Number(Math.max(0, Number(existing.refundedINR) || 0).toFixed(2));
     const alreadyReservedSubunits =
       sumReservedSubunits > 0
         ? Math.min(orderTotalSubunits, sumReservedSubunits)
@@ -3524,23 +3559,34 @@ export async function handleOrderRoutes(
         : 0;
     const alreadyReservedINR = Math.max(legacyRefundedINR, sumReservedINR);
     const remainingRefundableSubunits = Math.max(0, orderTotalSubunits - alreadyReservedSubunits);
-    const remainingRefundableINR = Math.max(0, orderTotal - alreadyReservedINR);
+    const remainingRefundableINR = Number(Math.max(0, orderTotal - alreadyReservedINR).toFixed(2));
 
-    // Compute requested minor-unit amount cleanly
+    // Compute requested minor-unit amount cleanly without fabricating ₹1 or truncating sub-rupee INR refunds
     let refundSubunits: number;
     let requestedAmountINR: number;
     if (parsed.data.amountSubunits !== undefined && parsed.data.amountSubunits !== null) {
-      const parsedSubunits = Math.round(Number(parsed.data.amountSubunits));
-      if (!Number.isFinite(parsedSubunits) || parsedSubunits <= 0) {
-        return jsonError('Refund amount must be positive.', 400, 'INVALID_REFUND_AMOUNT');
+      const parsedSubunitsNum = Number(parsed.data.amountSubunits);
+      if (
+        !Number.isFinite(parsedSubunitsNum) ||
+        !Number.isInteger(parsedSubunitsNum) ||
+        parsedSubunitsNum <= 0
+      ) {
+        return jsonError(
+          'Refund amount in minor units must be a positive integer.',
+          400,
+          'INVALID_REFUND_AMOUNT',
+        );
       }
-      refundSubunits = parsedSubunits;
-      requestedAmountINR =
-        remainingRefundableSubunits > 0 && refundSubunits >= remainingRefundableSubunits
-          ? remainingRefundableINR
-          : orderTotalSubunits > 0
-          ? Math.max(1, Math.round((refundSubunits / orderTotalSubunits) * orderTotal))
-          : Math.round(refundSubunits / 100);
+      refundSubunits = parsedSubunitsNum;
+      if (remainingRefundableSubunits > 0 && refundSubunits >= remainingRefundableSubunits) {
+        requestedAmountINR = remainingRefundableINR;
+      } else if (orderCurrency === 'INR') {
+        requestedAmountINR = Number((refundSubunits / 100).toFixed(2));
+      } else if (orderTotalSubunits > 0) {
+        requestedAmountINR = Number(((refundSubunits / orderTotalSubunits) * orderTotal).toFixed(2));
+      } else {
+        requestedAmountINR = 0;
+      }
     } else {
       const requestedAmount =
         parsed.data.amountINR !== undefined && parsed.data.amountINR !== null
@@ -3549,13 +3595,24 @@ export async function handleOrderRoutes(
       if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
         return jsonError('Refund amount must be greater than ₹0.', 400, 'INVALID_REFUND_AMOUNT');
       }
-      requestedAmountINR = requestedAmount;
-      refundSubunits =
-        remainingRefundableINR > 0 && requestedAmountINR >= remainingRefundableINR
-          ? remainingRefundableSubunits
-          : orderTotal > 0
-          ? Math.max(1, Math.round((requestedAmountINR / orderTotal) * orderTotalSubunits))
-          : Math.round(requestedAmountINR * 100);
+      requestedAmountINR = Number(requestedAmount.toFixed(2));
+      if (remainingRefundableINR > 0 && requestedAmountINR >= remainingRefundableINR) {
+        refundSubunits = remainingRefundableSubunits;
+      } else if (orderCurrency === 'INR') {
+        refundSubunits = Math.round(requestedAmountINR * 100);
+      } else if (orderTotal > 0) {
+        refundSubunits = Math.round((requestedAmountINR / orderTotal) * orderTotalSubunits);
+      } else {
+        refundSubunits = 0;
+      }
+    }
+
+    if (requestedAmountINR < 0.01 || refundSubunits <= 0) {
+      return jsonError(
+        'Refund amount converts to less than ₹0.01 INR and cannot be processed automatically.',
+        400,
+        'INVALID_REFUND_AMOUNT',
+      );
     }
 
     const reason =
@@ -4053,7 +4110,7 @@ export async function handleOrderRoutes(
     // PHASE 3: Finalize the reserved refund record atomically
     const finalizedAt = new Date().toISOString();
     let cumulativeRefundedSubunits = 0;
-    let cumulativeRefundedINR = Math.round(sumProcessedINR);
+    let cumulativeRefundedINR = Number(sumProcessedINR.toFixed(2));
     let nextPaymentStatus: PaymentStatusValue = (existing.paymentStatus as PaymentStatusValue) || 'paid';
 
     if (isSupabaseConfigured(env)) {
@@ -4081,6 +4138,7 @@ export async function handleOrderRoutes(
       }
       const finRows = (await finRes.json().catch(() => [])) as Array<{
         ok?: boolean;
+        code?: string;
         status?: string;
         cumulative_refunded_subunits?: number;
         cumulative_refunded_inr?: number;
@@ -4088,10 +4146,17 @@ export async function handleOrderRoutes(
       }>;
       const finRow = Array.isArray(finRows) ? finRows[0] : finRows;
       if (!finRow || finRow.ok !== true) {
+        if (finRow?.code === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT') {
+          return jsonError(
+            'Gateway refund ID belongs to a different order; refund finalization aborted.',
+            409,
+            'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+          );
+        }
         return jsonError(
           `Refund finalization was rejected by database state protection (current status: ${finRow?.status || 'unknown'}). Run reconciliation to verify final state.`,
           409,
-          'REFUND_FINALIZE_CONFLICT',
+          finRow?.code || 'REFUND_FINALIZE_CONFLICT',
         );
       }
       cumulativeRefundedSubunits = Number(finRow.cumulative_refunded_subunits || 0);
@@ -4101,10 +4166,24 @@ export async function handleOrderRoutes(
       }
     } else {
       let localTerminalConflict = false;
+      let localCrossOrderConflict = false;
       let localConflictStatus = 'unknown';
       await withKeyLock(`order_refund:${orderNumber}`, async () => {
         const target = runtimeState.orderRefunds.find((r) => r.id === reservedRefundId);
         if (target) {
+          if (gatewayRefundId) {
+            const crossOrderDup = runtimeState.orderRefunds.find(
+              (r) =>
+                r.provider === provider &&
+                r.gatewayRefundId === gatewayRefundId &&
+                r.id !== reservedRefundId &&
+                r.orderNumber !== orderNumber,
+            );
+            if (crossOrderDup) {
+              localCrossOrderConflict = true;
+              return;
+            }
+          }
           if (
             (target.status === 'processed' && gatewayOutcome !== 'processed') ||
             (target.status === 'failed' && gatewayOutcome !== 'failed')
@@ -4121,16 +4200,19 @@ export async function handleOrderRoutes(
         const processedRows = runtimeState.orderRefunds.filter(
           (r) => r.orderNumber === orderNumber && r.status === 'processed',
         );
-        cumulativeRefundedSubunits = processedRows.reduce(
-          (sum, r) => sum + (Number(r.refundAmountSubunits) || 0),
-          0,
-        );
-        cumulativeRefundedINR = Math.min(
-          orderTotal,
-          Math.round(processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0)),
+        cumulativeRefundedSubunits = processedRows
+          .filter(
+            (r) => String(r.refundCurrency || orderCurrency).toUpperCase() === orderCurrency,
+          )
+          .reduce((sum, r) => sum + (Number(r.refundAmountSubunits) || 0), 0);
+        cumulativeRefundedINR = Number(
+          Math.min(
+            orderTotal,
+            processedRows.reduce((sum, r) => sum + (Number(r.amountINR) || 0), 0),
+          ).toFixed(2),
         );
         if (cumulativeRefundedSubunits <= 0) {
-          cumulativeRefundedINR = Math.round(legacyRefundedINR);
+          cumulativeRefundedINR = Number(legacyRefundedINR.toFixed(2));
           nextPaymentStatus = (existing.paymentStatus as PaymentStatusValue) || 'paid';
         } else if (
           cumulativeRefundedSubunits >= orderTotalSubunits ||
@@ -4141,6 +4223,13 @@ export async function handleOrderRoutes(
           nextPaymentStatus = 'partially_refunded';
         }
       });
+      if (localCrossOrderConflict) {
+        return jsonError(
+          'Gateway refund ID belongs to a different order; refund finalization aborted.',
+          409,
+          'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+        );
+      }
       if (localTerminalConflict) {
         return jsonError(
           `Refund finalization rejected: record is already in terminal status "${localConflictStatus}".`,

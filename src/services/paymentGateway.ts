@@ -22,6 +22,7 @@ import {
   ShippingProviderStatus,
   StockMovementRecord,
   TradeEnquiryRecord,
+  UnresolvedWebhookRecord,
 } from '../types/store';
 
 export interface CreatePaymentOrderPayload {
@@ -1863,5 +1864,120 @@ export async function uploadBankTransferProof(
   }
 }
 
+export async function fetchAdminUnresolvedWebhooks(
+  adminToken: string,
+  params?: {
+    page?: number;
+    limit?: number;
+    queue?: 'action_required' | 'resolved' | 'all';
+    provider?: string;
+  },
+): Promise<{
+  items: UnresolvedWebhookRecord[];
+  pagination: PaginationMeta;
+  source: string;
+} | null> {
+  try {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.queue) qs.set('queue', params.queue);
+    if (params?.provider) qs.set('provider', params.provider);
+    const res = await fetch(`/api/admin/payments/unresolved-webhooks?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return {
+      items: Array.isArray(data?.items) ? (data.items as UnresolvedWebhookRecord[]) : [],
+      pagination: (data?.pagination || {
+        page: 1,
+        limit: 25,
+        total: 0,
+        totalPages: 1,
+      }) as PaginationMeta,
+      source: String(data?.source || 'worker-memory'),
+    };
+  } catch {
+    return null;
+  }
+}
 
+export async function retryAdminUnresolvedWebhook(
+  adminToken: string,
+  provider: string,
+  eventId: string,
+): Promise<
+  | { ok: true; kind: string; statusCode: number; result?: Record<string, unknown> }
+  | { ok: false; error: string; code?: string }
+> {
+  try {
+    const res = await fetch(
+      `/api/admin/payments/unresolved-webhooks/${encodeURIComponent(provider)}/${encodeURIComponent(eventId)}/retry`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+        },
+      },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data?.error || 'Could not retry webhook event.',
+        code: typeof data?.code === 'string' ? data.code : undefined,
+      };
+    }
+    return {
+      ok: true,
+      kind: String(data?.kind || 'processed'),
+      statusCode: Number(data?.statusCode || res.status),
+      result:
+        data?.result && typeof data.result === 'object'
+          ? (data.result as Record<string, unknown>)
+          : undefined,
+    };
+  } catch {
+    return { ok: false, error: 'Network error while retrying webhook event.' };
+  }
+}
 
+export async function resolveAdminUnresolvedWebhook(
+  adminToken: string,
+  provider: string,
+  eventId: string,
+  payload: {
+    action: 'mark_resolved' | 'dismiss';
+    resolutionNotes?: string;
+    orderNumber?: string;
+  },
+): Promise<{ ok: true; record?: UnresolvedWebhookRecord } | { ok: false; error: string; code?: string }> {
+  try {
+    const res = await fetch(
+      `/api/admin/payments/unresolved-webhooks/${encodeURIComponent(provider)}/${encodeURIComponent(eventId)}/resolve`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(payload),
+      },
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data?.error || 'Could not resolve webhook event.',
+        code: typeof data?.code === 'string' ? data.code : undefined,
+      };
+    }
+    return {
+      ok: true,
+      record: data?.record ? (data.record as UnresolvedWebhookRecord) : undefined,
+    };
+  } catch {
+    return { ok: false, error: 'Network error while resolving webhook event.' };
+  }
+}

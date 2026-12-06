@@ -18,20 +18,21 @@ async function restCall(path: string, init?: RequestInit) {
   });
 }
 
-describe('SQL migration chain static integrity (0001-0021)', () => {
-  it('maintains sequential forward-only migrations 0001..0021 with durable 0017-0021 tables, RPCs, and service_role grants', () => {
+describe('SQL migration chain static integrity (0001-0022)', () => {
+  it('maintains sequential forward-only migrations 0001..0022 with durable 0017-0022 tables, RPCs, and service_role grants', () => {
     const migrationsDir = join(process.cwd(), 'supabase', 'migrations');
     expect(existsSync(migrationsDir)).toBe(true);
     const files = readdirSync(migrationsDir)
       .filter((f) => f.endsWith('.sql'))
       .sort();
-    expect(files.length).toBeGreaterThanOrEqual(21);
+    expect(files.length).toBeGreaterThanOrEqual(22);
     expect(files.some((f) => f.startsWith('0016_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0017_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0018_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0019_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0020_'))).toBe(true);
     expect(files.some((f) => f.startsWith('0021_'))).toBe(true);
+    expect(files.some((f) => f.startsWith('0022_'))).toBe(true);
 
     const sql17 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0017_'))!), 'utf8');
     expect(sql17).toContain('CREATE OR REPLACE FUNCTION public.reserve_order_refund_atomic');
@@ -91,6 +92,25 @@ describe('SQL migration chain static integrity (0001-0021)', () => {
     expect(sql21).toContain('POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED');
     expect(sql21).toContain('REVOKE ALL ON FUNCTION public.record_webhook_refund_atomic');
     expect(sql21).toContain('GRANT EXECUTE ON FUNCTION public.record_webhook_refund_atomic');
+
+    const sql22 = readFileSync(join(migrationsDir, files.find((f) => f.startsWith('0022_'))!), 'utf8');
+    // F4: orders.refunded_inr precision upgraded to numeric(12, 2)
+    expect(sql22).toContain('ALTER COLUMN refunded_inr TYPE numeric(12, 2)');
+    // F5/F6: durable webhook quarantine + admin resolution RPC
+    expect(sql22).toContain('ADD COLUMN IF NOT EXISTS review_required boolean NOT NULL DEFAULT false');
+    expect(sql22).toContain('ADD COLUMN IF NOT EXISTS quarantine_reason text');
+    expect(sql22).toContain('CREATE OR REPLACE FUNCTION public.quarantine_webhook_processing');
+    expect(sql22).toContain('CREATE OR REPLACE FUNCTION public.resolve_unresolved_webhook_event_atomic');
+    expect(sql22).toContain('GRANT EXECUTE ON FUNCTION public.quarantine_webhook_processing');
+    expect(sql22).toContain('GRANT EXECUTE ON FUNCTION public.resolve_unresolved_webhook_event_atomic');
+    // F3 & F7: cross-order gateway_refund_id guard + order/payment currency enforcement + currency-scoped subunit totals
+    expect(sql22).toContain('CREATE OR REPLACE FUNCTION public.reserve_order_refund_atomic');
+    expect(sql22).toContain('CREATE OR REPLACE FUNCTION public.finalize_order_refund_atomic');
+    expect(sql22).toContain('CREATE OR REPLACE FUNCTION public.record_webhook_refund_atomic');
+    expect(sql22).toContain('CREATE OR REPLACE FUNCTION public.get_admin_analytics');
+    expect(sql22).toContain('CROSS_ORDER_GATEWAY_REFUND_CONFLICT');
+    expect(sql22).toContain('REFUND_CURRENCY_MISMATCH');
+    expect(sql22).toContain("UPPER(COALESCE(NULLIF(trim(r.refund_currency), ''), v_order_currency)) = v_order_currency");
   });
 });
 
