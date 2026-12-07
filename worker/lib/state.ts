@@ -619,11 +619,40 @@ export async function revokeAdminSession(
 // TWO-PHASE RETRY-SAFE WEBHOOK LIFECYCLE (Migration 0010)
 // =============================================================================
 
-export type WebhookBeginOutcome = 'claimed' | 'duplicate' | 'in_progress' | 'quarantined' | 'error';
+export type WebhookBeginOutcome =
+  | 'claimed'
+  | 'duplicate'
+  | 'in_progress'
+  | 'quarantined'
+  | 'payload_conflict'
+  | 'error';
 
 export interface WebhookCompletionOptions {
   resolvedAction?: 'auto_replayed' | 'admin_retried' | null;
   actorUserId?: string | null;
+}
+
+function canonicalizeForFingerprint(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeForFingerprint);
+  }
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[key] = canonicalizeForFingerprint((value as Record<string, unknown>)[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function computeLocalPayloadFingerprint(payload?: Record<string, unknown> | null): string | null {
+  if (!payload) return null;
+  try {
+    return JSON.stringify(canonicalizeForFingerprint(payload));
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -643,8 +672,15 @@ export async function beginWebhookProcessing(
 ): Promise<{ outcome: WebhookBeginOutcome; attemptCount: number }> {
   const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
   const normalizedEventId = eventId.trim().slice(0, 200);
+  if (!normalizedProvider || !normalizedEventId) {
+    return { outcome: 'error', attemptCount: 0 };
+  }
   const memKey = `${normalizedProvider}:${normalizedEventId}`;
   const allowQuarantinedRetry = Boolean(options?.allowQuarantinedRetry);
+  const sanitizedPayload = payload
+    ? (sanitizeWebhookPayload(payload) as Record<string, unknown>)
+    : null;
+  const incomingFingerprint = computeLocalPayloadFingerprint(sanitizedPayload);
 
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(env, 'rpc/begin_webhook_processing', {
@@ -653,7 +689,7 @@ export async function beginWebhookProcessing(
         p_provider: normalizedProvider,
         p_event_id: normalizedEventId,
         p_event_type: eventType || null,
-        p_payload: payload ? sanitizeWebhookPayload(payload) : null,
+        p_payload: sanitizedPayload,
         p_allow_quarantined_retry: allowQuarantinedRetry,
       }),
     });
@@ -662,7 +698,7 @@ export async function beginWebhookProcessing(
       const rows = (await res.json()) as { outcome?: string; attempt_count?: number }[];
       const row = Array.isArray(rows) ? rows[0] : (rows as { outcome?: string; attempt_count?: number });
       const outcome = (row?.outcome || 'error') as WebhookBeginOutcome;
-      const attemptCount = Number(row?.attempt_count) || 1;
+      const attemptCount = Number(row?.attempt_count) || 0;
       if (outcome === 'duplicate') {
         runtimeState.processedWebhookIds.add(memKey);
       }
@@ -676,7 +712,7 @@ export async function beginWebhookProcessing(
     return { outcome: 'error', attemptCount: 0 };
   }
 
-  // Local dev / test atomic two-phase tracking
+  // Local dev / test atomic two-phase tracking (parity with Migration 0031)
   return withKeyLock(`webhook:${memKey}`, async () => {
     const nowIso = new Date().toISOString();
     const existing = runtimeState.webhookEvents.get(memKey);
@@ -697,12 +733,76 @@ export async function beginWebhookProcessing(
         resolvedBy: null,
         resolvedAction: null,
         resolutionNotes: null,
-        payload: payload ? (sanitizeWebhookPayload(payload) as Record<string, unknown>) : null,
+        payload: sanitizedPayload,
+        payloadFingerprint: incomingFingerprint,
         startedAt: nowIso,
         processedAt: null,
         updatedAt: nowIso,
       });
       return { outcome: 'claimed' as const, attemptCount: 1 };
+    }
+
+    const existingFingerprint =
+      existing.payloadFingerprint ?? computeLocalPayloadFingerprint(existing.payload);
+    if (
+      incomingFingerprint &&
+      existingFingerprint &&
+      incomingFingerprint !== existingFingerprint &&
+      !allowQuarantinedRetry
+    ) {
+      const dedupKey = `webhook_payload_conflict:${normalizedProvider}:${normalizedEventId}:${incomingFingerprint.slice(0, 24)}`;
+      const existingRec = runtimeState.financialReconciliationRecords.find(
+        (r) => r.dedupKey === dedupKey,
+      );
+      if (existingRec) {
+        existingRec.details = {
+          ...existingRec.details,
+          incomingEventType: eventType || null,
+          detectedAt: nowIso,
+        };
+        existingRec.updatedAt = nowIso;
+      } else {
+        runtimeState.financialReconciliationRecords.unshift({
+          id: `recon_${Date.now()}_${crypto.randomUUID().slice(0, 8)}`,
+          dedupKey,
+          recordType: 'webhook_event_payload_conflict',
+          status: 'open',
+          orderNumber: existing.orderNumber || null,
+          relatedOrderNumber: null,
+          provider: normalizedProvider,
+          gatewayRefundId: null,
+          refundId: null,
+          currency: null,
+          minorUnits: null,
+          expectedINR: null,
+          observedINR: null,
+          details: {
+            eventId: normalizedEventId,
+            existingEventType: existing.eventType,
+            incomingEventType: eventType || null,
+            existingStatus: existing.status,
+            detectedAt: nowIso,
+          },
+          resolvedAt: null,
+          resolvedBy: null,
+          resolutionNotes: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+
+      if (existing.status !== 'processed' && !existing.reviewRequired) {
+        runtimeState.webhookEvents.set(memKey, {
+          ...existing,
+          status: 'unresolved',
+          reviewRequired: true,
+          quarantineReason: 'WEBHOOK_EVENT_PAYLOAD_CONFLICT',
+          lastError: `Conflicting webhook payload fingerprint received for event ${normalizedEventId}`,
+          nextRetryAt: null,
+          updatedAt: nowIso,
+        });
+      }
+      return { outcome: 'payload_conflict' as const, attemptCount: existing.attemptCount };
     }
 
     if (existing.status === 'processed') {
@@ -726,9 +826,8 @@ export async function beginWebhookProcessing(
       attemptCount: nextAttempt,
       lastError: existing.reviewRequired ? existing.lastError : null,
       nextRetryAt: null,
-      payload: payload
-        ? (sanitizeWebhookPayload(payload) as Record<string, unknown>)
-        : existing.payload,
+      payload: sanitizedPayload || existing.payload,
+      payloadFingerprint: existingFingerprint || incomingFingerprint,
       startedAt: nowIso,
       updatedAt: nowIso,
     });
@@ -749,6 +848,7 @@ export async function completeWebhookProcessing(
 ): Promise<boolean> {
   const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
   const normalizedEventId = eventId.trim().slice(0, 200);
+  if (!normalizedProvider || !normalizedEventId) return false;
   const memKey = `${normalizedProvider}:${normalizedEventId}`;
   const nowIso = new Date().toISOString();
   const resolvedAction =
@@ -771,6 +871,12 @@ export async function completeWebhookProcessing(
       }),
     });
     if (!res || !res.ok) return false;
+    if (res.status !== 204) {
+      const rpcOk = (await res.json().catch(() => true)) as unknown;
+      if (rpcOk === false) return false;
+    }
+  } else if (isProductionEnv(env)) {
+    return false;
   }
 
   runtimeState.processedWebhookIds.add(memKey);
@@ -783,7 +889,7 @@ export async function completeWebhookProcessing(
       quarantineReason: null,
       lastError: null,
       nextRetryAt: null,
-      processedAt: nowIso,
+      processedAt: existing.processedAt || nowIso,
       resolvedAt: existing.resolvedAt || (resolvedAction ? nowIso : null),
       resolvedAction: existing.resolvedAction || resolvedAction,
       resolvedBy:
@@ -796,7 +902,8 @@ export async function completeWebhookProcessing(
 
 /**
  * Phase 2b: Mark webhook event `failed` so gateway retries will re-execute business logic.
- * Preserves quarantine flags when an admin retry of a quarantined webhook fails.
+ * Preserves quarantine flags when an admin retry of a quarantined webhook fails,
+ * and NEVER reverts an already-'processed' webhook back to 'failed'.
  */
 export async function failWebhookProcessing(
   env: Env,
@@ -806,6 +913,7 @@ export async function failWebhookProcessing(
 ): Promise<boolean> {
   const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
   const normalizedEventId = eventId.trim().slice(0, 200);
+  if (!normalizedProvider || !normalizedEventId) return false;
   const memKey = `${normalizedProvider}:${normalizedEventId}`;
   const nowIso = new Date().toISOString();
   const safeError = String(errorMessage || 'Webhook processing failed').slice(0, 1000);
@@ -820,10 +928,17 @@ export async function failWebhookProcessing(
       }),
     });
     if (!res || !res.ok) return false;
+    if (res.status !== 204) {
+      const rpcOk = (await res.json().catch(() => true)) as unknown;
+      if (rpcOk === false) return false;
+    }
   }
 
-  runtimeState.processedWebhookIds.delete(memKey);
   const existing = runtimeState.webhookEvents.get(memKey);
+  if (existing?.status === 'processed') {
+    return false;
+  }
+  runtimeState.processedWebhookIds.delete(memKey);
   if (existing) {
     runtimeState.webhookEvents.set(memKey, {
       ...existing,
@@ -840,7 +955,7 @@ export async function failWebhookProcessing(
 /**
  * Phase 2c: Defer webhook event as `unresolved` (NOT `processed`) when target order is not yet visible,
  * scheduling future automatic reconciliation or gateway retry. Preserves quarantine flags & NULL retry schedule
- * when the event is already quarantined for manual review.
+ * when the event is already quarantined for manual review, and NEVER downgrades `processed`.
  */
 export async function deferWebhookProcessing(
   env: Env,
@@ -852,6 +967,7 @@ export async function deferWebhookProcessing(
 ): Promise<boolean> {
   const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
   const normalizedEventId = eventId.trim().slice(0, 200);
+  if (!normalizedProvider || !normalizedEventId) return false;
   const memKey = `${normalizedProvider}:${normalizedEventId}`;
   const nowIso = new Date().toISOString();
   const safeError = String(errorMessage || 'Target order not yet available for webhook').slice(0, 1000);
@@ -868,10 +984,17 @@ export async function deferWebhookProcessing(
       }),
     });
     if (!res || !res.ok) return false;
+    if (res.status !== 204) {
+      const rpcOk = (await res.json().catch(() => true)) as unknown;
+      if (rpcOk === false) return false;
+    }
   }
 
-  runtimeState.processedWebhookIds.delete(memKey);
   const existing = runtimeState.webhookEvents.get(memKey);
+  if (existing?.status === 'processed') {
+    return false;
+  }
+  runtimeState.processedWebhookIds.delete(memKey);
   if (existing) {
     runtimeState.webhookEvents.set(memKey, {
       ...existing,
@@ -889,7 +1012,7 @@ export async function deferWebhookProcessing(
 /**
  * Phase 2d: Durably quarantine a malformed, mismatched, conflicting, or unrecoverable webhook
  * as `status = 'unresolved'` with `review_required = true` and `quarantine_reason`.
- * Never marks the event `processed` and returns `false` if Supabase persistence fails.
+ * Never marks the event `processed` and never downgrades an already-'processed' event.
  */
 export async function quarantineWebhookProcessing(
   env: Env,
@@ -902,6 +1025,7 @@ export async function quarantineWebhookProcessing(
 ): Promise<boolean> {
   const normalizedProvider = provider.trim().toLowerCase().slice(0, 32);
   const normalizedEventId = eventId.trim().slice(0, 200);
+  if (!normalizedProvider || !normalizedEventId) return false;
   const memKey = `${normalizedProvider}:${normalizedEventId}`;
   const nowIso = new Date().toISOString();
   const safeReason = String(quarantineReason || 'MANUAL_REVIEW_REQUIRED').trim().slice(0, 120);
@@ -926,12 +1050,12 @@ export async function quarantineWebhookProcessing(
     return false;
   }
 
-  runtimeState.processedWebhookIds.delete(memKey);
   const existing = runtimeState.webhookEvents.get(memKey);
   if (existing) {
     if (existing.status === 'processed') {
-      return true;
+      return false;
     }
+    runtimeState.processedWebhookIds.delete(memKey);
     runtimeState.webhookEvents.set(memKey, {
       ...existing,
       status: 'unresolved',
@@ -944,6 +1068,7 @@ export async function quarantineWebhookProcessing(
       updatedAt: nowIso,
     });
   } else {
+    runtimeState.processedWebhookIds.delete(memKey);
     runtimeState.webhookEvents.set(memKey, {
       provider: normalizedProvider,
       eventId: normalizedEventId,
@@ -960,6 +1085,7 @@ export async function quarantineWebhookProcessing(
       resolvedAction: null,
       resolutionNotes: null,
       payload: null,
+      payloadFingerprint: null,
       startedAt: nowIso,
       processedAt: null,
       updatedAt: nowIso,
@@ -1724,7 +1850,13 @@ export async function claimProcessedWebhook(
   eventId: string,
 ): Promise<'claimed' | 'duplicate' | 'error'> {
   const result = await beginWebhookProcessing(env, provider, eventId);
-  if (result.outcome === 'in_progress' || result.outcome === 'quarantined') return 'duplicate';
+  if (
+    result.outcome === 'in_progress' ||
+    result.outcome === 'quarantined' ||
+    result.outcome === 'payload_conflict'
+  ) {
+    return 'duplicate';
+  }
   return result.outcome;
 }
 
@@ -1755,14 +1887,6 @@ const TERMINAL_CAPTURED_STATUSES = new Set<PaymentLedgerStatus>([
   'partially_refunded',
   'fully_refunded',
   'refunded',
-]);
-const PRE_CAPTURE_OR_FAILED_STATUSES = new Set<PaymentLedgerStatus>([
-  'initiated',
-  'pending',
-  'created',
-  'authorized',
-  'failed',
-  'cancelled',
 ]);
 
 export async function upsertPaymentLedger(
@@ -1830,29 +1954,45 @@ export async function upsertPaymentLedger(
     return { ok: false, error: 'Database persistence is required for payment ledger in production.' };
   }
 
-  // Local dev / test ledger with identical out-of-order & deduplication rules
+  // Local dev / test ledger with identical out-of-order, cross-order & monotonic rules (0031 parity)
   const nowIso = new Date().toISOString();
-  let existing = input.gatewayPaymentId
+  const normalizedGwPaymentId = input.gatewayPaymentId?.trim() || null;
+  let existing = normalizedGwPaymentId
     ? runtimeState.paymentLedger.find(
-        (p) => p.provider === provider && p.gatewayPaymentId === input.gatewayPaymentId,
+        (p) =>
+          p.provider.trim().toLowerCase() === provider &&
+          (p.gatewayPaymentId?.trim() || null) === normalizedGwPaymentId,
       )
     : undefined;
+
+  if (existing && existing.orderNumber !== input.orderNumber) {
+    return {
+      ok: false,
+      error: `CROSS_ORDER_GATEWAY_PAYMENT_CONFLICT: (${provider}, ${normalizedGwPaymentId}) belongs to order ${existing.orderNumber}`,
+    };
+  }
 
   if (!existing && input.gatewayOrderId) {
     existing = runtimeState.paymentLedger.find(
       (p) =>
         p.orderNumber === input.orderNumber &&
-        p.provider === provider &&
+        p.provider.trim().toLowerCase() === provider &&
         p.gatewayOrderId === input.gatewayOrderId &&
-        (!p.gatewayPaymentId || p.gatewayPaymentId === input.gatewayPaymentId),
+        (!p.gatewayPaymentId || p.gatewayPaymentId.trim() === normalizedGwPaymentId),
     );
   }
 
   if (existing) {
-    if (
-      TERMINAL_CAPTURED_STATUSES.has(existing.status) &&
-      PRE_CAPTURE_OR_FAILED_STATUSES.has(input.status)
-    ) {
+    const rankOf = (s: PaymentLedgerStatus): number => {
+      if (s === 'fully_refunded' || s === 'refunded') return 4;
+      if (s === 'partially_refunded') return 3;
+      if (s === 'captured' || s === 'refund_initiated') return 2;
+      return 1;
+    };
+    const oldRank = rankOf(existing.status);
+    const newRank = rankOf(input.status);
+
+    if (oldRank >= 2 && newRank === 1) {
       return {
         ok: true,
         paymentId: existing.id,
@@ -1861,37 +2001,49 @@ export async function upsertPaymentLedger(
       };
     }
 
+    const effectiveStatus: PaymentLedgerStatus = oldRank > newRank ? existing.status : input.status;
     const nextAmount = amountSubunits > 0 ? amountSubunits : existing.amountSubunits;
     const nextRefunded = Math.min(
       nextAmount,
-      Math.max(0, input.refundedAmountSubunits ?? existing.refundedAmountSubunits),
+      Math.max(
+        existing.refundedAmountSubunits || 0,
+        input.refundedAmountSubunits ?? existing.refundedAmountSubunits ?? 0,
+      ),
     );
     const nextRefundStatus: PaymentRefundStatus =
-      input.refundStatus ||
-      (nextRefunded >= nextAmount && nextAmount > 0
+      existing.refundStatus === 'fully_refunded' &&
+      (input.refundStatus === 'partially_refunded' || input.refundStatus === 'initiated' || input.refundStatus === 'none')
         ? 'fully_refunded'
-        : nextRefunded > 0
-          ? 'partially_refunded'
-          : existing.refundStatus);
+        : input.refundStatus ||
+          (nextRefunded >= nextAmount && nextAmount > 0
+            ? 'fully_refunded'
+            : nextRefunded > 0
+              ? 'partially_refunded'
+              : existing.refundStatus);
 
     existing.gatewayOrderId = input.gatewayOrderId || existing.gatewayOrderId;
-    existing.gatewayPaymentId = input.gatewayPaymentId || existing.gatewayPaymentId;
+    existing.gatewayPaymentId = existing.gatewayPaymentId || normalizedGwPaymentId;
     existing.webhookEventId = input.webhookEventId || existing.webhookEventId;
     existing.amountSubunits = nextAmount;
     existing.currency = currency || existing.currency;
-    existing.status = input.status;
+    existing.status = effectiveStatus;
     existing.failureCode = input.failureCode || existing.failureCode;
     existing.failureReason = input.failureReason || existing.failureReason;
     existing.refundedAmountSubunits = nextRefunded;
     existing.refundStatus = nextRefundStatus;
-    if (TERMINAL_CAPTURED_STATUSES.has(input.status)) {
+    if (TERMINAL_CAPTURED_STATUSES.has(effectiveStatus)) {
       existing.capturedAt = existing.capturedAt || nowIso;
       existing.verifiedAt = existing.verifiedAt || nowIso;
     }
-    if (input.status === 'failed' || input.status === 'cancelled') {
+    if (effectiveStatus === 'failed' || effectiveStatus === 'cancelled') {
       existing.failedAt = existing.failedAt || nowIso;
     }
-    if (nextRefunded > 0 || input.status === 'partially_refunded' || input.status === 'fully_refunded' || input.status === 'refunded') {
+    if (
+      nextRefunded > 0 ||
+      effectiveStatus === 'partially_refunded' ||
+      effectiveStatus === 'fully_refunded' ||
+      effectiveStatus === 'refunded'
+    ) {
       existing.refundedAt = existing.refundedAt || nowIso;
     }
     existing.rawMeta = { ...existing.rawMeta, ...sanitizedMeta };

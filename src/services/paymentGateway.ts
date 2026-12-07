@@ -8,6 +8,8 @@ import {
   DemoOrderRecord,
   EnquiryStatus,
   FulfillmentStatus,
+  HeldRefundReservationRecord,
+  HeldRefundResolutionAction,
   OrderInternalNote,
   OrderRefundRecord,
   OrderReturnRestockItem,
@@ -18,6 +20,7 @@ import {
   PaymentLedgerRecord,
   PaymentMethodId,
   PaymentStatus,
+  ResolveHeldRefundReservationResponse,
   ShippingMethodId,
   ShippingProviderStatus,
   StockMovementRecord,
@@ -1981,3 +1984,144 @@ export async function resolveAdminUnresolvedWebhook(
     return { ok: false, error: 'Network error while resolving webhook event.' };
   }
 }
+
+export async function fetchAdminHeldRefundReservations(
+  adminToken: string,
+  params?: {
+    page?: number;
+    limit?: number;
+    queue?: 'held' | 'resolved' | 'all';
+    provider?: string;
+    orderNumber?: string;
+  },
+): Promise<
+  | {
+      ok: true;
+      items: HeldRefundReservationRecord[];
+      pagination: PaginationMeta;
+      source: string;
+      dbRequired?: boolean;
+    }
+  | { ok: false; error: string; code?: string }
+> {
+  try {
+    const qs = new URLSearchParams();
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.queue) qs.set('queue', params.queue);
+    if (params?.provider) qs.set('provider', params.provider);
+    if (params?.orderNumber) qs.set('orderNumber', params.orderNumber);
+    const query = qs.toString();
+    const res = await fetch(`/api/admin/payments/held-refunds${query ? `?${query}` : ''}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: String(data?.error || data?.message || 'Unable to load held refund reservations.'),
+        code: typeof data?.code === 'string' ? data.code : undefined,
+      };
+    }
+    return {
+      ok: true,
+      items: Array.isArray(data?.items) ? (data.items as HeldRefundReservationRecord[]) : [],
+      pagination: (data?.pagination || {
+        page: 1,
+        limit: 25,
+        total: 0,
+        totalPages: 1,
+      }) as PaginationMeta,
+      source: String(data?.source || 'supabase'),
+      dbRequired: Boolean(data?.dbRequired),
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Network error while loading held refund reservations.',
+      code: 'NETWORK_ERROR',
+    };
+  }
+}
+
+export async function resolveAdminHeldRefundReservation(
+  adminToken: string,
+  refundId: string,
+  payload: {
+    action: HeldRefundResolutionAction;
+    notes: string;
+    gatewayRefundId?: string;
+    idempotencyKey?: string;
+  },
+): Promise<ResolveHeldRefundReservationResponse> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${adminToken}`,
+  };
+  if (payload.idempotencyKey) {
+    headers['Idempotency-Key'] = payload.idempotencyKey;
+  }
+
+  try {
+    const res = await fetch(
+      `/api/admin/payments/held-refunds/${encodeURIComponent(refundId)}/resolve`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          action: payload.action,
+          notes: payload.notes,
+          ...(payload.gatewayRefundId ? { gatewayRefundId: payload.gatewayRefundId } : {}),
+          ...(payload.idempotencyKey ? { idempotencyKey: payload.idempotencyKey } : {}),
+        }),
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as Partial<
+      ResolveHeldRefundReservationResponse & { error?: string }
+    >;
+    const code = String(data?.code || (res.ok ? 'RESOLVED' : 'RESOLUTION_FAILED'));
+    const fallbackOutcome = res.ok
+      ? data?.idempotentReplay || code === 'ALREADY_RESOLVED'
+        ? 'already_resolved'
+        : 'resolved'
+      : res.status === 409
+        ? 'conflict'
+        : 'failed';
+    return {
+      ok: Boolean(res.ok && data?.ok !== false),
+      outcome: data?.outcome || fallbackOutcome,
+      code,
+      message: String(
+        data?.message || data?.error || (res.ok ? 'Held refund reservation resolved.' : 'Unable to resolve held refund reservation.'),
+      ),
+      idempotentReplay: Boolean(data?.idempotentReplay || code === 'ALREADY_RESOLVED'),
+      refundId: String(data?.refundId || refundId),
+      orderNumber: data?.orderNumber ?? null,
+      refundStatus: data?.refundStatus ?? null,
+      action: data?.action ?? payload.action,
+      gatewayRefundId: data?.gatewayRefundId ?? null,
+      cumulativeRefundedSubunits: Number(data?.cumulativeRefundedSubunits || 0),
+      cumulativeRefundedINR: Number(data?.cumulativeRefundedINR || 0),
+      orderPaymentStatus: data?.orderPaymentStatus ?? null,
+      auditId: data?.auditId ?? null,
+    };
+  } catch {
+    return {
+      ok: false,
+      outcome: 'failed',
+      code: 'NETWORK_ERROR',
+      message: 'Network error while resolving held refund reservation. You can safely retry.',
+      idempotentReplay: false,
+      refundId,
+      orderNumber: null,
+      refundStatus: null,
+      action: payload.action,
+      gatewayRefundId: payload.gatewayRefundId || null,
+      cumulativeRefundedSubunits: 0,
+      cumulativeRefundedINR: 0,
+      orderPaymentStatus: null,
+      auditId: null,
+    };
+  }
+}
+

@@ -56,6 +56,7 @@ import {
 import { verifyTurnstileToken } from '../lib/turnstile';
 import type {
   Env,
+  FinancialReconciliationRecordType,
   FulfillmentStatusValue,
   PaymentMethodKey,
   PaymentStatusValue,
@@ -4198,6 +4199,14 @@ export async function handleOrderRoutes(
     let gatewayOutcome: 'processed' | 'failed' | 'unknown' = 'processed';
     let gatewayErrorMsg: string | null = null;
     let gatewayErrorCode = `${provider.toUpperCase()}_REFUND_FAILED`;
+    let gatewayReferenceMismatchReason: string | null = null;
+
+    const normalizeGatewayRefundId = (raw: unknown): string | null => {
+      if (typeof raw !== 'string') return null;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.length > 255 || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+      return trimmed;
+    };
 
     try {
       if (provider === 'razorpay') {
@@ -4229,12 +4238,34 @@ export async function handleOrderRoutes(
         );
         const data = (await res.json().catch(() => null)) as {
           id?: string;
+          payment_id?: string;
+          currency?: string;
+          amount?: number;
           error?: { code?: string; description?: string };
         } | null;
 
-        if (res.ok && data?.id) {
-          gatewayRefundId = data.id;
-          gatewayOutcome = 'processed';
+        const rzpId = normalizeGatewayRefundId(data?.id);
+        if (res.ok && rzpId) {
+          if (data?.payment_id && gatewayPaymentId && String(data.payment_id).trim() !== gatewayPaymentId) {
+            gatewayReferenceMismatchReason = `Razorpay returned payment_id ${data.payment_id} which does not match ${gatewayPaymentId}.`;
+          } else if (data?.currency && String(data.currency).trim().toUpperCase() !== orderCurrency) {
+            gatewayReferenceMismatchReason = `Razorpay returned currency ${data.currency} which does not match ${orderCurrency}.`;
+          } else if (
+            typeof data?.amount === 'number' &&
+            Number.isFinite(data.amount) &&
+            Number(data.amount) !== refundSubunits
+          ) {
+            gatewayReferenceMismatchReason = `Razorpay returned amount ${data.amount} which does not match reserved ${refundSubunits}.`;
+          }
+          if (gatewayReferenceMismatchReason) {
+            gatewayRefundId = null;
+            gatewayOutcome = 'unknown';
+            gatewayErrorCode = 'GATEWAY_REFUND_REFERENCE_MISMATCH';
+            gatewayErrorMsg = `${gatewayReferenceMismatchReason} Reservation held pending reconciliation.`;
+          } else {
+            gatewayRefundId = rzpId;
+            gatewayOutcome = 'processed';
+          }
         } else if (
           res.status >= 400 &&
           res.status < 500 &&
@@ -4262,8 +4293,15 @@ export async function handleOrderRoutes(
           idempotencyKey: refundIdempotencyKey || stableIdempotencyKey,
         });
         if (ppRefund.ok) {
-          gatewayRefundId = ppRefund.refundId;
-          gatewayOutcome = 'processed';
+          const ppId = normalizeGatewayRefundId(ppRefund.refundId);
+          if (!ppId) {
+            gatewayOutcome = 'unknown';
+            gatewayErrorCode = 'REFUND_OUTCOME_UNKNOWN';
+            gatewayErrorMsg = 'PayPal refund succeeded without a valid gateway refund ID; holding for reconciliation.';
+          } else {
+            gatewayRefundId = ppId;
+            gatewayOutcome = 'processed';
+          }
         } else {
           const isClientError = /\((400|404|422)\)/.test(ppRefund.error);
           gatewayOutcome = isClientError ? 'failed' : 'unknown';
@@ -4291,11 +4329,37 @@ export async function handleOrderRoutes(
         });
         const data = (await res.json().catch(() => null)) as {
           id?: string;
+          payment_intent?: string;
+          currency?: string;
+          amount?: number;
           error?: { message?: string };
         } | null;
-        if (res.ok && data?.id) {
-          gatewayRefundId = data.id;
-          gatewayOutcome = 'processed';
+        const stripeId = normalizeGatewayRefundId(data?.id);
+        if (res.ok && stripeId) {
+          if (
+            data?.payment_intent &&
+            gatewayPaymentId &&
+            String(data.payment_intent).trim() !== gatewayPaymentId
+          ) {
+            gatewayReferenceMismatchReason = `Stripe returned payment_intent ${data.payment_intent} which does not match ${gatewayPaymentId}.`;
+          } else if (data?.currency && String(data.currency).trim().toUpperCase() !== orderCurrency) {
+            gatewayReferenceMismatchReason = `Stripe returned currency ${data.currency} which does not match ${orderCurrency}.`;
+          } else if (
+            typeof data?.amount === 'number' &&
+            Number.isFinite(data.amount) &&
+            Number(data.amount) !== refundSubunits
+          ) {
+            gatewayReferenceMismatchReason = `Stripe returned amount ${data.amount} which does not match reserved ${refundSubunits}.`;
+          }
+          if (gatewayReferenceMismatchReason) {
+            gatewayRefundId = null;
+            gatewayOutcome = 'unknown';
+            gatewayErrorCode = 'GATEWAY_REFUND_REFERENCE_MISMATCH';
+            gatewayErrorMsg = `${gatewayReferenceMismatchReason} Reservation held pending reconciliation.`;
+          } else {
+            gatewayRefundId = stripeId;
+            gatewayOutcome = 'processed';
+          }
         } else if (
           res.status >= 400 &&
           res.status < 500 &&
@@ -4335,11 +4399,29 @@ export async function handleOrderRoutes(
         const data = (await res.json().catch(() => null)) as {
           cf_refund_id?: string;
           refund_id?: string;
+          order_id?: string;
+          refund_currency?: string;
           message?: string;
         } | null;
-        if (res.ok && (data?.cf_refund_id || data?.refund_id)) {
-          gatewayRefundId = data.cf_refund_id || data.refund_id || refundId;
-          gatewayOutcome = 'processed';
+        const cfGwId = normalizeGatewayRefundId(data?.cf_refund_id || data?.refund_id);
+        if (res.ok && cfGwId) {
+          if (data?.order_id && gatewayOrderId && String(data.order_id).trim() !== gatewayOrderId) {
+            gatewayReferenceMismatchReason = `Cashfree returned order_id ${data.order_id} which does not match ${gatewayOrderId}.`;
+          } else if (
+            data?.refund_currency &&
+            String(data.refund_currency).trim().toUpperCase() !== orderCurrency
+          ) {
+            gatewayReferenceMismatchReason = `Cashfree returned currency ${data.refund_currency} which does not match ${orderCurrency}.`;
+          }
+          if (gatewayReferenceMismatchReason) {
+            gatewayRefundId = null;
+            gatewayOutcome = 'unknown';
+            gatewayErrorCode = 'GATEWAY_REFUND_REFERENCE_MISMATCH';
+            gatewayErrorMsg = `${gatewayReferenceMismatchReason} Reservation held pending reconciliation.`;
+          } else {
+            gatewayRefundId = cfGwId;
+            gatewayOutcome = 'processed';
+          }
         } else if (
           res.status >= 400 &&
           res.status < 500 &&
@@ -4368,11 +4450,40 @@ export async function handleOrderRoutes(
           : 'Gateway communication error; refund outcome unknown pending reconciliation.';
     }
 
+    if (gatewayReferenceMismatchReason) {
+      await upsertFinancialReconciliationRecord(env, {
+        dedupKey: `gw_ref_mismatch:${provider}:${reservedRefundId}:${orderNumber}`,
+        recordType: 'gateway_refund_reference_mismatch',
+        status: 'open',
+        orderNumber,
+        provider,
+        refundId: reservedRefundId,
+        currency: orderCurrency,
+        minorUnits: refundSubunits,
+        observedINR: requestedAmountINR,
+        details: {
+          source: 'admin_refund_phase2',
+          reason: gatewayReferenceMismatchReason,
+          gatewayOrderId,
+          gatewayPaymentId,
+        },
+      });
+    }
+
     // PHASE 3: Finalize the reserved refund record atomically
     const finalizedAt = new Date().toISOString();
     let cumulativeRefundedSubunits = 0;
     let cumulativeRefundedINR = Number(sumProcessedINR.toFixed(2));
     let nextPaymentStatus: PaymentStatusValue = (existing.paymentStatus as PaymentStatusValue) || 'paid';
+
+    const ADMIN_GATEWAY_CONFLICT_CODES = new Set([
+      'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+      'DUPLICATE_GATEWAY_REFUND_ID',
+      'GATEWAY_REFUND_ID_MISMATCH',
+      'GATEWAY_REFUND_LEDGER_CONFLICT',
+      'GATEWAY_REFUND_AMOUNT_MISMATCH',
+      'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION',
+    ]);
 
     if (isSupabaseConfigured(env)) {
       const finRes = await supabaseAdminFetch(env, 'rpc/finalize_order_refund_atomic', {
@@ -4387,10 +4498,37 @@ export async function handleOrderRoutes(
             provider,
             currency: orderCurrency,
             finalizedAt,
+            ...(gatewayReferenceMismatchReason
+              ? { heldForReview: true, heldAt: finalizedAt, conflictCode: 'GATEWAY_REFUND_REFERENCE_MISMATCH' }
+              : {}),
           },
         }),
       });
       if (!finRes || !finRes.ok) {
+        // Phase 8 partial-failure safeguard: persist durable reconciliation evidence with gatewayRefundId
+        // so reconciliation/admin recovery never loses the provider reference.
+        try {
+          await upsertFinancialReconciliationRecord(env, {
+            dedupKey: `stale_refund:${reservedRefundId}:${orderNumber}`,
+            recordType: 'stale_refund_unmatched',
+            status: 'open',
+            orderNumber,
+            provider,
+            gatewayRefundId,
+            refundId: reservedRefundId,
+            currency: orderCurrency,
+            minorUnits: refundSubunits,
+            observedINR: requestedAmountINR,
+            details: {
+              source: 'admin_refund_phase3_finalize_failed',
+              gatewayOutcome,
+              gatewayRefundId,
+              httpStatus: finRes?.status ?? null,
+            },
+          });
+        } catch {
+          // Best-effort durable evidence write
+        }
         return jsonError(
           'Gateway step completed, but failed to finalize refund state in database. Run reconciliation immediately.',
           503,
@@ -4408,8 +4546,9 @@ export async function handleOrderRoutes(
       const finRow = Array.isArray(finRows) ? finRows[0] : finRows;
       const finCode = finRow?.code || undefined;
       if (!finRow || finRow.ok !== true) {
-        if (finCode === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT') {
-          if (gatewayRefundId) {
+        if (finCode && ADMIN_GATEWAY_CONFLICT_CODES.has(finCode)) {
+          const isCrossOrder = finCode === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT';
+          if (gatewayRefundId && isCrossOrder) {
             await quarantineWebhookProcessing(
               env,
               provider,
@@ -4420,9 +4559,22 @@ export async function handleOrderRoutes(
               true,
             );
           }
+          const recType: FinancialReconciliationRecordType = isCrossOrder
+            ? 'cross_order_refund_conflict'
+            : finCode === 'GATEWAY_REFUND_ID_MISMATCH'
+              ? 'gateway_refund_id_mismatch_review'
+              : finCode === 'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION'
+                ? 'held_reservation_conflict_review'
+                : finCode === 'GATEWAY_REFUND_LEDGER_CONFLICT' ||
+                    finCode === 'GATEWAY_REFUND_AMOUNT_MISMATCH'
+                  ? 'gateway_refund_reference_mismatch'
+                  : 'duplicate_gateway_refund_review';
+          const dedupKey = isCrossOrder
+            ? `cross_order:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`
+            : `${recType}:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}:${reservedRefundId}`;
           await upsertFinancialReconciliationRecord(env, {
-            dedupKey: `cross_order:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`,
-            recordType: 'cross_order_refund_conflict',
+            dedupKey,
+            recordType: recType,
             orderNumber,
             provider,
             gatewayRefundId,
@@ -4432,19 +4584,24 @@ export async function handleOrderRoutes(
             observedINR: requestedAmountINR,
             details: {
               source: 'admin_refund_phase3',
+              conflictCode: finCode,
               gatewayOutcome,
+              reservationHeld: true,
             },
           });
           await recordOrderEvent(env, {
             orderNumber,
-            eventType: 'cross_order_refund_conflict',
-            title: `Cross-order gateway refund ID conflict (${gatewayRefundId || reservedRefundId})`,
+            eventType: isCrossOrder ? 'cross_order_refund_conflict' : finCode.toLowerCase(),
+            title: isCrossOrder
+              ? `Cross-order gateway refund ID conflict (${gatewayRefundId || reservedRefundId})`
+              : `Gateway refund ID conflict held for review (${finCode})`,
             details: {
               refundId: reservedRefundId,
               provider,
               gatewayRefundId,
               amountSubunits: refundSubunits,
               currency: orderCurrency,
+              conflictCode: finCode,
             },
             actorUserId: guard.actor.id,
             actorRole: guard.actor.role,
@@ -4452,7 +4609,7 @@ export async function handleOrderRoutes(
           await recordAuditLog(env, {
             actorUserId: guard.actor.id,
             actorRole: guard.actor.role,
-            action: 'cross_order_refund_conflict',
+            action: isCrossOrder ? 'cross_order_refund_conflict' : `admin_refund_${finCode.toLowerCase()}`,
             entityType: 'payment',
             entityId: orderNumber,
             changes: {
@@ -4461,18 +4618,21 @@ export async function handleOrderRoutes(
               gatewayRefundId,
               amountSubunits: refundSubunits,
               currency: orderCurrency,
+              conflictCode: finCode,
             },
           });
           await dispatchAdminAlertPush(env, {
             event: 'admin_refund_action',
             orderNumber,
             provider,
-            eventKeySuffix: `cross_order_conflict:${gatewayRefundId || reservedRefundId}`,
+            eventKeySuffix: `${finCode.toLowerCase()}:${gatewayRefundId || reservedRefundId}`,
           });
           return jsonError(
-            'Gateway refund ID belongs to a different order; refund finalization aborted.',
+            isCrossOrder
+              ? 'Gateway refund ID belongs to a different order; reservation held for admin review.'
+              : `Gateway refund ID conflict (${finCode}); reservation held for admin review.`,
             409,
-            'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+            finCode,
           );
         }
         return jsonError(
@@ -4488,10 +4648,12 @@ export async function handleOrderRoutes(
       }
     } else {
       let localTerminalConflict = false;
-      let localCrossOrderConflict = false;
+      let localConflictCode: string | null = null;
       let conflictingOrderNumber: string | null = null;
+      let conflictingRecordId: string | null = null;
       let localConflictStatus = 'unknown';
-      await withKeyLock(`order_refund:${orderNumber}`, async () => {
+
+      const runLocalAdminFinalize = async () => {
         const target = runtimeState.orderRefunds.find((r) => r.id === reservedRefundId);
         const preProcessedINR = Number(
           runtimeState.orderRefunds
@@ -4500,37 +4662,130 @@ export async function handleOrderRoutes(
             .toFixed(2),
         );
         if (target) {
-          if (gatewayRefundId) {
-            const crossOrderDup =
-              runtimeState.orderRefunds.find(
-                (r) =>
-                  r.provider === provider &&
-                  r.gatewayRefundId === gatewayRefundId &&
-                  r.id !== reservedRefundId &&
-                  r.orderNumber !== orderNumber &&
-                  r.status !== 'merged',
-              ) ||
-              runtimeState.providerRefundLedger.find(
-                (pl) =>
-                  pl.provider === provider &&
-                  pl.gatewayRefundId === gatewayRefundId &&
-                  pl.orderNumber !== orderNumber,
+          const targetHeld =
+            target.status === 'unknown' &&
+            Boolean(
+              target.rawMeta &&
+                (target.rawMeta.heldForReview === true ||
+                  String(target.rawMeta.heldForReview || '').toLowerCase() === 'true'),
+            );
+          if (targetHeld) {
+            localConflictCode = 'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION';
+            localConflictStatus = target.status;
+            return;
+          }
+          if (target.gatewayRefundId && gatewayRefundId && target.gatewayRefundId.trim() !== gatewayRefundId) {
+            localConflictCode = 'GATEWAY_REFUND_ID_MISMATCH';
+            conflictingOrderNumber = orderNumber;
+            conflictingRecordId = target.id;
+            if (target.status === 'pending' || target.status === 'unknown') {
+              target.status = 'unknown';
+              target.errorMessage = `GATEWAY_REFUND_ID_MISMATCH: gateway refund ID ${gatewayRefundId} conflicts with existing ${target.gatewayRefundId}; reservation HELD for review`.slice(
+                0,
+                500,
               );
-            if (crossOrderDup) {
-              localCrossOrderConflict = true;
-              conflictingOrderNumber = crossOrderDup.orderNumber;
+              target.rawMeta = {
+                ...(target.rawMeta || {}),
+                conflictCode: 'GATEWAY_REFUND_ID_MISMATCH',
+                claimedGatewayRefundId: gatewayRefundId,
+                existingGatewayRefundId: target.gatewayRefundId,
+                heldForReview: true,
+                heldAt: finalizedAt,
+              };
+              target.updatedAt = finalizedAt;
+            }
+            return;
+          }
+          if (gatewayRefundId) {
+            const dupOrderRow = runtimeState.orderRefunds.find(
+              (r) =>
+                r.provider.toLowerCase() === provider &&
+                r.gatewayRefundId?.trim() === gatewayRefundId &&
+                r.id !== reservedRefundId &&
+                r.status !== 'merged',
+            );
+            const crossLedgerRow = !dupOrderRow
+              ? runtimeState.providerRefundLedger.find(
+                  (pl) =>
+                    pl.provider.toLowerCase() === provider &&
+                    pl.gatewayRefundId.trim() === gatewayRefundId &&
+                    pl.orderNumber !== orderNumber,
+                )
+              : undefined;
+            const sameLedgerRow =
+              !dupOrderRow && !crossLedgerRow
+                ? runtimeState.providerRefundLedger.find(
+                    (pl) =>
+                      pl.provider.toLowerCase() === provider &&
+                      pl.gatewayRefundId.trim() === gatewayRefundId &&
+                      pl.orderNumber === orderNumber,
+                  )
+                : undefined;
+
+            const owner = dupOrderRow || crossLedgerRow;
+            if (owner) {
+              const isCrossOrder = owner.orderNumber !== orderNumber;
+              localConflictCode = isCrossOrder
+                ? 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT'
+                : 'DUPLICATE_GATEWAY_REFUND_ID';
+              conflictingOrderNumber = owner.orderNumber;
+              conflictingRecordId = owner.id;
+              // Phase 3 + Phase 8: NEVER auto-release on gateway-ID collision — HOLD as 'unknown'!
               if (target.status === 'pending' || target.status === 'unknown') {
-                target.status = 'failed';
-                target.errorMessage = `CROSS_ORDER_GATEWAY_REFUND_CONFLICT: Gateway refund ID ${gatewayRefundId} belongs to order ${crossOrderDup.orderNumber}`.slice(0, 500);
+                target.status = 'unknown';
+                target.errorMessage = `${localConflictCode}: Gateway refund ID ${gatewayRefundId} already owned by order ${owner.orderNumber}; reservation HELD for review`.slice(
+                  0,
+                  500,
+                );
                 target.rawMeta = {
                   ...(target.rawMeta || {}),
-                  conflictCode: 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
-                  owningOrderNumber: crossOrderDup.orderNumber,
-                  releasedAt: finalizedAt,
+                  conflictCode: localConflictCode,
+                  owningOrderNumber: owner.orderNumber,
+                  owningRefundId: owner.id,
+                  claimedGatewayRefundId: gatewayRefundId,
+                  heldForReview: true,
+                  heldAt: finalizedAt,
                 };
                 target.updatedAt = finalizedAt;
               }
               return;
+            }
+            if (sameLedgerRow) {
+              if (
+                (sameLedgerRow.status === 'failed' && gatewayOutcome === 'processed') ||
+                (sameLedgerRow.status === 'processed' && gatewayOutcome === 'failed')
+              ) {
+                localConflictCode = 'GATEWAY_REFUND_LEDGER_CONFLICT';
+                conflictingOrderNumber = sameLedgerRow.orderNumber;
+                conflictingRecordId = sameLedgerRow.id;
+              } else if (
+                String(sameLedgerRow.currency).toUpperCase() !== orderCurrency ||
+                Number(sameLedgerRow.minorUnits) !== refundSubunits
+              ) {
+                localConflictCode = 'GATEWAY_REFUND_AMOUNT_MISMATCH';
+                conflictingOrderNumber = sameLedgerRow.orderNumber;
+                conflictingRecordId = sameLedgerRow.id;
+              }
+              if (localConflictCode) {
+                if (target.status === 'pending' || target.status === 'unknown') {
+                  target.status = 'unknown';
+                  target.errorMessage = `${localConflictCode}: gateway refund ID ${gatewayRefundId} contradicts provider_refund_ledger; reservation HELD for review`.slice(
+                    0,
+                    500,
+                  );
+                  target.rawMeta = {
+                    ...(target.rawMeta || {}),
+                    conflictCode: localConflictCode,
+                    owningOrderNumber: sameLedgerRow.orderNumber,
+                    owningRefundId: sameLedgerRow.id,
+                    claimedGatewayRefundId: gatewayRefundId,
+                    heldForReview: true,
+                    heldAt: finalizedAt,
+                  };
+                  target.updatedAt = finalizedAt;
+                }
+                return;
+              }
             }
           }
           if (
@@ -4541,18 +4796,29 @@ export async function handleOrderRoutes(
             localConflictStatus = target.status;
           } else {
             target.status = gatewayOutcome;
-            target.gatewayRefundId = gatewayRefundId || target.gatewayRefundId;
+            target.gatewayRefundId = target.gatewayRefundId || gatewayRefundId;
             target.errorMessage = gatewayOutcome === 'processed' ? null : gatewayErrorMsg;
+            if (gatewayReferenceMismatchReason) {
+              target.rawMeta = {
+                ...(target.rawMeta || {}),
+                heldForReview: true,
+                heldAt: finalizedAt,
+                conflictCode: 'GATEWAY_REFUND_REFERENCE_MISMATCH',
+              };
+            }
             target.updatedAt = finalizedAt;
           }
         }
-        const processedRows = runtimeState.orderRefunds.filter(
-          (r) => r.orderNumber === orderNumber && r.status === 'processed',
+        const activeRows = runtimeState.orderRefunds.filter(
+          (r) =>
+            r.orderNumber === orderNumber &&
+            (r.status === 'processed' || r.status === 'pending' || r.status === 'unknown'),
         );
-        const processedGwPairs = new Set(
-          processedRows
+        const processedRows = activeRows.filter((r) => r.status === 'processed');
+        const activeGwPairs = new Set(
+          activeRows
             .filter((r) => r.gatewayRefundId)
-            .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`),
+            .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId).trim()}`),
         );
         const prProcessedSub = runtimeState.providerRefundLedger
           .filter(
@@ -4560,7 +4826,7 @@ export async function handleOrderRoutes(
               pl.orderNumber === orderNumber &&
               pl.status === 'processed' &&
               String(pl.currency || orderCurrency).toUpperCase() === orderCurrency &&
-              !processedGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
+              !activeGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId.trim()}`),
           )
           .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
         cumulativeRefundedSubunits =
@@ -4600,9 +4866,20 @@ export async function handleOrderRoutes(
         } else if (cumulativeRefundedSubunits > 0 || cumulativeRefundedINR > 0) {
           nextPaymentStatus = 'partially_refunded';
         }
-      });
-      if (localCrossOrderConflict) {
+      };
+
+      await withKeyLock(`order_refund:${orderNumber}`, async () => {
         if (gatewayRefundId) {
+          await withKeyLock(`gateway_refund:${provider}:${gatewayRefundId}`, runLocalAdminFinalize);
+        } else {
+          await runLocalAdminFinalize();
+        }
+      });
+
+      const conflictCode = localConflictCode as string | null;
+      if (conflictCode) {
+        const isCrossOrder = conflictCode === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT';
+        if (gatewayRefundId && isCrossOrder) {
           await quarantineWebhookProcessing(
             env,
             provider,
@@ -4613,9 +4890,22 @@ export async function handleOrderRoutes(
             true,
           );
         }
+        const recType: FinancialReconciliationRecordType = isCrossOrder
+          ? 'cross_order_refund_conflict'
+          : conflictCode === 'GATEWAY_REFUND_ID_MISMATCH'
+            ? 'gateway_refund_id_mismatch_review'
+            : conflictCode === 'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION'
+              ? 'held_reservation_conflict_review'
+              : conflictCode === 'GATEWAY_REFUND_LEDGER_CONFLICT' ||
+                  conflictCode === 'GATEWAY_REFUND_AMOUNT_MISMATCH'
+                ? 'gateway_refund_reference_mismatch'
+                : 'duplicate_gateway_refund_review';
+        const dedupKey = isCrossOrder
+          ? `cross_order:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`
+          : `${recType}:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}:${reservedRefundId}`;
         await upsertFinancialReconciliationRecord(env, {
-          dedupKey: `cross_order:${provider}:${gatewayRefundId || reservedRefundId}:${orderNumber}`,
-          recordType: 'cross_order_refund_conflict',
+          dedupKey,
+          recordType: recType,
           orderNumber,
           relatedOrderNumber: conflictingOrderNumber,
           provider,
@@ -4626,13 +4916,19 @@ export async function handleOrderRoutes(
           observedINR: requestedAmountINR,
           details: {
             source: 'admin_refund_phase3_local',
+            conflictCode,
+            owningOrderNumber: conflictingOrderNumber,
+            owningRefundId: conflictingRecordId,
             gatewayOutcome,
+            reservationHeld: true,
           },
         });
         await recordOrderEvent(env, {
           orderNumber,
-          eventType: 'cross_order_refund_conflict',
-          title: `Cross-order gateway refund ID conflict (${gatewayRefundId || reservedRefundId})`,
+          eventType: isCrossOrder ? 'cross_order_refund_conflict' : conflictCode.toLowerCase(),
+          title: isCrossOrder
+            ? `Cross-order gateway refund ID conflict (${gatewayRefundId || reservedRefundId})`
+            : `Gateway refund ID conflict held for review (${conflictCode})`,
           details: {
             refundId: reservedRefundId,
             provider,
@@ -4640,6 +4936,7 @@ export async function handleOrderRoutes(
             conflictingOrderNumber,
             amountSubunits: refundSubunits,
             currency: orderCurrency,
+            conflictCode,
           },
           actorUserId: guard.actor.id,
           actorRole: guard.actor.role,
@@ -4647,7 +4944,7 @@ export async function handleOrderRoutes(
         await recordAuditLog(env, {
           actorUserId: guard.actor.id,
           actorRole: guard.actor.role,
-          action: 'cross_order_refund_conflict',
+          action: isCrossOrder ? 'cross_order_refund_conflict' : `admin_refund_${conflictCode.toLowerCase()}`,
           entityType: 'payment',
           entityId: orderNumber,
           changes: {
@@ -4657,18 +4954,21 @@ export async function handleOrderRoutes(
             conflictingOrderNumber,
             amountSubunits: refundSubunits,
             currency: orderCurrency,
+            conflictCode,
           },
         });
         await dispatchAdminAlertPush(env, {
           event: 'admin_refund_action',
           orderNumber,
           provider,
-          eventKeySuffix: `cross_order_conflict:${gatewayRefundId || reservedRefundId}`,
+          eventKeySuffix: `${conflictCode.toLowerCase()}:${gatewayRefundId || reservedRefundId}`,
         });
         return jsonError(
-          'Gateway refund ID belongs to a different order; refund finalization aborted.',
+          isCrossOrder
+            ? 'Gateway refund ID belongs to a different order; reservation held for admin review.'
+            : `Gateway refund ID conflict (${conflictCode}); reservation held for admin review.`,
           409,
-          'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+          conflictCode,
         );
       }
       if (localTerminalConflict) {

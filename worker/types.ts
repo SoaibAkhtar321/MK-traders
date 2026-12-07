@@ -143,6 +143,7 @@ export interface WebhookProcessingRecord {
   resolvedAction?: string | null;
   resolutionNotes?: string | null;
   payload?: Record<string, unknown> | null;
+  payloadFingerprint?: string | null;
   startedAt: string;
   processedAt: string | null;
   updatedAt: string;
@@ -161,7 +162,17 @@ export type FinancialReconciliationRecordType =
   | 'tiny_positive_refund_recorded'
   | 'over_refund_blocked'
   | 'stale_refund_unmatched'
-  | 'fx_rounding_residual';
+  | 'fx_rounding_residual'
+  | 'duplicate_gateway_refund_review'
+  | 'gateway_refund_id_mismatch_review'
+  | 'ambiguous_webhook_refund_match'
+  | 'held_reservation_conflict_review'
+  | 'gateway_refund_reference_mismatch'
+  | 'webhook_event_payload_conflict'
+  | 'webhook_payment_identifier_conflict'
+  | 'cross_order_payment_conflict'
+  | 'webhook_out_of_order_conflict'
+  | 'webhook_dispute_conflict';
 
 export interface ProviderRefundLedgerRecord {
   id: string;

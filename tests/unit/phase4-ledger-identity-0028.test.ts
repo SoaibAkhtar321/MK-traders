@@ -9,8 +9,9 @@ const sql = readFileSync(join(dir, file), 'utf8');
 describe('migration 0028 (Phase 4: F6 + A2) static contract', () => {
   it('is the next migration after 0027 and historical migrations are not renamed', () => {
     const names = readdirSync(dir).filter((f) => /^\d{4}_/.test(f)).sort();
-    expect(names.indexOf(file)).toBe(names.length - 1);
-    expect(names[names.length - 2].startsWith('0027_')).toBe(true);
+    const idx = names.indexOf(file);
+    expect(idx).toBeGreaterThan(0);
+    expect(names[idx - 1].startsWith('0027_')).toBe(true);
   });
   it('adds NOT VALID FKs to orders(order_number) with ON DELETE RESTRICT, validated only when clean', () => {
     expect(sql).toContain('order_refunds_order_number_fkey');

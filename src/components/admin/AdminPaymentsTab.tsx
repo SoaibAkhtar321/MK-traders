@@ -17,21 +17,26 @@ import { formatCurrencyMinorUnits, normalizeCurrencyCode } from '../../config/cu
 import { useStore } from '../../context/StoreContext';
 import {
   fetchAdminDisputes,
+  fetchAdminHeldRefundReservations,
   fetchAdminPaymentChecklist,
   fetchAdminPaymentsLedger,
   fetchAdminUnresolvedWebhooks,
   patchAdminGatewaySettings,
+  resolveAdminHeldRefundReservation,
   resolveAdminUnresolvedWebhook,
   retryAdminUnresolvedWebhook,
   triggerAdminPaymentReconcile,
 } from '../../services/paymentGateway';
 import {
+  HeldRefundReservationRecord,
+  HeldRefundResolutionAction,
   PaymentDisputeRecord,
   PaymentGatewayPublicConfig,
   PaymentLedgerRecord,
   PaymentMethodId,
   PaymentReconcileResult,
   PaymentSetupChecklist,
+  ResolveHeldRefundReservationResponse,
   UnresolvedWebhookRecord,
 } from '../../types/store';
 
@@ -53,6 +58,23 @@ const METHOD_LABELS: { id: PaymentMethodId; label: string; desc: string }[] = [
   { id: 'bank_transfer', label: 'Direct Bank Transfer (NEFT / RTGS / SWIFT)', desc: 'Manual UTR / SWIFT verification for bulk & export orders' },
 ];
 
+function createHeldRefundIdempotencyKey(
+  refundId: string,
+  action: HeldRefundResolutionAction,
+): string {
+  let suffix = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    suffix = crypto.randomUUID().slice(0, 12);
+  } else if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint8Array(6);
+    crypto.getRandomValues(buf);
+    suffix = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+  } else {
+    suffix = Date.now().toString(36);
+  }
+  return `hr-${refundId.slice(0, 8)}-${action === 'release' ? 'rel' : 'cnf'}-${suffix}`;
+}
+
 export function AdminPaymentsTab({
   adminToken,
   gatewayConfig,
@@ -73,21 +95,42 @@ export function AdminPaymentsTab({
   >('action_required');
   const [webhookNotesByKey, setWebhookNotesByKey] = useState<Record<string, string>>({});
   const [webhookBusyKey, setWebhookBusyKey] = useState<string | null>(null);
+  const [heldRefunds, setHeldRefunds] = useState<HeldRefundReservationRecord[]>([]);
+  const [heldRefundQueueFilter, setHeldRefundQueueFilter] = useState<'held' | 'resolved' | 'all'>('held');
+  const [heldRefundLoadError, setHeldRefundLoadError] = useState<string | null>(null);
+  const [heldRefundDbRequired, setHeldRefundDbRequired] = useState(false);
+  const [heldRefundNotesById, setHeldRefundNotesById] = useState<Record<string, string>>({});
+  const [heldRefundGatewayIdById, setHeldRefundGatewayIdById] = useState<Record<string, string>>({});
+  const [heldRefundIdemKeys, setHeldRefundIdemKeys] = useState<Record<string, string>>({});
+  const [heldRefundBusyId, setHeldRefundBusyId] = useState<string | null>(null);
+  const [heldRefundFeedbackById, setHeldRefundFeedbackById] = useState<
+    Record<string, ResolveHeldRefundReservationResponse>
+  >({});
+  const [lastHeldRefundResult, setLastHeldRefundResult] =
+    useState<ResolveHeldRefundReservationResponse | null>(null);
   const [reconciling, setReconciling] = useState(false);
   const [lastReconcile, setLastReconcile] = useState<PaymentReconcileResult | null>(null);
 
   const loadChecklist = useCallback(async () => {
-    const [chkRes, ledgerRes, disputesRes, webhooksRes] = await Promise.all([
+    const [chkRes, ledgerRes, disputesRes, webhooksRes, heldRes] = await Promise.all([
       fetchAdminPaymentChecklist(adminToken),
       fetchAdminPaymentsLedger(adminToken, { limit: 20 }),
       fetchAdminDisputes(adminToken, { limit: 20 }),
       fetchAdminUnresolvedWebhooks(adminToken, { queue: webhookQueueFilter, limit: 25 }),
+      fetchAdminHeldRefundReservations(adminToken, { queue: heldRefundQueueFilter, limit: 25 }),
     ]);
     if (chkRes) setChecklist(chkRes);
     if (ledgerRes) setLedgerRows(ledgerRes.payments);
     if (disputesRes) setDisputeRows(disputesRes.disputes);
     if (webhooksRes) setUnresolvedWebhooks(webhooksRes.items);
-  }, [adminToken, webhookQueueFilter]);
+    if (heldRes.ok) {
+      setHeldRefunds(heldRes.items);
+      setHeldRefundLoadError(null);
+      setHeldRefundDbRequired(Boolean(heldRes.dbRequired));
+    } else {
+      setHeldRefundLoadError(heldRes.error);
+    }
+  }, [adminToken, webhookQueueFilter, heldRefundQueueFilter]);
 
   useEffect(() => {
     setOrigin(window.location.origin);
@@ -203,6 +246,107 @@ export function AdminPaymentsTab({
       return next;
     });
     await loadChecklist();
+  };
+
+  const getOrCreateHeldRefundIdempotencyKey = (
+    refundId: string,
+    action: HeldRefundResolutionAction,
+    gatewayRefundId: string,
+  ): string => {
+    const tupleKey = `${refundId}:${action}:${gatewayRefundId}`;
+    const existing = heldRefundIdemKeys[tupleKey];
+    if (existing) return existing;
+    const created = createHeldRefundIdempotencyKey(refundId, action);
+    setHeldRefundIdemKeys((prev) => ({ ...prev, [tupleKey]: created }));
+    return created;
+  };
+
+  const handleResolveHeldRefund = async (
+    item: HeldRefundReservationRecord,
+    action: HeldRefundResolutionAction,
+  ) => {
+    const notes = (heldRefundNotesById[item.refundId] || '').trim();
+    const gwId = (heldRefundGatewayIdById[item.refundId] || '').trim();
+
+    if (!notes) {
+      const errRes: ResolveHeldRefundReservationResponse = {
+        ok: false,
+        outcome: 'failed',
+        code: 'NOTES_REQUIRED',
+        message: 'Resolution notes are required before submitting.',
+        idempotentReplay: false,
+        refundId: item.refundId,
+        orderNumber: item.orderNumber,
+        refundStatus: item.status,
+        action,
+        gatewayRefundId: gwId || null,
+        cumulativeRefundedSubunits: 0,
+        cumulativeRefundedINR: 0,
+        orderPaymentStatus: null,
+        auditId: null,
+      };
+      setHeldRefundFeedbackById((prev) => ({ ...prev, [item.refundId]: errRes }));
+      showToast(errRes.message);
+      return;
+    }
+
+    if (action === 'confirm_processed' && !gwId) {
+      const errRes: ResolveHeldRefundReservationResponse = {
+        ok: false,
+        outcome: 'failed',
+        code: 'GATEWAY_REFUND_ID_REQUIRED',
+        message: 'Enter the verified gateway refund ID to confirm this refund as processed.',
+        idempotentReplay: false,
+        refundId: item.refundId,
+        orderNumber: item.orderNumber,
+        refundStatus: item.status,
+        action,
+        gatewayRefundId: null,
+        cumulativeRefundedSubunits: 0,
+        cumulativeRefundedINR: 0,
+        orderPaymentStatus: null,
+        auditId: null,
+      };
+      setHeldRefundFeedbackById((prev) => ({ ...prev, [item.refundId]: errRes }));
+      showToast(errRes.message);
+      return;
+    }
+
+    const effectiveGwId = action === 'confirm_processed' ? gwId : '';
+    const idempotencyKey = getOrCreateHeldRefundIdempotencyKey(
+      item.refundId,
+      action,
+      effectiveGwId,
+    );
+
+    setHeldRefundBusyId(item.refundId);
+    const res = await resolveAdminHeldRefundReservation(adminToken, item.refundId, {
+      action,
+      notes,
+      gatewayRefundId: effectiveGwId || undefined,
+      idempotencyKey,
+    });
+    setHeldRefundBusyId(null);
+    setHeldRefundFeedbackById((prev) => ({ ...prev, [item.refundId]: res }));
+    setLastHeldRefundResult(res);
+    showToast(res.message);
+
+    if (res.ok) {
+      setHeldRefundNotesById((prev) => {
+        const next = { ...prev };
+        delete next[item.refundId];
+        return next;
+      });
+      setHeldRefundGatewayIdById((prev) => {
+        const next = { ...prev };
+        delete next[item.refundId];
+        return next;
+      });
+      await loadChecklist();
+    } else if (res.outcome === 'conflict') {
+      // Refresh so any newly recorded rejected audit entry is visible immediately
+      await loadChecklist();
+    }
   };
 
   const providerCards = [
@@ -696,6 +840,304 @@ export function AdminPaymentsTab({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Held Refund Reservations Review & Resolution Queue */}
+      <div className="bg-white rounded-xl border border-[#DFD7C8] overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#EFEAE0] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-[#141914]">Held Refund Reservations</h3>
+            <p className="text-[11px] text-[#2E352D] mt-0.5">
+              Refund reservations held for manual review after gateway refund-ID collisions. Held amounts stay reserved until explicitly released or confirmed processed with a verified gateway refund ID.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(
+              [
+                { id: 'held', label: 'Held for Review' },
+                { id: 'resolved', label: 'Resolved' },
+                { id: 'all', label: 'All' },
+              ] as const
+            ).map((tab) => {
+              const active = heldRefundQueueFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setHeldRefundQueueFilter(tab.id)}
+                  className={`h-8 px-3 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#173F32] text-white'
+                      : 'bg-[#F8F6F1] border border-[#D4CBB9] text-[#141914] hover:border-[#173F32]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {heldRefundLoadError && (
+          <div
+            role="alert"
+            className="mx-5 my-4 p-3 rounded-lg bg-[#FDF5F5] border border-[#EBCBCB] text-xs text-[#8F2420] flex flex-wrap items-center justify-between gap-2"
+          >
+            <span>{heldRefundLoadError}</span>
+            <button
+              type="button"
+              onClick={() => void loadChecklist()}
+              className="h-7 px-2.5 rounded border border-[#8F2420] text-[11px] font-bold hover:bg-[#8F2420] hover:text-white cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {heldRefundDbRequired && !heldRefundLoadError && (
+          <div className="mx-5 my-4 p-3 rounded-lg bg-[#FAF2E1] border border-[#C4A46A] text-xs text-[#4E3611]">
+            Authoritative Supabase database connection is not configured in this environment. Held refund resolution requires PostgreSQL.
+          </div>
+        )}
+
+        {lastHeldRefundResult && (
+          <div
+            role="status"
+            data-testid="held-refund-last-result"
+            className={`mx-5 mt-4 p-3 rounded-lg text-xs border flex flex-wrap items-center justify-between gap-2 ${
+              lastHeldRefundResult.outcome === 'resolved' ||
+              lastHeldRefundResult.outcome === 'already_resolved'
+                ? 'bg-[#EDF3EF] border-[#173F32]/30 text-[#173F32]'
+                : lastHeldRefundResult.outcome === 'conflict'
+                  ? 'bg-[#FAF2E1] border-[#C4A46A] text-[#4E3611]'
+                  : 'bg-[#FDF5F5] border-[#EBCBCB] text-[#8F2420]'
+            }`}
+          >
+            <span>
+              <strong className="uppercase mr-1.5">
+                {lastHeldRefundResult.outcome === 'already_resolved'
+                  ? 'Already Resolved'
+                  : lastHeldRefundResult.outcome === 'resolved'
+                    ? 'Resolved'
+                    : lastHeldRefundResult.outcome === 'conflict'
+                      ? `Conflict (${lastHeldRefundResult.code})`
+                      : `Failed (${lastHeldRefundResult.code})`}
+                :
+              </strong>
+              {lastHeldRefundResult.message}
+              {lastHeldRefundResult.orderNumber ? ` (${lastHeldRefundResult.orderNumber})` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => setLastHeldRefundResult(null)}
+              className="text-[11px] font-bold underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {!heldRefundLoadError && heldRefunds.length === 0 ? (
+          <div className="p-6 text-xs text-[#2E352D] text-center">
+            No {heldRefundQueueFilter === 'resolved' ? 'resolved' : heldRefundQueueFilter === 'all' ? '' : 'held '}refund reservations in this queue.
+          </div>
+        ) : (
+          <div className="divide-y divide-[#EFEAE0]">
+            {heldRefunds.map((item) => {
+              const curr = normalizeCurrencyCode(item.refundCurrency, 'INR');
+              const isBusy = heldRefundBusyId === item.refundId;
+              const isHeld = item.heldForReview && item.status === 'unknown';
+              const feedback = heldRefundFeedbackById[item.refundId];
+
+              return (
+                <div key={item.refundId} className="p-4 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded bg-[#F4F0E7] border border-[#D4CBB9] text-[10.5px] font-bold uppercase text-[#141914]">
+                          {item.provider}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-[#EDF3EF] border border-[#173F32]/25 text-[10.5px] font-mono font-bold text-[#173F32]">
+                          {item.orderNumber}
+                        </span>
+                        <span className="font-mono text-[11px] text-[#2E352D] break-all">
+                          {item.refundId}
+                        </span>
+                        <span className="font-bold text-[#141914] tabular-nums">
+                          {formatCurrencyMinorUnits(item.refundAmountSubunits, curr)}
+                          {curr !== 'INR' ? ` (₹${item.amountINR.toFixed(2)})` : ''}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#2E352D]">
+                        <span>
+                          Status:{' '}
+                          <strong className="uppercase text-[#141914]">{item.status}</strong>
+                        </span>
+                        {isHeld && (
+                          <span className="px-2 py-0.5 rounded bg-[#FAF2E1] border border-[#C4A46A] text-[#4E3611] font-bold uppercase text-[10px]">
+                            HELD FOR REVIEW
+                          </span>
+                        )}
+                        {item.conflictCode && (
+                          <span className="px-2 py-0.5 rounded bg-[#FDF5F5] border border-[#EBCBCB] text-[#8F2420] font-bold uppercase text-[10px]">
+                            {item.conflictCode}
+                          </span>
+                        )}
+                        {item.gatewayRefundId && (
+                          <span className="font-mono text-[#141914]">
+                            Gateway ID: <strong>{item.gatewayRefundId}</strong>
+                          </span>
+                        )}
+                        {item.claimedGatewayRefundId && !item.gatewayRefundId && (
+                          <span className="font-mono text-[#2E352D]">
+                            Claimed ID: <strong>{item.claimedGatewayRefundId}</strong>
+                          </span>
+                        )}
+                        {item.owningOrderNumber && (
+                          <span>
+                            Owning order:{' '}
+                            <strong className="font-mono text-[#141914]">
+                              {item.owningOrderNumber}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+
+                      {item.errorMessage && (
+                        <p className="text-[11.5px] text-[#8F2420] bg-[#FDF5F5] border border-[#EBCBCB] rounded px-2.5 py-1.5 break-words">
+                          {item.errorMessage}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  {feedback && (
+                    <div
+                      role="status"
+                      className={`rounded px-3 py-2 text-[11.5px] border ${
+                        feedback.outcome === 'resolved' || feedback.outcome === 'already_resolved'
+                          ? 'bg-[#EDF3EF] border-[#173F32]/30 text-[#173F32]'
+                          : feedback.outcome === 'conflict'
+                            ? 'bg-[#FAF2E1] border-[#C4A46A] text-[#4E3611]'
+                            : 'bg-[#FDF5F5] border-[#EBCBCB] text-[#8F2420]'
+                      }`}
+                    >
+                      <strong className="uppercase mr-1.5">
+                        {feedback.outcome === 'already_resolved'
+                          ? 'Already Resolved'
+                          : feedback.outcome === 'resolved'
+                            ? 'Resolved'
+                            : feedback.outcome === 'conflict'
+                              ? `Conflict (${feedback.code})`
+                              : `Failed (${feedback.code})`}
+                        :
+                      </strong>
+                      {feedback.message}
+                    </div>
+                  )}
+
+                  {isHeld && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        aria-label={`Resolution notes for ${item.orderNumber}`}
+                        placeholder="Required resolution notes (e.g. verified in Razorpay dashboard)..."
+                        value={heldRefundNotesById[item.refundId] || ''}
+                        onChange={(e) =>
+                          setHeldRefundNotesById((prev) => ({
+                            ...prev,
+                            [item.refundId]: e.target.value,
+                          }))
+                        }
+                        className="flex-1 min-w-[220px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] text-[#141914]"
+                      />
+                      <input
+                        type="text"
+                        aria-label={`Gateway refund ID for ${item.orderNumber}`}
+                        placeholder="Verified gateway refund ID (for Confirm Processed)"
+                        value={heldRefundGatewayIdById[item.refundId] || ''}
+                        onChange={(e) =>
+                          setHeldRefundGatewayIdById((prev) => ({
+                            ...prev,
+                            [item.refundId]: e.target.value,
+                          }))
+                        }
+                        className="w-[240px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] font-mono text-[#141914]"
+                      />
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleResolveHeldRefund(item, 'release')}
+                        className="h-8 px-3 rounded-md border border-[#C9BFA9] bg-[#F8F6F1] hover:border-[#8F2420] hover:text-[#8F2420] text-[#141914] text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Release Hold
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleResolveHeldRefund(item, 'confirm_processed')}
+                        className="h-8 px-3 rounded-md bg-[#173F32] hover:bg-[#102B24] text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        Confirm Processed
+                      </button>
+                    </div>
+                  )}
+
+                  {(item.auditHistory.length > 0 || item.resolution) && (
+                    <div className="pt-1.5 border-t border-[#F4F0E7] space-y-1.5">
+                      <p className="text-[10.5px] font-bold uppercase tracking-wide text-[#2E352D]">
+                        Resolution History
+                      </p>
+                      {item.auditHistory.length > 0 ? (
+                        <div className="space-y-1">
+                          {item.auditHistory.map((ev) => (
+                            <div
+                              key={ev.id}
+                              className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#2E352D] bg-[#FAF8F4] border border-[#EFEAE0] rounded px-2.5 py-1.5"
+                            >
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  ev.outcome === 'resolved'
+                                    ? 'bg-[#EDF3EF] text-[#173F32]'
+                                    : 'bg-[#FDF5F5] text-[#8F2420]'
+                                }`}
+                              >
+                                {ev.outcome} · {ev.outcomeCode}
+                              </span>
+                              <span className="font-bold text-[#141914] uppercase">
+                                {ev.action}
+                              </span>
+                              <span>by {ev.actorRole}</span>
+                              {ev.gatewayRefundId && (
+                                <span className="font-mono text-[#141914]">
+                                  ID: {ev.gatewayRefundId}
+                                </span>
+                              )}
+                              <span className="text-[#141914]">— {ev.notes}</span>
+                              {ev.createdAt && (
+                                <span className="ml-auto text-[10px] text-[#5C665B]">
+                                  {new Date(ev.createdAt).toLocaleString()}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : item.resolution ? (
+                        <div className="text-[11px] text-[#2E352D] bg-[#FAF8F4] border border-[#EFEAE0] rounded px-2.5 py-1.5">
+                          <strong className="uppercase text-[#173F32]">
+                            {item.resolution.action}
+                          </strong>
+                          {item.resolution.notes ? ` — ${item.resolution.notes}` : ''}
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Quarantined & Unresolved Webhook Review Queue */}

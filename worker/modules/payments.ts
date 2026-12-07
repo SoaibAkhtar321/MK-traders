@@ -76,8 +76,15 @@ import {
   type WebhookCompletionOptions,
 } from '../lib/state';
 import { verifyTurnstileToken } from '../lib/turnstile';
-import type { DisputeStatusValue, Env, PaymentMethodKey, PaymentStatusValue } from '../types';
+import type {
+  DisputeStatusValue,
+  Env,
+  FinancialReconciliationRecordType,
+  PaymentMethodKey,
+  PaymentStatusValue,
+} from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
+import { handleAdminHeldRefundRoutes } from './heldRefunds';
 import { isEmailConfigured, sendOrderNotification } from './notifications';
 import { dispatchAdminAlertPush, dispatchCustomerOrderPush } from './push';
 import {
@@ -922,6 +929,14 @@ export async function reconcilePendingPayments(env: Env): Promise<{
   }
 
   // 4. Reconcile `unknown` (immediate) and stale `pending` (> 60s) gateway refunds
+  // Phase 8: Never auto-reconcile or release HELD reservations (`status = 'unknown'` with `heldForReview = true`).
+  const isHeldRefundReservation = (rec: { status?: string; rawMeta?: Record<string, unknown> | null }): boolean => {
+    if (rec.status !== 'unknown') return false;
+    const raw = rec.rawMeta && typeof rec.rawMeta === 'object' ? rec.rawMeta : null;
+    if (!raw) return false;
+    return raw.heldForReview === true || String(raw.heldForReview || '').toLowerCase() === 'true';
+  };
+
   const pendingRefundCutoffIso = new Date(Date.now() - 60 * 1000).toISOString();
   const pendingRefundCutoffMs = Date.parse(pendingRefundCutoffIso);
   const dueRefunds: OrderRefundRecord[] = [];
@@ -932,18 +947,22 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         env,
         `order_refunds?or=(status.eq.unknown,and(status.eq.pending,updated_at.lt.${encodeURIComponent(
           pendingRefundCutoffIso,
-        )}))&select=id,order_number,provider,gateway_refund_id,amount_inr,refund_currency,refund_amount_subunits,idempotency_key,reason,status,error_message,actor_user_id,created_at,updated_at&limit=50`,
+        )}))&select=id,order_number,provider,gateway_refund_id,amount_inr,refund_currency,refund_amount_subunits,idempotency_key,reason,status,error_message,actor_user_id,raw_meta,created_at,updated_at&limit=50`,
         { method: 'GET' },
       );
       if (refRes && refRes.ok) {
         const rows = (await refRes.json()) as Array<Record<string, unknown>>;
         for (const r of rows) {
           if (String(r.status || '') === 'merged') continue;
-          dueRefunds.push({
+          const rawMeta =
+            r.raw_meta && typeof r.raw_meta === 'object' && !Array.isArray(r.raw_meta)
+              ? (r.raw_meta as Record<string, unknown>)
+              : undefined;
+          const mapped: OrderRefundRecord = {
             id: String(r.id),
             orderNumber: String(r.order_number || ''),
             provider: String(r.provider || 'razorpay'),
-            gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id) : null,
+            gatewayRefundId: r.gateway_refund_id ? String(r.gateway_refund_id).trim() : null,
             amountINR: Number(r.amount_inr || 0),
             refundCurrency: String(r.refund_currency || 'INR').toUpperCase(),
             refundAmountSubunits: Number(r.refund_amount_subunits || 0),
@@ -952,9 +971,13 @@ export async function reconcilePendingPayments(env: Env): Promise<{
             status: (r.status as OrderRefundRecord['status']) || 'unknown',
             errorMessage: r.error_message ? String(r.error_message) : null,
             actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+            rawMeta,
             createdAt: String(r.created_at || ranAt),
             updatedAt: String(r.updated_at || r.created_at || ranAt),
-          });
+          };
+          // Preserve held reservations strictly for admin review via resolve_held_refund_reservation
+          if (isHeldRefundReservation(mapped)) continue;
+          dueRefunds.push(mapped);
         }
       }
     } catch {
@@ -963,6 +986,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
   } else {
     for (const r of runtimeState.orderRefunds) {
       if (r.status === 'merged') continue;
+      if (isHeldRefundReservation(r)) continue;
       if (r.status === 'unknown') {
         dueRefunds.push(r);
       } else if (r.status === 'pending') {
@@ -974,9 +998,11 @@ export async function reconcilePendingPayments(env: Env): Promise<{
     }
   }
 
-  // F3: Track gateway_refund_id values already linked to other order_refunds rows per order
-  // so two identical partial refunds on the same payment can never cross-match during reconciliation.
+  // F3 + Phase 8: Track gateway_refund_id values already linked across BOTH order_refunds and
+  // provider_refund_ledger (and across this reconciliation run) so one gateway refund ID can
+  // never be attributed to multiple refund operations.
   const linkedGatewayIdsByOrder = new Map<string, Set<string>>();
+  const claimedGatewayPairsInRun = new Set<string>();
   async function getLinkedGatewayIdsForOrder(orderNum: string, excludeRefundId: string): Promise<Set<string>> {
     let set = linkedGatewayIdsByOrder.get(orderNum);
     if (!set) {
@@ -995,14 +1021,36 @@ export async function reconcilePendingPayments(env: Env): Promise<{
           }>;
           for (const row of rows) {
             if (row.status !== 'merged' && row.gateway_refund_id && row.id !== excludeRefundId) {
-              set.add(String(row.gateway_refund_id));
+              set.add(String(row.gateway_refund_id).trim());
             }
           }
+        }
+        try {
+          const prRes = await supabaseAdminFetch(
+            env,
+            `provider_refund_ledger?order_number=eq.${encodeURIComponent(orderNum)}&select=gateway_refund_id&limit=100`,
+            { method: 'GET' },
+          );
+          if (prRes && prRes.ok) {
+            const prRows = (await prRes.json().catch(() => [])) as Array<{ gateway_refund_id?: string | null }>;
+            if (Array.isArray(prRows)) {
+              for (const row of prRows) {
+                if (row.gateway_refund_id) set.add(String(row.gateway_refund_id).trim());
+              }
+            }
+          }
+        } catch {
+          // Best-effort supplementary read
         }
       } else {
         for (const r of runtimeState.orderRefunds) {
           if (r.status !== 'merged' && r.orderNumber === orderNum && r.gatewayRefundId && r.id !== excludeRefundId) {
-            set.add(r.gatewayRefundId);
+            set.add(String(r.gatewayRefundId).trim());
+          }
+        }
+        for (const pl of runtimeState.providerRefundLedger) {
+          if (pl.orderNumber === orderNum && pl.gatewayRefundId) {
+            set.add(String(pl.gatewayRefundId).trim());
           }
         }
       }
@@ -1011,20 +1059,37 @@ export async function reconcilePendingPayments(env: Env): Promise<{
     return set;
   }
 
+  const GATEWAY_COLLISION_CODES = new Set([
+    'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
+    'DUPLICATE_GATEWAY_REFUND_ID',
+    'GATEWAY_REFUND_ID_MISMATCH',
+    'GATEWAY_REFUND_LEDGER_CONFLICT',
+    'GATEWAY_REFUND_AMOUNT_MISMATCH',
+    'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION',
+  ]);
+
   for (const ref of dueRefunds) {
     if (!ref.orderNumber) continue;
+    if (isHeldRefundReservation(ref)) continue;
     const match = await findOrderByNumber(env, ref.orderNumber);
     if (!match) continue;
-    const provider = String(ref.provider || match.paymentProvider || '').toLowerCase();
-    const gatewayOrderId = String(match.gatewayOrderId || '');
-    const gatewayPaymentId = String(match.gatewayPaymentId || '');
+    const provider = String(ref.provider || match.paymentProvider || '').trim().toLowerCase();
+    const gatewayOrderId = String(match.gatewayOrderId || '').trim();
+    const gatewayPaymentId = String(match.gatewayPaymentId || '').trim();
     const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
+    const refCurrency = String(ref.refundCurrency || expectedCurrency).trim().toUpperCase();
+    const refSubunits = Number(ref.refundAmountSubunits || 0);
     const linkedGatewayIds = await getLinkedGatewayIdsForOrder(ref.orderNumber, ref.id);
 
     let resolvedStatus: 'processed' | 'failed' | null = null;
-    let resolvedGatewayRefundId: string | null = ref.gatewayRefundId || null;
+    let resolvedGatewayRefundId: string | null = ref.gatewayRefundId ? String(ref.gatewayRefundId).trim() : null;
     let resolvedError: string | null = null;
     let discoveredPendingGatewayId: string | null = null;
+    let referenceMismatchReason: string | null = null;
+    let ambiguousListCandidateIds: string[] | null = null;
+
+    const isGatewayIdClaimed = (gwId: string): boolean =>
+      linkedGatewayIds.has(gwId) || claimedGatewayPairsInRun.has(`${provider}:${gwId}`);
 
     try {
       if (provider === 'razorpay' && env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET) {
@@ -1035,10 +1100,36 @@ export async function reconcilePendingPayments(env: Env): Promise<{
             { headers: { Authorization: `Basic ${auth}` } },
           );
           if (rRes.ok) {
-            const item = (await rRes.json()) as { id?: string; status?: string };
-            if (item.status === 'processed') {
+            const item = (await rRes.json()) as {
+              id?: string;
+              status?: string;
+              payment_id?: string;
+              amount?: number;
+              currency?: string;
+              notes?: Record<string, unknown>;
+            };
+            const returnedId = item.id ? String(item.id).trim() : resolvedGatewayRefundId;
+            if (returnedId !== resolvedGatewayRefundId) {
+              referenceMismatchReason = `Razorpay refund ID mismatch (expected ${resolvedGatewayRefundId}, got ${returnedId}).`;
+            } else if (item.payment_id && gatewayPaymentId && String(item.payment_id).trim() !== gatewayPaymentId) {
+              referenceMismatchReason = `Razorpay refund payment_id ${item.payment_id} does not match order payment ${gatewayPaymentId}.`;
+            } else if (
+              item.notes?.order_number &&
+              String(item.notes.order_number).trim() !== ref.orderNumber
+            ) {
+              referenceMismatchReason = `Razorpay refund notes.order_number ${String(item.notes.order_number)} does not match ${ref.orderNumber}.`;
+            } else if (item.currency && String(item.currency).trim().toUpperCase() !== refCurrency) {
+              referenceMismatchReason = `Razorpay refund currency ${item.currency} does not match ${refCurrency}.`;
+            } else if (
+              typeof item.amount === 'number' &&
+              Number.isFinite(item.amount) &&
+              refSubunits > 0 &&
+              Number(item.amount) !== refSubunits
+            ) {
+              referenceMismatchReason = `Razorpay refund amount ${item.amount} does not match reserved ${refSubunits}.`;
+            } else if (item.status === 'processed') {
               resolvedStatus = 'processed';
-              resolvedGatewayRefundId = item.id || resolvedGatewayRefundId;
+              resolvedGatewayRefundId = returnedId;
             } else if (item.status === 'failed') {
               resolvedStatus = 'failed';
               resolvedError = 'Razorpay reported refund failed during reconciliation.';
@@ -1054,39 +1145,56 @@ export async function reconcilePendingPayments(env: Env): Promise<{
               items?: Array<{
                 id?: string;
                 status?: string;
+                payment_id?: string;
                 amount?: number;
                 currency?: string;
                 receipt?: string;
                 notes?: Record<string, unknown>;
               }>;
             };
-            const items = (Array.isArray(data.items) ? data.items : []).filter(
-              (item) => !item.id || !linkedGatewayIds.has(String(item.id)),
-            );
+            const items = (Array.isArray(data.items) ? data.items : []).filter((item) => {
+              const id = item.id ? String(item.id).trim() : '';
+              if (id && isGatewayIdClaimed(id)) return false;
+              if (item.payment_id && String(item.payment_id).trim() !== gatewayPaymentId) return false;
+              return true;
+            });
             const receiptKey = (ref.idempotencyKey || ref.id).slice(0, 40);
+            const exactById = items.find((item) => item.notes?.refund_record_id === ref.id);
+            const exactByReceipt = !exactById
+              ? items.find((item) => Boolean(ref.idempotencyKey) && item.receipt === receiptKey)
+              : undefined;
+            const fallbackMatches =
+              !exactById && !exactByReceipt
+                ? items.filter(
+                    (item) =>
+                      Number(item.amount) === refSubunits &&
+                      (!item.currency || String(item.currency).trim().toUpperCase() === refCurrency) &&
+                      item.notes?.order_number === ref.orderNumber,
+                  )
+                : [];
+            if (!exactById && !exactByReceipt && fallbackMatches.length > 1) {
+              ambiguousListCandidateIds = fallbackMatches
+                .map((item) => (item.id ? String(item.id).trim() : ''))
+                .filter(Boolean);
+            }
             const matched =
-              items.find((item) => item.notes?.refund_record_id === ref.id) ||
-              items.find((item) => Boolean(ref.idempotencyKey) && item.receipt === receiptKey) ||
-              items.find(
-                (item) =>
-                  Number(item.amount) === Number(ref.refundAmountSubunits) &&
-                  (!item.currency ||
-                    String(item.currency).trim().toUpperCase() ===
-                      String(ref.refundCurrency || expectedCurrency).toUpperCase()) &&
-                  item.notes?.order_number === ref.orderNumber,
-              );
+              exactById ||
+              exactByReceipt ||
+              (fallbackMatches.length === 1 ? fallbackMatches[0] : undefined);
             if (matched) {
-              if (matched.id) {
-                resolvedGatewayRefundId = matched.id;
-                linkedGatewayIds.add(matched.id);
+              const matchedId = matched.id ? String(matched.id).trim() : null;
+              if (matchedId) {
+                resolvedGatewayRefundId = matchedId;
+                linkedGatewayIds.add(matchedId);
+                claimedGatewayPairsInRun.add(`${provider}:${matchedId}`);
               }
               if (matched.status === 'processed') {
                 resolvedStatus = 'processed';
               } else if (matched.status === 'failed') {
                 resolvedStatus = 'failed';
                 resolvedError = 'Razorpay reported refund failed during reconciliation.';
-              } else if (matched.status === 'pending' && matched.id) {
-                discoveredPendingGatewayId = matched.id;
+              } else if (matched.status === 'pending' && matchedId) {
+                discoveredPendingGatewayId = matchedId;
               }
             }
           }
@@ -1099,8 +1207,39 @@ export async function reconcilePendingPayments(env: Env): Promise<{
             { headers: { Authorization: `Bearer ${stripeSecret}` } },
           );
           if (sRes.ok) {
-            const item = (await sRes.json()) as { id?: string; status?: string; failure_reason?: string };
-            if (item.status === 'succeeded') {
+            const item = (await sRes.json()) as {
+              id?: string;
+              status?: string;
+              payment_intent?: string;
+              amount?: number;
+              currency?: string;
+              failure_reason?: string;
+              metadata?: Record<string, unknown>;
+            };
+            const returnedId = item.id ? String(item.id).trim() : resolvedGatewayRefundId;
+            if (returnedId !== resolvedGatewayRefundId) {
+              referenceMismatchReason = `Stripe refund ID mismatch (expected ${resolvedGatewayRefundId}, got ${returnedId}).`;
+            } else if (
+              item.payment_intent &&
+              gatewayPaymentId &&
+              String(item.payment_intent).trim() !== gatewayPaymentId
+            ) {
+              referenceMismatchReason = `Stripe refund payment_intent ${item.payment_intent} does not match order payment ${gatewayPaymentId}.`;
+            } else if (
+              item.metadata?.order_number &&
+              String(item.metadata.order_number).trim() !== ref.orderNumber
+            ) {
+              referenceMismatchReason = `Stripe refund metadata.order_number ${String(item.metadata.order_number)} does not match ${ref.orderNumber}.`;
+            } else if (item.currency && String(item.currency).trim().toUpperCase() !== refCurrency) {
+              referenceMismatchReason = `Stripe refund currency ${item.currency} does not match ${refCurrency}.`;
+            } else if (
+              typeof item.amount === 'number' &&
+              Number.isFinite(item.amount) &&
+              refSubunits > 0 &&
+              Number(item.amount) !== refSubunits
+            ) {
+              referenceMismatchReason = `Stripe refund amount ${item.amount} does not match reserved ${refSubunits}.`;
+            } else if (item.status === 'succeeded') {
               resolvedStatus = 'processed';
             } else if (item.status === 'failed' || item.status === 'canceled') {
               resolvedStatus = 'failed';
@@ -1117,37 +1256,48 @@ export async function reconcilePendingPayments(env: Env): Promise<{
               data?: Array<{
                 id?: string;
                 status?: string;
+                payment_intent?: string;
                 amount?: number;
                 currency?: string;
                 failure_reason?: string;
                 metadata?: Record<string, unknown>;
               }>;
             };
-            const candidates = (data.data || []).filter(
-              (item) => !item.id || !linkedGatewayIds.has(String(item.id)),
-            );
-            const matched =
-              candidates.find((item) => item.metadata?.refund_record_id === ref.id) ||
-              candidates.find(
-                (item) =>
-                  Number(item.amount) === Number(ref.refundAmountSubunits) &&
-                  (!item.currency ||
-                    String(item.currency).trim().toUpperCase() ===
-                      String(ref.refundCurrency || expectedCurrency).toUpperCase()) &&
-                  item.metadata?.order_number === ref.orderNumber,
-              );
+            const candidates = (data.data || []).filter((item) => {
+              const id = item.id ? String(item.id).trim() : '';
+              if (id && isGatewayIdClaimed(id)) return false;
+              if (item.payment_intent && String(item.payment_intent).trim() !== gatewayPaymentId) return false;
+              return true;
+            });
+            const exactById = candidates.find((item) => item.metadata?.refund_record_id === ref.id);
+            const fallbackMatches = !exactById
+              ? candidates.filter(
+                  (item) =>
+                    Number(item.amount) === refSubunits &&
+                    (!item.currency || String(item.currency).trim().toUpperCase() === refCurrency) &&
+                    item.metadata?.order_number === ref.orderNumber,
+                )
+              : [];
+            if (!exactById && fallbackMatches.length > 1) {
+              ambiguousListCandidateIds = fallbackMatches
+                .map((item) => (item.id ? String(item.id).trim() : ''))
+                .filter(Boolean);
+            }
+            const matched = exactById || (fallbackMatches.length === 1 ? fallbackMatches[0] : undefined);
             if (matched) {
-              if (matched.id) {
-                resolvedGatewayRefundId = matched.id;
-                linkedGatewayIds.add(matched.id);
+              const matchedId = matched.id ? String(matched.id).trim() : null;
+              if (matchedId) {
+                resolvedGatewayRefundId = matchedId;
+                linkedGatewayIds.add(matchedId);
+                claimedGatewayPairsInRun.add(`${provider}:${matchedId}`);
               }
               if (matched.status === 'succeeded') {
                 resolvedStatus = 'processed';
               } else if (matched.status === 'failed' || matched.status === 'canceled') {
                 resolvedStatus = 'failed';
                 resolvedError = matched.failure_reason || `Stripe refund ${matched.status}`;
-              } else if (matched.status === 'pending' && matched.id) {
-                discoveredPendingGatewayId = matched.id;
+              } else if (matched.status === 'pending' && matchedId) {
+                discoveredPendingGatewayId = matchedId;
               }
             }
           }
@@ -1161,8 +1311,33 @@ export async function reconcilePendingPayments(env: Env): Promise<{
               { headers: { Authorization: `Bearer ${ppAuth.token}` } },
             );
             if (ppRefRes.ok) {
-              const item = (await ppRefRes.json()) as { id?: string; status?: string };
-              if (item.status === 'COMPLETED') {
+              const item = (await ppRefRes.json()) as {
+                id?: string;
+                status?: string;
+                amount?: { value?: string; currency_code?: string };
+                links?: Array<{ rel?: string; href?: string }>;
+              };
+              const returnedId = item.id ? String(item.id).trim() : resolvedGatewayRefundId;
+              const upLinkHref =
+                Array.isArray(item.links)
+                  ? item.links.find((l) => l.rel === 'up' && typeof l.href === 'string')?.href || ''
+                  : '';
+              const ppCur = item.amount?.currency_code
+                ? String(item.amount.currency_code).trim().toUpperCase()
+                : null;
+              const ppSub =
+                ppCur && isSupportedCurrency(ppCur) && item.amount?.value
+                  ? majorToMinorUnits(Number(item.amount.value), ppCur)
+                  : null;
+              if (returnedId !== resolvedGatewayRefundId) {
+                referenceMismatchReason = `PayPal refund ID mismatch (expected ${resolvedGatewayRefundId}, got ${returnedId}).`;
+              } else if (upLinkHref && gatewayPaymentId && !upLinkHref.includes(gatewayPaymentId)) {
+                referenceMismatchReason = `PayPal refund parent capture link does not match order capture ${gatewayPaymentId}.`;
+              } else if (ppCur && ppCur !== refCurrency) {
+                referenceMismatchReason = `PayPal refund currency ${ppCur} does not match ${refCurrency}.`;
+              } else if (ppSub !== null && refSubunits > 0 && ppSub !== refSubunits) {
+                referenceMismatchReason = `PayPal refund amount ${ppSub} does not match reserved ${refSubunits}.`;
+              } else if (item.status === 'COMPLETED') {
                 resolvedStatus = 'processed';
               } else if (item.status === 'CANCELLED' || item.status === 'FAILED') {
                 resolvedStatus = 'failed';
@@ -1186,29 +1361,38 @@ export async function reconcilePendingPayments(env: Env): Promise<{
                   };
                 }>;
               };
-              const refunds = (ordData.purchase_units?.[0]?.payments?.refunds || []).filter(
-                (rItem) => !rItem.id || !linkedGatewayIds.has(String(rItem.id)),
-              );
-              const matched = refunds.find((rItem) => {
+              const refunds = (ordData.purchase_units?.[0]?.payments?.refunds || []).filter((rItem) => {
+                const id = rItem.id ? String(rItem.id).trim() : '';
+                return !id || !isGatewayIdClaimed(id);
+              });
+              const fallbackMatches = refunds.filter((rItem) => {
                 const cur = String(rItem.amount?.currency_code || expectedCurrency).toUpperCase();
                 const sub =
                   isSupportedCurrency(cur) && rItem.amount?.value
                     ? majorToMinorUnits(Number(rItem.amount.value), cur)
                     : 0;
-                return cur === ref.refundCurrency && sub === Number(ref.refundAmountSubunits);
+                return cur === refCurrency && sub === refSubunits;
               });
+              if (fallbackMatches.length > 1) {
+                ambiguousListCandidateIds = fallbackMatches
+                  .map((rItem) => (rItem.id ? String(rItem.id).trim() : ''))
+                  .filter(Boolean);
+              }
+              const matched = fallbackMatches.length === 1 ? fallbackMatches[0] : undefined;
               if (matched) {
-                if (matched.id) {
-                  resolvedGatewayRefundId = matched.id;
-                  linkedGatewayIds.add(matched.id);
+                const matchedId = matched.id ? String(matched.id).trim() : null;
+                if (matchedId) {
+                  resolvedGatewayRefundId = matchedId;
+                  linkedGatewayIds.add(matchedId);
+                  claimedGatewayPairsInRun.add(`${provider}:${matchedId}`);
                 }
                 if (matched.status === 'COMPLETED') {
                   resolvedStatus = 'processed';
                 } else if (matched.status === 'CANCELLED' || matched.status === 'FAILED') {
                   resolvedStatus = 'failed';
                   resolvedError = `PayPal refund ${matched.status}`;
-                } else if (matched.status === 'PENDING' && matched.id) {
-                  discoveredPendingGatewayId = matched.id;
+                } else if (matched.status === 'PENDING' && matchedId) {
+                  discoveredPendingGatewayId = matchedId;
                 }
               }
             }
@@ -1231,13 +1415,48 @@ export async function reconcilePendingPayments(env: Env): Promise<{
           },
         );
         if (cfRes.ok) {
-          const cfData = (await cfRes.json()) as { cf_refund_id?: string; refund_status?: string };
-          resolvedGatewayRefundId = cfData.cf_refund_id || resolvedGatewayRefundId;
-          if (cfData.refund_status === 'SUCCESS') {
-            resolvedStatus = 'processed';
-          } else if (cfData.refund_status === 'CANCELLED') {
-            resolvedStatus = 'failed';
-            resolvedError = 'Cashfree refund cancelled.';
+          const cfData = (await cfRes.json()) as {
+            cf_refund_id?: string;
+            refund_id?: string;
+            order_id?: string;
+            refund_currency?: string;
+            refund_amount?: number;
+            refund_status?: string;
+          };
+          const cfGwId = cfData.cf_refund_id ? String(cfData.cf_refund_id).trim() : resolvedGatewayRefundId;
+          const cfCur = cfData.refund_currency ? String(cfData.refund_currency).trim().toUpperCase() : null;
+          const cfSub =
+            typeof cfData.refund_amount === 'number' && Number.isFinite(cfData.refund_amount)
+              ? majorToMinorUnits(
+                  cfData.refund_amount,
+                  (cfCur && isSupportedCurrency(cfCur) ? cfCur : 'INR') as SupportedCurrencyCode,
+                )
+              : null;
+          if (cfData.order_id && String(cfData.order_id).trim() !== gatewayOrderId) {
+            referenceMismatchReason = `Cashfree refund order_id ${cfData.order_id} does not match ${gatewayOrderId}.`;
+          } else if (cfCur && cfCur !== refCurrency) {
+            referenceMismatchReason = `Cashfree refund currency ${cfCur} does not match ${refCurrency}.`;
+          } else if (cfSub !== null && refSubunits > 0 && cfSub !== refSubunits) {
+            referenceMismatchReason = `Cashfree refund amount ${cfSub} does not match reserved ${refSubunits}.`;
+          } else if (
+            resolvedGatewayRefundId &&
+            cfGwId &&
+            cfGwId !== resolvedGatewayRefundId &&
+            cfData.refund_id !== resolvedGatewayRefundId
+          ) {
+            referenceMismatchReason = `Cashfree refund ID mismatch (expected ${resolvedGatewayRefundId}, got ${cfGwId}).`;
+          } else {
+            resolvedGatewayRefundId = cfGwId;
+            if (cfGwId) {
+              linkedGatewayIds.add(cfGwId);
+              claimedGatewayPairsInRun.add(`${provider}:${cfGwId}`);
+            }
+            if (cfData.refund_status === 'SUCCESS') {
+              resolvedStatus = 'processed';
+            } else if (cfData.refund_status === 'CANCELLED') {
+              resolvedStatus = 'failed';
+              resolvedError = 'Cashfree refund cancelled.';
+            }
           }
         }
       }
@@ -1254,8 +1473,8 @@ export async function reconcilePendingPayments(env: Env): Promise<{
           provider,
           gatewayRefundId: ref.gatewayRefundId || null,
           refundId: ref.id,
-          currency: ref.refundCurrency || expectedCurrency,
-          minorUnits: ref.refundAmountSubunits ?? Math.round((Number(ref.amountINR) || 0) * 100),
+          currency: refCurrency,
+          minorUnits: refSubunits || Math.round((Number(ref.amountINR) || 0) * 100),
           observedINR: Number(ref.amountINR) || 0,
           details: {
             source: 'reconcilePendingPayments',
@@ -1267,23 +1486,166 @@ export async function reconcilePendingPayments(env: Env): Promise<{
       continue;
     }
 
-    // F3: Persist discovered gateway_refund_id on still-pending refunds so the next run polls directly by ID
+    if (referenceMismatchReason) {
+      errors.push(`Skipped reconciled refund ${ref.id}: ${referenceMismatchReason}`);
+      await upsertFinancialReconciliationRecord(env, {
+        dedupKey: `gw_ref_mismatch:${provider}:${resolvedGatewayRefundId || ref.id}:${ref.orderNumber}:${ref.id}`,
+        recordType: 'gateway_refund_reference_mismatch',
+        status: 'open',
+        orderNumber: ref.orderNumber,
+        provider,
+        gatewayRefundId: resolvedGatewayRefundId || null,
+        refundId: ref.id,
+        currency: refCurrency,
+        minorUnits: refSubunits || Math.round((Number(ref.amountINR) || 0) * 100),
+        observedINR: Number(ref.amountINR) || 0,
+        details: {
+          source: 'reconcilePendingPayments',
+          reason: referenceMismatchReason,
+          gatewayOrderId,
+          gatewayPaymentId,
+        },
+      });
+      await recordOrderEvent(env, {
+        orderNumber: ref.orderNumber,
+        eventType: 'gateway_refund_reference_mismatch',
+        title: `Reconciliation blocked: gateway refund reference mismatch`,
+        details: {
+          refundId: ref.id,
+          provider,
+          gatewayRefundId: resolvedGatewayRefundId,
+          reason: referenceMismatchReason,
+        },
+        actorRole: 'system',
+      });
+      continue;
+    }
+
+    if (ambiguousListCandidateIds && ambiguousListCandidateIds.length > 1) {
+      errors.push(
+        `Skipped reconciled refund ${ref.id}: ambiguous gateway refund list match (${ambiguousListCandidateIds.length} candidates).`,
+      );
+      await upsertFinancialReconciliationRecord(env, {
+        dedupKey: `ambiguous_reconcile:${provider}:${ref.orderNumber}:${ref.id}`,
+        recordType: 'ambiguous_refund_pair',
+        status: 'open',
+        orderNumber: ref.orderNumber,
+        provider,
+        refundId: ref.id,
+        currency: refCurrency,
+        minorUnits: refSubunits || Math.round((Number(ref.amountINR) || 0) * 100),
+        observedINR: Number(ref.amountINR) || 0,
+        details: {
+          source: 'reconcilePendingPayments',
+          candidateGatewayRefundIds: ambiguousListCandidateIds,
+        },
+      });
+      continue;
+    }
+
+    // F3 + Phase 8: Persist discovered gateway_refund_id safely with collision protection
     if (!resolvedStatus && discoveredPendingGatewayId && !ref.gatewayRefundId) {
       if (isSupabaseConfigured(env)) {
-        await supabaseAdminFetch(env, `order_refunds?id=eq.${encodeURIComponent(ref.id)}&gateway_refund_id=is.null`, {
-          method: 'PATCH',
-          headers: { Prefer: 'return=minimal' },
-          body: JSON.stringify({
-            gateway_refund_id: discoveredPendingGatewayId,
-            updated_at: new Date().toISOString(),
-          }),
-        });
-      } else {
-        const localRow = runtimeState.orderRefunds.find((item) => item.id === ref.id);
-        if (localRow && !localRow.gatewayRefundId) {
-          localRow.gatewayRefundId = discoveredPendingGatewayId;
-          localRow.updatedAt = new Date().toISOString();
+        const patchRes = await supabaseAdminFetch(
+          env,
+          `order_refunds?id=eq.${encodeURIComponent(ref.id)}&gateway_refund_id=is.null`,
+          {
+            method: 'PATCH',
+            headers: { Prefer: 'return=minimal' },
+            body: JSON.stringify({
+              gateway_refund_id: discoveredPendingGatewayId,
+              updated_at: new Date().toISOString(),
+            }),
+          },
+        );
+        if (patchRes && !patchRes.ok && (patchRes.status === 409 || patchRes.status === 400)) {
+          // Ownership/uniqueness guard rejected attaching this gateway ID: route through
+          // finalize_order_refund_atomic(..., 'unknown', ...) so the reservation is HELD with audit evidence.
+          await supabaseAdminFetch(env, 'rpc/finalize_order_refund_atomic', {
+            method: 'POST',
+            body: JSON.stringify({
+              p_refund_id: ref.id,
+              p_order_number: ref.orderNumber,
+              p_status: 'unknown',
+              p_gateway_refund_id: discoveredPendingGatewayId,
+              p_error_message: 'Gateway refund ID collision detected while attaching pending refund ID.',
+              p_raw_meta: { reconciledAt: ranAt, provider, source: 'reconcile_pending_discovery' },
+            }),
+          });
+          errors.push(
+            `Held refund ${ref.id}: discovered gateway_refund_id ${discoveredPendingGatewayId} collided with another refund record.`,
+          );
         }
+      } else {
+        await withKeyLock(`order_refund:${ref.orderNumber}`, async () => {
+          await withKeyLock(`gateway_refund:${provider}:${discoveredPendingGatewayId}`, async () => {
+            const localRow = runtimeState.orderRefunds.find((item) => item.id === ref.id);
+            if (!localRow || localRow.gatewayRefundId || isHeldRefundReservation(localRow)) return;
+            const collisionOwner =
+              runtimeState.orderRefunds.find(
+                (item) =>
+                  item.status !== 'merged' &&
+                  item.provider.toLowerCase() === provider &&
+                  item.gatewayRefundId === discoveredPendingGatewayId &&
+                  item.id !== ref.id,
+              ) ||
+              runtimeState.providerRefundLedger.find(
+                (pl) =>
+                  pl.provider.toLowerCase() === provider &&
+                  pl.gatewayRefundId === discoveredPendingGatewayId &&
+                  pl.orderNumber !== ref.orderNumber,
+              );
+            if (collisionOwner) {
+              const isCrossOrder = collisionOwner.orderNumber !== ref.orderNumber;
+              const conflictCode = isCrossOrder
+                ? 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT'
+                : 'DUPLICATE_GATEWAY_REFUND_ID';
+              localRow.status = 'unknown';
+              localRow.errorMessage = `${conflictCode}: gateway refund ID ${discoveredPendingGatewayId} already owned by order ${collisionOwner.orderNumber}; reservation HELD for review`.slice(
+                0,
+                500,
+              );
+              localRow.rawMeta = {
+                ...(localRow.rawMeta || {}),
+                conflictCode,
+                owningOrderNumber: collisionOwner.orderNumber,
+                owningRefundId: collisionOwner.id,
+                claimedGatewayRefundId: discoveredPendingGatewayId,
+                heldForReview: true,
+                heldAt: ranAt,
+              };
+              localRow.updatedAt = ranAt;
+              await upsertFinancialReconciliationRecord(env, {
+                dedupKey: isCrossOrder
+                  ? `cross_order:${provider}:${discoveredPendingGatewayId}:${ref.orderNumber}`
+                  : `dup_gw:${provider}:${discoveredPendingGatewayId}:${ref.orderNumber}:${ref.id}`,
+                recordType: isCrossOrder
+                  ? 'cross_order_refund_conflict'
+                  : 'duplicate_gateway_refund_review',
+                status: 'open',
+                orderNumber: ref.orderNumber,
+                relatedOrderNumber: collisionOwner.orderNumber,
+                provider,
+                gatewayRefundId: discoveredPendingGatewayId,
+                refundId: ref.id,
+                currency: refCurrency,
+                minorUnits: refSubunits || Math.round((Number(ref.amountINR) || 0) * 100),
+                details: {
+                  source: 'reconcile_pending_discovery_local',
+                  owningOrderNumber: collisionOwner.orderNumber,
+                  owningRefundId: collisionOwner.id,
+                  reservationHeld: true,
+                },
+              });
+              errors.push(
+                `Held refund ${ref.id}: ${conflictCode} for discovered gateway_refund_id ${discoveredPendingGatewayId}.`,
+              );
+              return;
+            }
+            localRow.gatewayRefundId = discoveredPendingGatewayId;
+            localRow.updatedAt = new Date().toISOString();
+          });
+        });
       }
       continue;
     }
@@ -1300,8 +1662,8 @@ export async function reconcilePendingPayments(env: Env): Promise<{
           provider,
           gatewayRefundId: resolvedGatewayRefundId || null,
           refundId: ref.id,
-          currency: ref.refundCurrency || expectedCurrency,
-          minorUnits: ref.refundAmountSubunits ?? Math.round((Number(ref.amountINR) || 0) * 100),
+          currency: refCurrency,
+          minorUnits: refSubunits || Math.round((Number(ref.amountINR) || 0) * 100),
           observedINR: Number(ref.amountINR) || 0,
           details: {
             source: 'reconcilePendingPayments',
@@ -1342,11 +1704,40 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         code?: string;
       }>;
       const finRow = Array.isArray(finRows) ? finRows[0] : finRows;
-      // F5: Explicitly verify RPC ok === true before trusting finalization or mutating order/ledger
+      // F5 + Phase 8: Explicitly verify RPC ok === true before trusting finalization or mutating order/ledger
       if (!finRow || finRow.ok !== true) {
+        const rejectCode = finRow?.code || 'REJECTED';
         errors.push(
-          `Skipped reconciled refund ${ref.id}: guard (${finRow?.code || 'REJECTED'}) rejected transition to ${resolvedStatus} (current: ${finRow?.status || 'unknown'}).`,
+          `Skipped reconciled refund ${ref.id}: guard (${rejectCode}) rejected transition to ${resolvedStatus} (current: ${finRow?.status || 'unknown'}).`,
         );
+        if (GATEWAY_COLLISION_CODES.has(rejectCode)) {
+          await recordOrderEvent(env, {
+            orderNumber: ref.orderNumber,
+            eventType: rejectCode.toLowerCase(),
+            title: `Reconciliation held refund (${rejectCode})`,
+            details: {
+              refundId: ref.id,
+              provider,
+              gatewayRefundId: resolvedGatewayRefundId,
+              attemptedStatus: resolvedStatus,
+              code: rejectCode,
+            },
+            actorRole: 'system',
+          });
+          await recordAuditLog(env, {
+            actorRole: 'system',
+            action: `reconcile_${rejectCode.toLowerCase()}`,
+            entityType: 'payment',
+            entityId: ref.orderNumber,
+            changes: {
+              refundId: ref.id,
+              provider,
+              gatewayRefundId: resolvedGatewayRefundId,
+              attemptedStatus: resolvedStatus,
+              code: rejectCode,
+            },
+          });
+        }
         continue;
       }
       cumulativeSubunits = Number(finRow.cumulative_refunded_subunits || 0);
@@ -1356,28 +1747,137 @@ export async function reconcilePendingPayments(env: Env): Promise<{
       }
     } else {
       let localRejectedReason: string | null = null;
-      await withKeyLock(`order_refund:${ref.orderNumber}`, async () => {
+      let localConflictCode: string | null = null;
+      let localOwningOrder: string | null = null;
+      let localOwningId: string | null = null;
+
+      const runLocalReconcileFinalize = async () => {
         const localRow = runtimeState.orderRefunds.find((item) => item.id === ref.id);
         if (localRow) {
-          if (resolvedGatewayRefundId) {
-            const crossOrderOwner =
-              runtimeState.orderRefunds.find(
-                (item) =>
-                  item.status !== 'merged' &&
-                  item.provider === provider &&
-                  item.gatewayRefundId === resolvedGatewayRefundId &&
-                  item.id !== ref.id &&
-                  item.orderNumber !== ref.orderNumber,
-              ) ||
-              runtimeState.providerRefundLedger.find(
-                (pl) =>
-                  pl.provider === provider &&
-                  pl.gatewayRefundId === resolvedGatewayRefundId &&
-                  pl.orderNumber !== ref.orderNumber,
+          if (isHeldRefundReservation(localRow)) {
+            localConflictCode = 'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION';
+            localRejectedReason = 'Reservation is HELD for admin review and cannot be auto-reconciled.';
+            return;
+          }
+          if (
+            localRow.gatewayRefundId &&
+            resolvedGatewayRefundId &&
+            localRow.gatewayRefundId.trim() !== resolvedGatewayRefundId
+          ) {
+            localConflictCode = 'GATEWAY_REFUND_ID_MISMATCH';
+            localOwningOrder = ref.orderNumber;
+            localOwningId = localRow.id;
+            localRejectedReason = `Gateway refund ID mismatch (existing ${localRow.gatewayRefundId}, attempted ${resolvedGatewayRefundId}).`;
+            if (localRow.status === 'pending' || localRow.status === 'unknown') {
+              localRow.status = 'unknown';
+              localRow.errorMessage = `GATEWAY_REFUND_ID_MISMATCH: gateway refund ID ${resolvedGatewayRefundId} conflicts with existing ${localRow.gatewayRefundId}; reservation HELD for review`.slice(
+                0,
+                500,
               );
-            if (crossOrderOwner) {
-              localRejectedReason = `Cross-order gateway_refund_id conflict (${resolvedGatewayRefundId}) belongs to ${crossOrderOwner.orderNumber}.`;
+              localRow.rawMeta = {
+                ...(localRow.rawMeta || {}),
+                conflictCode: 'GATEWAY_REFUND_ID_MISMATCH',
+                claimedGatewayRefundId: resolvedGatewayRefundId,
+                existingGatewayRefundId: localRow.gatewayRefundId,
+                heldForReview: true,
+                heldAt: ranAt,
+              };
+              localRow.updatedAt = ranAt;
+            }
+            return;
+          }
+          if (resolvedGatewayRefundId) {
+            const dupOrderRow = runtimeState.orderRefunds.find(
+              (item) =>
+                item.status !== 'merged' &&
+                item.provider.toLowerCase() === provider &&
+                item.gatewayRefundId?.trim() === resolvedGatewayRefundId &&
+                item.id !== ref.id,
+            );
+            const crossLedgerRow = !dupOrderRow
+              ? runtimeState.providerRefundLedger.find(
+                  (pl) =>
+                    pl.provider.toLowerCase() === provider &&
+                    pl.gatewayRefundId.trim() === resolvedGatewayRefundId &&
+                    pl.orderNumber !== ref.orderNumber,
+                )
+              : undefined;
+            const sameLedgerRow =
+              !dupOrderRow && !crossLedgerRow
+                ? runtimeState.providerRefundLedger.find(
+                    (pl) =>
+                      pl.provider.toLowerCase() === provider &&
+                      pl.gatewayRefundId.trim() === resolvedGatewayRefundId &&
+                      pl.orderNumber === ref.orderNumber,
+                  )
+                : undefined;
+
+            const owner = dupOrderRow || crossLedgerRow;
+            if (owner) {
+              const isCrossOrder = owner.orderNumber !== ref.orderNumber;
+              localConflictCode = isCrossOrder
+                ? 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT'
+                : 'DUPLICATE_GATEWAY_REFUND_ID';
+              localOwningOrder = owner.orderNumber;
+              localOwningId = owner.id;
+              localRejectedReason = `${localConflictCode} (${resolvedGatewayRefundId}) owned by ${owner.orderNumber}.`;
+              if (localRow.status === 'pending' || localRow.status === 'unknown') {
+                localRow.status = 'unknown';
+                localRow.errorMessage = `${localConflictCode}: gateway refund ID ${resolvedGatewayRefundId} already owned by order ${owner.orderNumber}; reservation HELD for review`.slice(
+                  0,
+                  500,
+                );
+                localRow.rawMeta = {
+                  ...(localRow.rawMeta || {}),
+                  conflictCode: localConflictCode,
+                  owningOrderNumber: owner.orderNumber,
+                  owningRefundId: owner.id,
+                  claimedGatewayRefundId: resolvedGatewayRefundId,
+                  heldForReview: true,
+                  heldAt: ranAt,
+                };
+                localRow.updatedAt = ranAt;
+              }
               return;
+            }
+            if (sameLedgerRow) {
+              if (
+                (sameLedgerRow.status === 'failed' && resolvedStatus === 'processed') ||
+                (sameLedgerRow.status === 'processed' && resolvedStatus === 'failed')
+              ) {
+                localConflictCode = 'GATEWAY_REFUND_LEDGER_CONFLICT';
+                localOwningOrder = sameLedgerRow.orderNumber;
+                localOwningId = sameLedgerRow.id;
+                localRejectedReason = `provider_refund_ledger status (${sameLedgerRow.status}) contradicts ${resolvedStatus}.`;
+              } else if (
+                String(sameLedgerRow.currency).toUpperCase() !== refCurrency ||
+                Number(sameLedgerRow.minorUnits) !== refSubunits
+              ) {
+                localConflictCode = 'GATEWAY_REFUND_AMOUNT_MISMATCH';
+                localOwningOrder = sameLedgerRow.orderNumber;
+                localOwningId = sameLedgerRow.id;
+                localRejectedReason = `provider_refund_ledger amount/currency does not match reservation.`;
+              }
+              if (localConflictCode) {
+                if (localRow.status === 'pending' || localRow.status === 'unknown') {
+                  localRow.status = 'unknown';
+                  localRow.errorMessage = `${localConflictCode}: ${localRejectedReason}; reservation HELD for review`.slice(
+                    0,
+                    500,
+                  );
+                  localRow.rawMeta = {
+                    ...(localRow.rawMeta || {}),
+                    conflictCode: localConflictCode,
+                    owningOrderNumber: sameLedgerRow.orderNumber,
+                    owningRefundId: sameLedgerRow.id,
+                    claimedGatewayRefundId: resolvedGatewayRefundId,
+                    heldForReview: true,
+                    heldAt: ranAt,
+                  };
+                  localRow.updatedAt = ranAt;
+                }
+                return;
+              }
             }
           }
           if (
@@ -1388,26 +1888,44 @@ export async function reconcilePendingPayments(env: Env): Promise<{
             return;
           }
           localRow.status = resolvedStatus;
-          localRow.gatewayRefundId = resolvedGatewayRefundId || localRow.gatewayRefundId;
+          localRow.gatewayRefundId = localRow.gatewayRefundId || resolvedGatewayRefundId;
           localRow.errorMessage = resolvedStatus === 'processed' ? null : resolvedError;
           localRow.updatedAt = new Date().toISOString();
         }
-        const processed = runtimeState.orderRefunds.filter(
-          (item) => item.orderNumber === ref.orderNumber && item.status === 'processed',
+        const activeRows = runtimeState.orderRefunds.filter(
+          (item) =>
+            item.orderNumber === ref.orderNumber &&
+            (item.status === 'processed' || item.status === 'pending' || item.status === 'unknown'),
         );
-        cumulativeSubunits = processed
+        const activeGwPairs = new Set(
+          activeRows
+            .filter((item) => item.gatewayRefundId)
+            .map((item) => `${item.provider.toLowerCase()}:${String(item.gatewayRefundId).trim()}`),
+        );
+        const processed = activeRows.filter((item) => item.status === 'processed');
+        const prProcessedSub = runtimeState.providerRefundLedger
           .filter(
-            (item) =>
-              String(item.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency,
+            (pl) =>
+              pl.orderNumber === ref.orderNumber &&
+              pl.status === 'processed' &&
+              String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency &&
+              !activeGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId.trim()}`),
           )
-          .reduce((sum, item) => sum + (Number(item.refundAmountSubunits) || 0), 0);
+          .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
+        cumulativeSubunits =
+          processed
+            .filter(
+              (item) =>
+                String(item.refundCurrency || expectedCurrency).toUpperCase() === expectedCurrency,
+            )
+            .reduce((sum, item) => sum + (Number(item.refundAmountSubunits) || 0), 0) + prProcessedSub;
         cumulativeINR = Number(
           Math.min(
             Number(match.totalINR || 0),
             processed.reduce((sum, item) => sum + (Number(item.amountINR) || 0), 0),
           ).toFixed(2),
         );
-        if (cumulativeSubunits <= 0) {
+        if (cumulativeSubunits <= 0 && cumulativeINR <= 0) {
           nextPaymentStatus = (match.paymentStatus as PaymentStatusValue) || 'paid';
         } else if (
           (expectedSubunits > 0 && cumulativeSubunits >= expectedSubunits) ||
@@ -1417,9 +1935,81 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         } else {
           nextPaymentStatus = 'partially_refunded';
         }
+      };
+
+      await withKeyLock(`order_refund:${ref.orderNumber}`, async () => {
+        if (resolvedGatewayRefundId) {
+          await withKeyLock(`gateway_refund:${provider}:${resolvedGatewayRefundId}`, runLocalReconcileFinalize);
+        } else {
+          await runLocalReconcileFinalize();
+        }
       });
+
       if (localRejectedReason) {
         errors.push(`Skipped reconciled refund ${ref.id}: ${localRejectedReason}`);
+        const conflictCode = localConflictCode as string | null;
+        if (conflictCode) {
+          const recType: FinancialReconciliationRecordType =
+            conflictCode === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT'
+              ? 'cross_order_refund_conflict'
+              : conflictCode === 'GATEWAY_REFUND_ID_MISMATCH'
+                ? 'gateway_refund_id_mismatch_review'
+                : conflictCode === 'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION'
+                  ? 'held_reservation_conflict_review'
+                  : conflictCode === 'GATEWAY_REFUND_LEDGER_CONFLICT' ||
+                      conflictCode === 'GATEWAY_REFUND_AMOUNT_MISMATCH'
+                    ? 'gateway_refund_reference_mismatch'
+                    : 'duplicate_gateway_refund_review';
+          const dedupKey =
+            conflictCode === 'CROSS_ORDER_GATEWAY_REFUND_CONFLICT'
+              ? `cross_order:${provider}:${resolvedGatewayRefundId || ref.id}:${ref.orderNumber}`
+              : `${recType}:${provider}:${resolvedGatewayRefundId || ref.id}:${ref.orderNumber}:${ref.id}`;
+          await upsertFinancialReconciliationRecord(env, {
+            dedupKey,
+            recordType: recType,
+            status: 'open',
+            orderNumber: ref.orderNumber,
+            relatedOrderNumber: localOwningOrder,
+            provider,
+            gatewayRefundId: resolvedGatewayRefundId,
+            refundId: ref.id,
+            currency: refCurrency,
+            minorUnits: refSubunits,
+            details: {
+              source: 'reconcilePendingPayments_local',
+              conflictCode,
+              owningOrderNumber: localOwningOrder,
+              owningRefundId: localOwningId,
+              reservationHeld: true,
+            },
+          });
+          await recordOrderEvent(env, {
+            orderNumber: ref.orderNumber,
+            eventType: conflictCode.toLowerCase(),
+            title: `Reconciliation held refund (${conflictCode})`,
+            details: {
+              refundId: ref.id,
+              provider,
+              gatewayRefundId: resolvedGatewayRefundId,
+              owningOrderNumber: localOwningOrder,
+              code: conflictCode,
+            },
+            actorRole: 'system',
+          });
+          await recordAuditLog(env, {
+            actorRole: 'system',
+            action: `reconcile_${conflictCode.toLowerCase()}`,
+            entityType: 'payment',
+            entityId: ref.orderNumber,
+            changes: {
+              refundId: ref.id,
+              provider,
+              gatewayRefundId: resolvedGatewayRefundId,
+              owningOrderNumber: localOwningOrder,
+              code: conflictCode,
+            },
+          });
+        }
         continue;
       }
     }
@@ -1678,14 +2268,18 @@ async function findOrderForWebhook(
     return null;
   }
 
-  // Local dev / test fallback
+  // Local dev / test fallback (exact same precedence as Supabase mode: orderNumber -> gatewayOrderId -> gatewayPaymentId)
   const memMatch =
-    runtimeState.orders.find(
-      (o) =>
-        (gatewayOrderId && String(o.gatewayOrderId || '') === gatewayOrderId) ||
-        (orderNumberHint && String(o.orderNumber || '') === orderNumberHint) ||
-        (gatewayPaymentId && String(o.gatewayPaymentId || '') === gatewayPaymentId),
-    ) || null;
+    (orderNumberHint
+      ? runtimeState.orders.find((o) => String(o.orderNumber || '') === orderNumberHint)
+      : undefined) ||
+    (gatewayOrderId
+      ? runtimeState.orders.find((o) => String(o.gatewayOrderId || '') === gatewayOrderId)
+      : undefined) ||
+    (gatewayPaymentId
+      ? runtimeState.orders.find((o) => String(o.gatewayPaymentId || '') === gatewayPaymentId)
+      : undefined) ||
+    null;
   if (memMatch) return { order: memMatch, persistedInDb: true };
 
   const pending = gatewayOrderId ? await getPendingPaymentSession(env, gatewayOrderId) : null;
@@ -2154,12 +2748,475 @@ async function checkWebhookProviderMismatch(
   return null;
 }
 
-async function recordPaymentDispute(
+async function requireWebhookCompletion(
+  env: Env,
+  provider: string,
+  eventId: string,
+  completionOptions?: WebhookCompletionOptions,
+): Promise<void> {
+  const completed = await completeWebhookProcessing(env, provider, eventId, completionOptions);
+  if (!completed) {
+    throw new Error(`Failed to persist webhook completion state for ${provider}:${eventId}`);
+  }
+}
+
+interface WebhookPaymentTransitionResult {
+  ok: boolean;
+  code: string;
+  applied: boolean;
+  orderId: string | null;
+  order: Record<string, unknown>;
+  conflictOrderNumber?: string | null;
+  reconciliationId?: string | null;
+  error?: string;
+}
+
+/**
+ * Phase 9: Authoritative atomic payment webhook transition.
+ * In Supabase mode, delegates state transitions and conflict detection to DB RPC
+ * `apply_webhook_payment_transition_atomic` (Migration 0031).
+ * In local dev/test mode, enforces exact parity under `withKeyLock`.
+ */
+async function applyWebhookPaymentTransition(
   env: Env,
   params: {
-    orderId: string | null;
-    orderNumber: string;
-    provider: string;
+    match: Record<string, unknown>;
+    persistedInDb: boolean;
+    provider: 'razorpay' | 'stripe' | 'cashfree' | 'paypal';
+    eventId: string;
+    eventType: string;
+    action: 'captured' | 'authorized' | 'failed';
+    gatewayOrderId: string | null;
+    gatewayPaymentId: string | null;
+    amountSubunits: number;
+    currency: string;
+    failureCode?: string | null;
+    failureReason?: string | null;
+    rawMeta?: Record<string, unknown>;
+  },
+): Promise<WebhookPaymentTransitionResult> {
+  const orderNumber = String(params.match.orderNumber || '').trim();
+  const provider = params.provider.trim().toLowerCase();
+  const gwOrderId = params.gatewayOrderId?.trim() || null;
+  const gwPaymentId = params.gatewayPaymentId?.trim() || null;
+  const currency = (params.currency || 'INR').trim().toUpperCase();
+  const amountSubunits = Math.max(0, Math.round(params.amountSubunits || 0));
+
+  if (isSupabaseConfigured(env)) {
+    let baseOrder = params.match;
+    let baseOrderId = typeof params.match.id === 'string' ? params.match.id : null;
+
+    if (!params.persistedInDb) {
+      // Persist draft order from pending payment session before executing authoritative RPC
+      const persisted = await ensureOrderPersistedForPayment(
+        env,
+        {
+          ...params.match,
+          paymentProvider: provider,
+          gatewayOrderId: gwOrderId || params.match.gatewayOrderId,
+          updatedAt: new Date().toISOString(),
+        },
+        false,
+      );
+      baseOrder = persisted.order;
+      baseOrderId = persisted.orderId;
+    }
+
+    const rpcRes = await supabaseAdminFetch(env, 'rpc/apply_webhook_payment_transition_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_order_number: orderNumber,
+        p_provider: provider,
+        p_event_id: params.eventId,
+        p_event_type: params.eventType,
+        p_action: params.action,
+        p_gateway_order_id: gwOrderId,
+        p_gateway_payment_id: gwPaymentId,
+        p_amount_subunits: amountSubunits,
+        p_currency: currency,
+        p_failure_code: params.failureCode || null,
+        p_failure_reason: params.failureReason ? params.failureReason.slice(0, 500) : null,
+        p_raw_meta: params.rawMeta || { eventType: params.eventType, eventId: params.eventId },
+      }),
+    });
+
+    if (!rpcRes || !rpcRes.ok) {
+      const inspected = await inspectSupabaseError(
+        'apply_webhook_payment_transition_atomic',
+        rpcRes,
+        'Unable to apply authoritative payment webhook transition.',
+      );
+      throw new Error(inspected.safeMessage);
+    }
+
+    const rows = (await rpcRes.json().catch(() => [])) as Array<{
+      ok?: boolean;
+      code?: string;
+      applied?: boolean;
+      order_id?: string | null;
+      order_number?: string | null;
+      payment_status?: string | null;
+      order_status?: string | null;
+      fulfillment_status?: string | null;
+      gateway_payment_id?: string | null;
+      conflict_order_number?: string | null;
+      reconciliation_id?: string | null;
+    }>;
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    if (!row) {
+      throw new Error('Empty response from apply_webhook_payment_transition_atomic.');
+    }
+
+    const mergedOrder: Record<string, unknown> = {
+      ...baseOrder,
+      id: row.order_id || baseOrderId || baseOrder.id,
+      paymentStatus: row.payment_status || baseOrder.paymentStatus,
+      status: row.order_status || baseOrder.status,
+      fulfillmentStatus: row.fulfillment_status || baseOrder.fulfillmentStatus,
+      gatewayPaymentId: row.gateway_payment_id || baseOrder.gatewayPaymentId,
+      transactionRef: row.gateway_payment_id || baseOrder.transactionRef,
+      updatedAt: new Date().toISOString(),
+    };
+
+    return {
+      ok: Boolean(row.ok),
+      code: String(row.code || (row.ok ? 'APPLIED' : 'TRANSITION_REJECTED')),
+      applied: Boolean(row.applied),
+      orderId: row.order_id || baseOrderId,
+      order: mergedOrder,
+      conflictOrderNumber: row.conflict_order_number || null,
+      reconciliationId: row.reconciliation_id || null,
+    };
+  }
+
+  if (isProductionEnv(env)) {
+    throw new Error('Database persistence is required for webhook payment transitions in production.');
+  }
+
+  // Local dev / test authoritative parity under per-order lock
+  return withKeyLock(`order_payment:${orderNumber}`, async () => {
+    const nowIso = new Date().toISOString();
+    let current =
+      runtimeState.orders.find((o) => String(o.orderNumber) === orderNumber) || params.match;
+    let isPersisted =
+      params.persistedInDb ||
+      runtimeState.orders.some((o) => String(o.orderNumber) === orderNumber);
+
+    // 1. Cross-order gateway_payment_id collision check across payments AND orders
+    if (gwPaymentId) {
+      const otherPayment = runtimeState.paymentLedger.find(
+        (p) =>
+          p.provider.trim().toLowerCase() === provider &&
+          (p.gatewayPaymentId?.trim() || null) === gwPaymentId &&
+          p.orderNumber !== orderNumber,
+      );
+      const otherOrder = !otherPayment
+        ? runtimeState.orders.find(
+            (o) =>
+              String(o.orderNumber) !== orderNumber &&
+              String(o.paymentProvider || '').trim().toLowerCase() === provider &&
+              String(o.gatewayPaymentId || '').trim() === gwPaymentId,
+          )
+        : undefined;
+      const owningOrderNumber =
+        otherPayment?.orderNumber || (otherOrder ? String(otherOrder.orderNumber) : null);
+
+      if (owningOrderNumber) {
+        const rec = await upsertFinancialReconciliationRecord(env, {
+          dedupKey: `cross_order_payment:${provider}:${gwPaymentId}:${orderNumber}`,
+          recordType: 'cross_order_payment_conflict',
+          orderNumber,
+          relatedOrderNumber: owningOrderNumber,
+          provider,
+          currency,
+          minorUnits: amountSubunits,
+          details: {
+            eventId: params.eventId,
+            eventType: params.eventType,
+            action: params.action,
+            gatewayPaymentId: gwPaymentId,
+            gatewayOrderId: gwOrderId,
+            owningOrderNumber,
+            targetOrderNumber: orderNumber,
+          },
+        });
+        return {
+          ok: false,
+          code: 'CROSS_ORDER_GATEWAY_PAYMENT_CONFLICT',
+          applied: false,
+          orderId: typeof current.id === 'string' ? current.id : null,
+          order: current,
+          conflictOrderNumber: owningOrderNumber,
+          reconciliationId: rec.record?.id || null,
+        };
+      }
+    }
+
+    const currentPaymentStatus = String(current.paymentStatus || 'pending');
+    const existingGwPaymentId = String(current.gatewayPaymentId || '').trim() || null;
+
+    if (params.action === 'captured') {
+      if (PAID_OR_REFUNDED_ORDER_STATUSES.has(currentPaymentStatus)) {
+        if (existingGwPaymentId && gwPaymentId && existingGwPaymentId !== gwPaymentId) {
+          const rec = await upsertFinancialReconciliationRecord(env, {
+            dedupKey: `payment_id_conflict:${provider}:${orderNumber}:${gwPaymentId}`,
+            recordType: 'webhook_payment_identifier_conflict',
+            orderNumber,
+            provider,
+            currency,
+            minorUnits: amountSubunits,
+            details: {
+              eventId: params.eventId,
+              eventType: params.eventType,
+              action: params.action,
+              existingGatewayPaymentId: existingGwPaymentId,
+              incomingGatewayPaymentId: gwPaymentId,
+              existingPaymentStatus: currentPaymentStatus,
+            },
+          });
+          return {
+            ok: false,
+            code: 'CONFLICTING_GATEWAY_PAYMENT_ID',
+            applied: false,
+            orderId: typeof current.id === 'string' ? current.id : null,
+            order: current,
+            reconciliationId: rec.record?.id || null,
+          };
+        }
+
+        const ledgerRes = await upsertPaymentLedger(env, {
+          orderId: typeof current.id === 'string' ? current.id : null,
+          orderNumber,
+          provider,
+          gatewayOrderId: gwOrderId || String(current.gatewayOrderId || ''),
+          gatewayPaymentId: existingGwPaymentId || gwPaymentId,
+          webhookEventId: params.eventId,
+          amountSubunits,
+          currency,
+          status: 'captured',
+          rawMeta: params.rawMeta || { eventType: params.eventType, eventId: params.eventId },
+        });
+        if (!ledgerRes.ok) {
+          throw new Error(ledgerRes.error || 'Failed to update payment ledger');
+        }
+
+        if (!existingGwPaymentId && gwPaymentId) {
+          const patched = {
+            ...current,
+            gatewayPaymentId: gwPaymentId,
+            transactionRef: current.transactionRef || gwPaymentId,
+            updatedAt: nowIso,
+          };
+          const persisted = await ensureOrderPersistedForPayment(env, patched, isPersisted);
+          current = persisted.order;
+        }
+
+        return {
+          ok: true,
+          code:
+            currentPaymentStatus === 'partially_refunded' || currentPaymentStatus === 'refunded'
+              ? 'OUT_OF_ORDER_IGNORED'
+              : 'ALREADY_APPLIED',
+          applied: false,
+          orderId: typeof current.id === 'string' ? current.id : null,
+          order: current,
+        };
+      }
+
+      const updated = {
+        ...current,
+        status: 'confirmed_live',
+        paymentStatus: 'paid',
+        paymentProvider: provider,
+        gatewayOrderId: gwOrderId || current.gatewayOrderId,
+        gatewayPaymentId: gwPaymentId || current.gatewayPaymentId,
+        transactionRef: gwPaymentId || current.transactionRef,
+        fulfillmentStatus: current.fulfillmentStatus === 'pending' ? 'confirmed' : current.fulfillmentStatus,
+        updatedAt: nowIso,
+      };
+      const persisted = await ensureOrderPersistedForPayment(env, updated, isPersisted);
+      const ledgerRes = await upsertPaymentLedger(env, {
+        orderId: persisted.orderId,
+        orderNumber,
+        provider,
+        gatewayOrderId: gwOrderId || String(persisted.order.gatewayOrderId || ''),
+        gatewayPaymentId: gwPaymentId || (persisted.order.gatewayPaymentId ? String(persisted.order.gatewayPaymentId) : null),
+        webhookEventId: params.eventId,
+        amountSubunits,
+        currency,
+        status: 'captured',
+        rawMeta: params.rawMeta || { eventType: params.eventType, eventId: params.eventId },
+      });
+      if (!ledgerRes.ok) {
+        throw new Error(ledgerRes.error || 'Failed to update payment ledger');
+      }
+      return {
+        ok: true,
+        code: 'APPLIED',
+        applied: true,
+        orderId: persisted.orderId,
+        order: persisted.order,
+      };
+    }
+
+    if (params.action === 'authorized') {
+      if (PAID_OR_REFUNDED_ORDER_STATUSES.has(currentPaymentStatus)) {
+        if (existingGwPaymentId && gwPaymentId && existingGwPaymentId !== gwPaymentId) {
+          const rec = await upsertFinancialReconciliationRecord(env, {
+            dedupKey: `payment_id_conflict:${provider}:${orderNumber}:${gwPaymentId}`,
+            recordType: 'webhook_payment_identifier_conflict',
+            orderNumber,
+            provider,
+            currency,
+            minorUnits: amountSubunits,
+            details: {
+              eventId: params.eventId,
+              eventType: params.eventType,
+              action: params.action,
+              existingGatewayPaymentId: existingGwPaymentId,
+              incomingGatewayPaymentId: gwPaymentId,
+              existingPaymentStatus: currentPaymentStatus,
+            },
+          });
+          return {
+            ok: false,
+            code: 'CONFLICTING_GATEWAY_PAYMENT_ID',
+            applied: false,
+            orderId: typeof current.id === 'string' ? current.id : null,
+            order: current,
+            reconciliationId: rec.record?.id || null,
+          };
+        }
+        return {
+          ok: true,
+          code: 'OUT_OF_ORDER_IGNORED',
+          applied: false,
+          orderId: typeof current.id === 'string' ? current.id : null,
+          order: current,
+        };
+      }
+
+      const ledgerRes = await upsertPaymentLedger(env, {
+        orderId: typeof current.id === 'string' ? current.id : null,
+        orderNumber,
+        provider,
+        gatewayOrderId: gwOrderId || String(current.gatewayOrderId || ''),
+        gatewayPaymentId: gwPaymentId,
+        webhookEventId: params.eventId,
+        amountSubunits,
+        currency,
+        status: 'authorized',
+        rawMeta: params.rawMeta || { eventType: params.eventType, eventId: params.eventId },
+      });
+      if (!ledgerRes.ok) {
+        throw new Error(ledgerRes.error || 'Failed to update payment ledger');
+      }
+      const isCaptured =
+        ledgerRes.status === 'captured' ||
+        ledgerRes.status === 'partially_refunded' ||
+        ledgerRes.status === 'fully_refunded' ||
+        ledgerRes.status === 'refunded';
+      return {
+        ok: true,
+        code: isCaptured ? 'OUT_OF_ORDER_IGNORED' : 'APPLIED',
+        applied: !isCaptured,
+        orderId: typeof current.id === 'string' ? current.id : null,
+        order: current,
+      };
+    }
+
+    // ACTION: failed
+    if (PAID_OR_REFUNDED_ORDER_STATUSES.has(currentPaymentStatus)) {
+      if (existingGwPaymentId && gwPaymentId && existingGwPaymentId !== gwPaymentId) {
+        const ledgerRes = await upsertPaymentLedger(env, {
+          orderId: typeof current.id === 'string' ? current.id : null,
+          orderNumber,
+          provider,
+          gatewayOrderId: gwOrderId || String(current.gatewayOrderId || ''),
+          gatewayPaymentId: gwPaymentId,
+          webhookEventId: params.eventId,
+          amountSubunits,
+          currency,
+          status: 'failed',
+          failureCode: params.failureCode || 'PAYMENT_FAILED',
+          failureReason: params.failureReason || 'Payment failed at gateway',
+          rawMeta: params.rawMeta || { eventType: params.eventType, eventId: params.eventId },
+        });
+        if (!ledgerRes.ok) {
+          throw new Error(ledgerRes.error || 'Failed to record failed payment attempt');
+        }
+      }
+      return {
+        ok: true,
+        code: 'OUT_OF_ORDER_IGNORED',
+        applied: false,
+        orderId: typeof current.id === 'string' ? current.id : null,
+        order: current,
+      };
+    }
+
+    const ledgerRes = await upsertPaymentLedger(env, {
+      orderId: typeof current.id === 'string' ? current.id : null,
+      orderNumber,
+      provider,
+      gatewayOrderId: gwOrderId,
+      gatewayPaymentId: gwPaymentId,
+      webhookEventId: params.eventId,
+      amountSubunits,
+      currency,
+      status: 'failed',
+      failureCode: params.failureCode || 'PAYMENT_FAILED',
+      failureReason: params.failureReason || 'Payment failed at gateway',
+      rawMeta: params.rawMeta || { eventType: params.eventType, eventId: params.eventId },
+    });
+    if (!ledgerRes.ok) {
+      throw new Error(ledgerRes.error || 'Failed to record failed payment attempt');
+    }
+
+    if (currentPaymentStatus === 'failed') {
+      return {
+        ok: true,
+        code: 'ALREADY_FAILED',
+        applied: false,
+        orderId: typeof current.id === 'string' ? current.id : null,
+        order: current,
+      };
+    }
+
+    const persisted = await ensureOrderPersistedForPayment(
+      env,
+      { ...current, paymentStatus: 'failed', updatedAt: nowIso },
+      isPersisted,
+    );
+    isPersisted = true;
+    return {
+      ok: true,
+      code: 'APPLIED',
+      applied: true,
+      orderId: persisted.orderId,
+      order: persisted.order,
+    };
+  });
+}
+
+interface WebhookDisputeTransitionResult {
+  ok: boolean;
+  code: string;
+  applied: boolean;
+  disputeStatus: Exclude<DisputeStatusValue, 'none'>;
+  conflictOrderNumber?: string | null;
+}
+
+/**
+ * Phase 9: Authoritative atomic dispute webhook transition.
+ * Prevents cross-order dispute ID collisions and out-of-order regression from terminal dispute statuses.
+ */
+async function applyWebhookDisputeTransition(
+  env: Env,
+  params: {
+    match: Record<string, unknown>;
+    persistedInDb: boolean;
+    provider: 'razorpay' | 'stripe' | 'cashfree' | 'paypal';
     providerDisputeId: string;
     gatewayPaymentId: string | null;
     amountSubunits: number;
@@ -2169,52 +3226,162 @@ async function recordPaymentDispute(
     evidenceDueAt?: string | null;
     rawMeta?: Record<string, unknown>;
   },
-): Promise<void> {
-  const nowIso = new Date().toISOString();
+): Promise<WebhookDisputeTransitionResult> {
+  const orderNumber = String(params.match.orderNumber || '').trim();
+  const provider = params.provider.trim().toLowerCase();
+  const providerDisputeId = params.providerDisputeId.trim();
+  const amountSubunits = Math.max(0, Math.round(params.amountSubunits || 0));
+  const currency = (params.currency || 'INR').trim().toUpperCase();
+
   if (isSupabaseConfigured(env)) {
-    await supabaseAdminFetch(env, 'payment_disputes', {
+    if (!params.persistedInDb) {
+      await ensureOrderPersistedForPayment(env, params.match, false);
+    }
+
+    const rpcRes = await supabaseAdminFetch(env, 'rpc/apply_webhook_dispute_transition_atomic', {
       method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({
-        order_id: params.orderId,
-        order_number: params.orderNumber,
-        provider: params.provider,
-        provider_dispute_id: params.providerDisputeId,
-        gateway_payment_id: params.gatewayPaymentId,
-        amount_subunits: Math.max(0, Math.round(params.amountSubunits)),
-        currency: params.currency.toUpperCase(),
-        reason_code: params.reasonCode,
-        status: params.status,
-        evidence_due_at: params.evidenceDueAt || null,
-        raw_meta: params.rawMeta || {},
-        updated_at: nowIso,
+        p_order_number: orderNumber,
+        p_provider: provider,
+        p_provider_dispute_id: providerDisputeId,
+        p_gateway_payment_id: params.gatewayPaymentId || null,
+        p_amount_subunits: amountSubunits,
+        p_currency: currency,
+        p_reason_code: params.reasonCode || null,
+        p_status: params.status,
+        p_evidence_due_at: params.evidenceDueAt || null,
+        p_raw_meta: params.rawMeta || {},
       }),
     });
+
+    if (!rpcRes || !rpcRes.ok) {
+      const inspected = await inspectSupabaseError(
+        'apply_webhook_dispute_transition_atomic',
+        rpcRes,
+        'Unable to apply payment dispute webhook transition.',
+      );
+      throw new Error(inspected.safeMessage);
+    }
+
+    const rows = (await rpcRes.json().catch(() => [])) as Array<{
+      ok?: boolean;
+      code?: string;
+      applied?: boolean;
+      dispute_status?: Exclude<DisputeStatusValue, 'none'>;
+      conflict_order_number?: string | null;
+    }>;
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    if (!row) {
+      throw new Error('Empty response from apply_webhook_dispute_transition_atomic.');
+    }
+
+    return {
+      ok: Boolean(row.ok),
+      code: String(row.code || (row.ok ? 'APPLIED' : 'DISPUTE_TRANSITION_REJECTED')),
+      applied: Boolean(row.applied),
+      disputeStatus: row.dispute_status || params.status,
+      conflictOrderNumber: row.conflict_order_number || null,
+    };
   }
 
-  const existingIdx = runtimeState.paymentDisputes.findIndex(
-    (d) => d.provider === params.provider && d.providerDisputeId === params.providerDisputeId,
-  );
-  const record = {
-    id: existingIdx >= 0 ? runtimeState.paymentDisputes[existingIdx].id : `dsp_${Date.now()}_${randomHex(3)}`,
-    orderNumber: params.orderNumber,
-    provider: params.provider,
-    providerDisputeId: params.providerDisputeId,
-    gatewayPaymentId: params.gatewayPaymentId,
-    amountSubunits: Math.max(0, Math.round(params.amountSubunits)),
-    currency: params.currency.toUpperCase(),
-    reasonCode: params.reasonCode,
-    status: params.status,
-    evidenceDueAt: params.evidenceDueAt || null,
-    rawMeta: params.rawMeta || {},
-    createdAt: existingIdx >= 0 ? runtimeState.paymentDisputes[existingIdx].createdAt : nowIso,
-    updatedAt: nowIso,
-  };
-  if (existingIdx >= 0) {
-    runtimeState.paymentDisputes[existingIdx] = record;
-  } else {
-    runtimeState.paymentDisputes.unshift(record);
+  if (isProductionEnv(env)) {
+    throw new Error('Database persistence is required for dispute webhook transitions in production.');
   }
+
+  return withKeyLock(`dispute:${provider}:${providerDisputeId}`, async () => {
+    const nowIso = new Date().toISOString();
+    const rankOf = (s: Exclude<DisputeStatusValue, 'none'>): number => {
+      if (s === 'won' || s === 'lost' || s === 'closed') return 3;
+      if (s === 'under_review') return 2;
+      return 1;
+    };
+
+    const existingIdx = runtimeState.paymentDisputes.findIndex(
+      (d) => d.provider.trim().toLowerCase() === provider && d.providerDisputeId.trim() === providerDisputeId,
+    );
+    const existing = existingIdx >= 0 ? runtimeState.paymentDisputes[existingIdx] : undefined;
+
+    if (existing) {
+      if (existing.orderNumber && existing.orderNumber !== orderNumber) {
+        await upsertFinancialReconciliationRecord(env, {
+          dedupKey: `cross_order_dispute:${provider}:${providerDisputeId}:${orderNumber}`,
+          recordType: 'webhook_dispute_conflict',
+          orderNumber,
+          relatedOrderNumber: existing.orderNumber,
+          provider,
+          currency,
+          minorUnits: amountSubunits,
+          details: {
+            providerDisputeId,
+            owningOrderNumber: existing.orderNumber,
+            targetOrderNumber: orderNumber,
+            incomingStatus: params.status,
+          },
+        });
+        return {
+          ok: false,
+          code: 'CROSS_ORDER_DISPUTE_CONFLICT',
+          applied: false,
+          disputeStatus: existing.status,
+          conflictOrderNumber: existing.orderNumber,
+        };
+      }
+
+      if (rankOf(existing.status) > rankOf(params.status)) {
+        return {
+          ok: true,
+          code: 'OUT_OF_ORDER_IGNORED',
+          applied: false,
+          disputeStatus: existing.status,
+        };
+      }
+
+      if (existing.status === params.status) {
+        return {
+          ok: true,
+          code: 'ALREADY_APPLIED',
+          applied: false,
+          disputeStatus: existing.status,
+        };
+      }
+    }
+
+    const record = {
+      id: existing ? existing.id : `dsp_${Date.now()}_${randomHex(3)}`,
+      orderNumber,
+      provider,
+      providerDisputeId,
+      gatewayPaymentId: params.gatewayPaymentId || existing?.gatewayPaymentId || null,
+      amountSubunits: amountSubunits > 0 ? amountSubunits : existing?.amountSubunits || 0,
+      currency,
+      reasonCode: params.reasonCode || existing?.reasonCode || null,
+      status: params.status,
+      evidenceDueAt: params.evidenceDueAt || existing?.evidenceDueAt || null,
+      rawMeta: { ...(existing?.rawMeta || {}), ...(params.rawMeta || {}) },
+      createdAt: existing ? existing.createdAt : nowIso,
+      updatedAt: nowIso,
+    };
+    if (existingIdx >= 0) {
+      runtimeState.paymentDisputes[existingIdx] = record;
+    } else {
+      runtimeState.paymentDisputes.unshift(record);
+    }
+
+    const currentOrder =
+      runtimeState.orders.find((o) => String(o.orderNumber) === orderNumber) || params.match;
+    await ensureOrderPersistedForPayment(
+      env,
+      { ...currentOrder, disputeStatus: params.status, updatedAt: nowIso },
+      params.persistedInDb || runtimeState.orders.some((o) => String(o.orderNumber) === orderNumber),
+    );
+
+    return {
+      ok: true,
+      code: 'APPLIED',
+      applied: true,
+      disputeStatus: params.status,
+    };
+  });
 }
 
 /**
@@ -2285,6 +3452,7 @@ async function recordProcessedWebhookRefund(
   alreadyRecorded: boolean;
   terminalConflict: boolean;
   crossOrderConflict: boolean;
+  gatewayCollisionConflict: boolean;
   overRefundBlocked: boolean;
   ignoredInvalidAmount: boolean;
   requiresManualReview: boolean;
@@ -2295,8 +3463,8 @@ async function recordProcessedWebhookRefund(
 }> {
   const {
     orderNumber,
-    provider,
-    refundId,
+    provider: rawProvider,
+    refundId: rawRefundId,
     refundCurrency,
     refundSubunits,
     refundInrEquivalent,
@@ -2311,6 +3479,8 @@ async function recordProcessedWebhookRefund(
     errorMessage = null,
   } = params;
 
+  const provider = String(rawProvider || '').trim().toLowerCase();
+  const refundId = String(rawRefundId || '').trim();
   const nowIso = new Date().toISOString();
   const isUuid =
     typeof refundRecordId === 'string' &&
@@ -2318,6 +3488,7 @@ async function recordProcessedWebhookRefund(
   let alreadyRecorded = false;
   let terminalConflict = false;
   let crossOrderConflict = false;
+  let gatewayCollisionConflict = false;
   let overRefundBlocked = false;
   let ignoredInvalidAmount = false;
   let requiresManualReview = false;
@@ -2330,6 +3501,14 @@ async function recordProcessedWebhookRefund(
     'UNMATCHED_ZERO_AMOUNT_FAILED_IGNORED',
     'UNMATCHED_ZERO_AMOUNT_PROCESSED_IGNORED',
     'INVALID_ZERO_AMOUNT_IGNORED',
+  ]);
+  const DETERMINISTIC_GATEWAY_COLLISION_CODES = new Set([
+    'DUPLICATE_GATEWAY_REFUND_ID',
+    'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION',
+    'AMBIGUOUS_REFUND_RESERVATION_MATCH',
+    'GATEWAY_REFUND_ID_MISMATCH',
+    'GATEWAY_REFUND_AMOUNT_MISMATCH',
+    'GATEWAY_REFUND_LEDGER_CONFLICT',
   ]);
   const REVIEW_REQUIRED_CODE = 'POSITIVE_SUBUNIT_ZERO_INR_REVIEW_REQUIRED';
 
@@ -2379,6 +3558,10 @@ async function recordProcessedWebhookRefund(
           crossOrderConflict = true;
           cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
           cumulativeINR = Number(row.cumulative_refunded_inr || 0);
+        } else if (row.code && DETERMINISTIC_GATEWAY_COLLISION_CODES.has(row.code)) {
+          gatewayCollisionConflict = true;
+          cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
+          cumulativeINR = Number(row.cumulative_refunded_inr || 0);
         } else if (row.code === 'ALREADY_REFUNDED' || row.code === 'EXCEEDS_REFUNDABLE_BALANCE') {
           overRefundBlocked = true;
           cumulativeSubunits = Number(row.cumulative_refunded_subunits || 0);
@@ -2426,7 +3609,7 @@ async function recordProcessedWebhookRefund(
       let rowsSubunits = 0;
       for (const r of rows) {
         if (r.provider && r.gateway_refund_id) {
-          seenPairs.add(`${String(r.provider).toLowerCase()}:${String(r.gateway_refund_id)}`);
+          seenPairs.add(`${String(r.provider).toLowerCase()}:${String(r.gateway_refund_id).trim()}`);
         }
         if (String(r.refund_currency || expectedCurrency).toUpperCase() === expectedCurrency) {
           rowsSubunits += Number(r.refund_amount_subunits) || 0;
@@ -2442,7 +3625,7 @@ async function recordProcessedWebhookRefund(
           const prRows = (await prRes.json().catch(() => [])) as Array<Record<string, unknown>>;
           if (Array.isArray(prRows)) {
             for (const pl of prRows) {
-              const pairKey = `${String(pl.provider || '').toLowerCase()}:${String(pl.gateway_refund_id || '')}`;
+              const pairKey = `${String(pl.provider || '').toLowerCase()}:${String(pl.gateway_refund_id || '').trim()}`;
               if (seenPairs.has(pairKey)) continue;
               if (String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency) {
                 rowsSubunits += Number(pl.minor_units) || 0;
@@ -2467,17 +3650,24 @@ async function recordProcessedWebhookRefund(
       );
     }
   } else {
-    await withKeyLock(`order_refund:${orderNumber}`, async () => {
+    const runLocalWebhookRefund = async () => {
+      const isRowHeld = (r: OrderRefundRecord): boolean =>
+        r.status === 'unknown' &&
+        Boolean(
+          r.rawMeta &&
+            (r.rawMeta.heldForReview === true || String(r.rawMeta.heldForReview || '').toLowerCase() === 'true'),
+        );
+
       const legacyFloorINR = Number(Math.max(0, Number(legacyRefundedINR) || 0).toFixed(2));
       const orderLocal = runtimeState.orders.find((o) => String(o.orderNumber || '') === orderNumber);
       isAlreadyRefundedOrder = String(orderLocal?.paymentStatus || '') === 'refunded';
       const activeRows = runtimeState.orderRefunds.filter(
         (r) => r.orderNumber === orderNumber && r.status !== 'merged',
       );
-      const activeGwPairs = new Set(
+      const liveGwPairs = new Set(
         activeRows
-          .filter((r) => r.gatewayRefundId)
-          .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`),
+          .filter((r) => r.gatewayRefundId && (r.status === 'processed' || r.status === 'pending' || r.status === 'unknown'))
+          .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId).trim()}`),
       );
       const preRows = activeRows.filter((r) => r.status === 'processed');
       const inflightRows = activeRows.filter(
@@ -2489,7 +3679,7 @@ async function recordProcessedWebhookRefund(
             pl.orderNumber === orderNumber &&
             pl.status === 'processed' &&
             String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency &&
-            !activeGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
+            !liveGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId.trim()}`),
         )
         .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
       const prPreInflightSub = runtimeState.providerRefundLedger
@@ -2498,7 +3688,7 @@ async function recordProcessedWebhookRefund(
             pl.orderNumber === orderNumber &&
             (pl.status === 'pending' || pl.status === 'unknown') &&
             String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency &&
-            !activeGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
+            !liveGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId.trim()}`),
         )
         .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
 
@@ -2524,14 +3714,14 @@ async function recordProcessedWebhookRefund(
           ? runtimeState.orderRefunds.find(
               (r) =>
                 r.status !== 'merged' &&
-                r.provider === provider &&
-                r.gatewayRefundId === refundId &&
+                r.provider.toLowerCase() === provider &&
+                r.gatewayRefundId?.trim() === refundId &&
                 r.orderNumber !== orderNumber,
             ) ||
             runtimeState.providerRefundLedger.find(
               (pl) =>
-                pl.provider === provider &&
-                pl.gatewayRefundId === refundId &&
+                pl.provider.toLowerCase() === provider &&
+                pl.gatewayRefundId.trim() === refundId &&
                 pl.orderNumber !== orderNumber,
             )
           : undefined;
@@ -2558,31 +3748,113 @@ async function recordProcessedWebhookRefund(
       } else {
         const rows = activeRows;
         const existingWithId = rows.find(
-          (r) => r.provider === provider && r.gatewayRefundId === refundId && refundId.length > 0,
+          (r) => r.provider.toLowerCase() === provider && r.gatewayRefundId?.trim() === refundId && refundId.length > 0,
         );
 
         if (persistProcessedRow && refundId.length > 0) {
           const normalizedAmountINR = Number(Math.max(0, Number(refundInrEquivalent) || 0).toFixed(2));
           const hasPositiveSubunits = refundSubunits > 0;
           const hasPositiveInr = normalizedAmountINR > 0;
-          const matchedRow =
-            existingWithId ||
-            (refundRecordId ? rows.find((r) => r.id === refundRecordId) : undefined) ||
-            (hasPositiveSubunits
-              ? rows
-                  .filter(
-                    (r) =>
-                      r.provider === provider &&
-                      (r.status === 'pending' || r.status === 'unknown') &&
-                      !r.gatewayRefundId &&
-                      Number(r.refundAmountSubunits || 0) === refundSubunits &&
-                      String(r.refundCurrency || expectedCurrency).toUpperCase() === refundCurrency,
-                  )
-                  .sort((a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || ''))[0]
-              : undefined);
 
-          if (matchedRow) {
-            if (
+          let matchedRow =
+            existingWithId ||
+            (refundRecordId ? rows.find((r) => r.id === refundRecordId) : undefined);
+
+          let ambiguousCandidates: OrderRefundRecord[] = [];
+          if (!matchedRow && hasPositiveSubunits) {
+            ambiguousCandidates = rows
+              .filter(
+                (r) =>
+                  r.provider.toLowerCase() === provider &&
+                  (r.status === 'pending' || r.status === 'unknown') &&
+                  !isRowHeld(r) &&
+                  !r.gatewayRefundId &&
+                  Number(r.refundAmountSubunits || 0) === refundSubunits &&
+                  String(r.refundCurrency || expectedCurrency).toUpperCase() === refundCurrency,
+              )
+              .sort((a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || ''));
+            if (ambiguousCandidates.length === 1) {
+              matchedRow = ambiguousCandidates[0];
+            }
+          }
+
+          if (!matchedRow && ambiguousCandidates.length > 1) {
+            gatewayCollisionConflict = true;
+            resultCode = 'AMBIGUOUS_REFUND_RESERVATION_MATCH';
+            await upsertFinancialReconciliationRecord(env, {
+              dedupKey: `ambiguous_wh_refund:${provider}:${refundId}:${orderNumber}`,
+              recordType: 'ambiguous_webhook_refund_match',
+              status: 'open',
+              orderNumber,
+              provider,
+              gatewayRefundId: refundId,
+              currency: refundCurrency,
+              minorUnits: refundSubunits,
+              details: {
+                source: 'local_record_webhook_refund',
+                targetStatus,
+                candidateCount: ambiguousCandidates.length,
+                candidateRefundIds: ambiguousCandidates.map((c) => c.id),
+              },
+            });
+          } else if (matchedRow) {
+            const existingRowGw = matchedRow.gatewayRefundId ? matchedRow.gatewayRefundId.trim() : null;
+            if (isRowHeld(matchedRow)) {
+              gatewayCollisionConflict = true;
+              resultCode = 'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION';
+              await upsertFinancialReconciliationRecord(env, {
+                dedupKey: `held_wh:${provider}:${refundId}:${matchedRow.id}`,
+                recordType: 'held_reservation_conflict_review',
+                status: 'open',
+                orderNumber,
+                provider,
+                gatewayRefundId: refundId,
+                refundId: matchedRow.id,
+                currency: refundCurrency,
+                minorUnits: refundSubunits,
+                details: {
+                  source: 'local_record_webhook_refund',
+                  targetStatus,
+                  existingGatewayRefundId: existingRowGw,
+                  reservationHeld: true,
+                },
+              });
+            } else if (existingRowGw && existingRowGw !== refundId) {
+              gatewayCollisionConflict = true;
+              resultCode = 'GATEWAY_REFUND_ID_MISMATCH';
+              if (matchedRow.status === 'pending' || matchedRow.status === 'unknown') {
+                matchedRow.status = 'unknown';
+                matchedRow.errorMessage = `GATEWAY_REFUND_ID_MISMATCH: gateway refund ID ${refundId} conflicts with existing ${existingRowGw}; reservation HELD for review`.slice(
+                  0,
+                  500,
+                );
+                matchedRow.rawMeta = {
+                  ...(matchedRow.rawMeta || {}),
+                  conflictCode: 'GATEWAY_REFUND_ID_MISMATCH',
+                  claimedGatewayRefundId: refundId,
+                  existingGatewayRefundId: existingRowGw,
+                  heldForReview: true,
+                  heldAt: nowIso,
+                };
+                matchedRow.updatedAt = nowIso;
+              }
+              await upsertFinancialReconciliationRecord(env, {
+                dedupKey: `gw_mismatch:${provider}:${refundId}:${orderNumber}:${matchedRow.id}`,
+                recordType: 'gateway_refund_id_mismatch_review',
+                status: 'open',
+                orderNumber,
+                provider,
+                gatewayRefundId: refundId,
+                refundId: matchedRow.id,
+                currency: refundCurrency,
+                minorUnits: refundSubunits,
+                details: {
+                  source: 'local_record_webhook_refund',
+                  existingGatewayRefundId: existingRowGw,
+                  claimedGatewayRefundId: refundId,
+                },
+              });
+            } else if (
               (matchedRow.status === 'processed' && targetStatus !== 'processed') ||
               (matchedRow.status === 'failed' && targetStatus !== 'failed')
             ) {
@@ -2592,60 +3864,133 @@ async function recordProcessedWebhookRefund(
             } else if (targetStatus === 'processed' && !hasPositiveSubunits) {
               ignoredInvalidAmount = true;
               resultCode = 'INVALID_ZERO_AMOUNT_IGNORED';
-            } else if (
-              targetStatus === 'processed' &&
-              matchedRow.status !== 'processed' &&
-              matchedRow.status !== 'pending' &&
-              matchedRow.status !== 'unknown' &&
-              expectedSubunits > 0 &&
-              effectivePreSub + refundSubunits > expectedSubunits
-            ) {
-              overRefundBlocked = true;
-              resultCode =
-                effectivePreSub >= expectedSubunits
-                  ? 'ALREADY_REFUNDED'
-                  : 'EXCEEDS_REFUNDABLE_BALANCE';
-              await upsertFinancialReconciliationRecord(env, {
-                dedupKey: `over_refund:${provider}:${refundId}:${orderNumber}`,
-                recordType: 'over_refund_blocked',
-                status: 'open',
-                orderNumber,
-                provider,
-                gatewayRefundId: refundId,
-                refundId: matchedRow.id,
-                currency: refundCurrency,
-                minorUnits: refundSubunits,
-                expectedINR: orderTotalINR,
-                observedINR: Number((Math.max(legacyFloorINR, preProcessedINR) + normalizedAmountINR).toFixed(2)),
-                details: {
-                  source: 'local_record_webhook_refund',
-                  processedSubunits: effectivePreSub,
-                  incomingSubunits: refundSubunits,
-                  orderTotalSubunits: expectedSubunits,
-                },
-              });
             } else {
-              alreadyRecorded =
-                matchedRow.status === targetStatus && matchedRow.gatewayRefundId === refundId;
-              resultCode = alreadyRecorded ? 'UNCHANGED' : 'UPDATED';
-              matchedRow.status = targetStatus;
-              matchedRow.gatewayRefundId = matchedRow.gatewayRefundId || refundId;
-              matchedRow.errorMessage =
-                targetStatus === 'processed' ? null : errorMessage || matchedRow.errorMessage || 'Gateway refund failed';
-              matchedRow.updatedAt = nowIso;
-              if (resultCode === 'UPDATED' && targetStatus === 'processed') {
-                await markFinancialReconciliationResolvedByDedupKey(
-                  env,
-                  `tiny_positive:${provider}:${refundId}:${orderNumber}`,
-                  'Resolved by finalized refund record',
-                );
+              const sameOrderPr = runtimeState.providerRefundLedger.find(
+                (pl) =>
+                  pl.provider.toLowerCase() === provider &&
+                  pl.gatewayRefundId.trim() === refundId &&
+                  pl.orderNumber === orderNumber,
+              );
+              if (
+                sameOrderPr &&
+                ((sameOrderPr.status === 'failed' && targetStatus === 'processed') ||
+                  (sameOrderPr.status === 'processed' && targetStatus === 'failed'))
+              ) {
+                gatewayCollisionConflict = true;
+                resultCode = 'GATEWAY_REFUND_LEDGER_CONFLICT';
+                if (matchedRow.status === 'pending' || matchedRow.status === 'unknown') {
+                  matchedRow.status = 'unknown';
+                  matchedRow.rawMeta = {
+                    ...(matchedRow.rawMeta || {}),
+                    conflictCode: 'GATEWAY_REFUND_LEDGER_CONFLICT',
+                    claimedGatewayRefundId: refundId,
+                    heldForReview: true,
+                    heldAt: nowIso,
+                  };
+                  matchedRow.updatedAt = nowIso;
+                }
+                await upsertFinancialReconciliationRecord(env, {
+                  dedupKey: `gw_ref_mismatch:${provider}:${refundId}:${orderNumber}:${matchedRow.id}`,
+                  recordType: 'gateway_refund_reference_mismatch',
+                  status: 'open',
+                  orderNumber,
+                  provider,
+                  gatewayRefundId: refundId,
+                  refundId: matchedRow.id,
+                  currency: refundCurrency,
+                  minorUnits: refundSubunits,
+                  details: { source: 'local_record_webhook_refund', ledgerStatus: sameOrderPr.status, targetStatus },
+                });
+              } else if (
+                sameOrderPr &&
+                hasPositiveSubunits &&
+                (String(sameOrderPr.currency).toUpperCase() !== refundCurrency ||
+                  Number(sameOrderPr.minorUnits) !== refundSubunits)
+              ) {
+                gatewayCollisionConflict = true;
+                resultCode = 'GATEWAY_REFUND_AMOUNT_MISMATCH';
+                if (matchedRow.status === 'pending' || matchedRow.status === 'unknown') {
+                  matchedRow.status = 'unknown';
+                  matchedRow.rawMeta = {
+                    ...(matchedRow.rawMeta || {}),
+                    conflictCode: 'GATEWAY_REFUND_AMOUNT_MISMATCH',
+                    claimedGatewayRefundId: refundId,
+                    heldForReview: true,
+                    heldAt: nowIso,
+                  };
+                  matchedRow.updatedAt = nowIso;
+                }
+                await upsertFinancialReconciliationRecord(env, {
+                  dedupKey: `gw_ref_mismatch:${provider}:${refundId}:${orderNumber}:${matchedRow.id}`,
+                  recordType: 'gateway_refund_reference_mismatch',
+                  status: 'open',
+                  orderNumber,
+                  provider,
+                  gatewayRefundId: refundId,
+                  refundId: matchedRow.id,
+                  currency: refundCurrency,
+                  minorUnits: refundSubunits,
+                  details: {
+                    source: 'local_record_webhook_refund',
+                    ledgerMinorUnits: sameOrderPr.minorUnits,
+                    webhookMinorUnits: refundSubunits,
+                  },
+                });
+              } else if (
+                targetStatus === 'processed' &&
+                matchedRow.status !== 'processed' &&
+                matchedRow.status !== 'pending' &&
+                matchedRow.status !== 'unknown' &&
+                expectedSubunits > 0 &&
+                effectivePreSub + refundSubunits > expectedSubunits
+              ) {
+                overRefundBlocked = true;
+                resultCode =
+                  effectivePreSub >= expectedSubunits
+                    ? 'ALREADY_REFUNDED'
+                    : 'EXCEEDS_REFUNDABLE_BALANCE';
+                await upsertFinancialReconciliationRecord(env, {
+                  dedupKey: `over_refund:${provider}:${refundId}:${orderNumber}`,
+                  recordType: 'over_refund_blocked',
+                  status: 'open',
+                  orderNumber,
+                  provider,
+                  gatewayRefundId: refundId,
+                  refundId: matchedRow.id,
+                  currency: refundCurrency,
+                  minorUnits: refundSubunits,
+                  expectedINR: orderTotalINR,
+                  observedINR: Number((Math.max(legacyFloorINR, preProcessedINR) + normalizedAmountINR).toFixed(2)),
+                  details: {
+                    source: 'local_record_webhook_refund',
+                    processedSubunits: effectivePreSub,
+                    incomingSubunits: refundSubunits,
+                    orderTotalSubunits: expectedSubunits,
+                  },
+                });
+              } else {
+                alreadyRecorded =
+                  matchedRow.status === targetStatus && existingRowGw === refundId;
+                resultCode = alreadyRecorded ? 'UNCHANGED' : 'UPDATED';
+                matchedRow.status = targetStatus;
+                matchedRow.gatewayRefundId = matchedRow.gatewayRefundId || refundId;
+                matchedRow.errorMessage =
+                  targetStatus === 'processed' ? null : errorMessage || matchedRow.errorMessage || 'Gateway refund failed';
+                matchedRow.updatedAt = nowIso;
+                if (resultCode === 'UPDATED' && targetStatus === 'processed') {
+                  await markFinancialReconciliationResolvedByDedupKey(
+                    env,
+                    `tiny_positive:${provider}:${refundId}:${orderNumber}`,
+                    'Resolved by finalized refund record',
+                  );
+                }
               }
             }
           } else {
             const existingPr = runtimeState.providerRefundLedger.find(
               (pl) =>
-                pl.provider === provider &&
-                pl.gatewayRefundId === refundId &&
+                pl.provider.toLowerCase() === provider &&
+                pl.gatewayRefundId.trim() === refundId &&
                 pl.orderNumber === orderNumber,
             );
             if (existingPr) {
@@ -2656,6 +4001,28 @@ async function recordProcessedWebhookRefund(
                 terminalConflict = true;
                 alreadyRecorded = true;
                 resultCode = 'TERMINAL_STATE_CONFLICT';
+              } else if (
+                hasPositiveSubunits &&
+                (String(existingPr.currency).toUpperCase() !== refundCurrency ||
+                  Number(existingPr.minorUnits) !== refundSubunits)
+              ) {
+                gatewayCollisionConflict = true;
+                resultCode = 'GATEWAY_REFUND_AMOUNT_MISMATCH';
+                await upsertFinancialReconciliationRecord(env, {
+                  dedupKey: `gw_ref_mismatch:${provider}:${refundId}:${orderNumber}:${existingPr.id}`,
+                  recordType: 'gateway_refund_reference_mismatch',
+                  status: 'open',
+                  orderNumber,
+                  provider,
+                  gatewayRefundId: refundId,
+                  currency: refundCurrency,
+                  minorUnits: refundSubunits,
+                  details: {
+                    source: 'local_record_webhook_refund_pr_replay',
+                    ledgerMinorUnits: existingPr.minorUnits,
+                    webhookMinorUnits: refundSubunits,
+                  },
+                });
               } else if ((Number(existingPr.amountINR) || 0) <= 0 || !hasPositiveInr) {
                 requiresManualReview = true;
                 resultCode = REVIEW_REQUIRED_CODE;
@@ -2749,10 +4116,10 @@ async function recordProcessedWebhookRefund(
       const postActiveRows = runtimeState.orderRefunds.filter(
         (r) => r.orderNumber === orderNumber && r.status !== 'merged',
       );
-      const postGwPairs = new Set(
+      const postLiveGwPairs = new Set(
         postActiveRows
-          .filter((r) => r.gatewayRefundId)
-          .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId)}`),
+          .filter((r) => r.gatewayRefundId && (r.status === 'processed' || r.status === 'pending' || r.status === 'unknown'))
+          .map((r) => `${r.provider.toLowerCase()}:${String(r.gatewayRefundId).trim()}`),
       );
       const processedRows = postActiveRows.filter((r) => r.status === 'processed');
       const prPostProcessedSub = runtimeState.providerRefundLedger
@@ -2761,7 +4128,7 @@ async function recordProcessedWebhookRefund(
             pl.orderNumber === orderNumber &&
             pl.status === 'processed' &&
             String(pl.currency || expectedCurrency).toUpperCase() === expectedCurrency &&
-            !postGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId}`),
+            !postLiveGwPairs.has(`${pl.provider.toLowerCase()}:${pl.gatewayRefundId.trim()}`),
         )
         .reduce((sum, pl) => sum + (Number(pl.minorUnits) || 0), 0);
 
@@ -2813,6 +4180,14 @@ async function recordProcessedWebhookRefund(
         );
         cumulativeINR = legacyFloorINR;
       }
+    };
+
+    await withKeyLock(`order_refund:${orderNumber}`, async () => {
+      if (refundId.length > 0) {
+        await withKeyLock(`gateway_refund:${provider}:${refundId}`, runLocalWebhookRefund);
+      } else {
+        await runLocalWebhookRefund();
+      }
     });
   }
 
@@ -2831,6 +4206,7 @@ async function recordProcessedWebhookRefund(
     alreadyRecorded,
     terminalConflict,
     crossOrderConflict,
+    gatewayCollisionConflict,
     overRefundBlocked,
     ignoredInvalidAmount,
     requiresManualReview,
@@ -3099,71 +4475,73 @@ async function processVerifiedWebhookEvent(
         });
       }
 
-      const currentPaymentStatus = String(match.paymentStatus || 'pending');
-      const nextPaymentStatus =
-        currentPaymentStatus === 'refunded' || currentPaymentStatus === 'partially_refunded'
-          ? currentPaymentStatus
-          : 'paid';
-
-      const updated = {
-        ...match,
-        status: 'confirmed_live',
-        paymentStatus: nextPaymentStatus,
-        gatewayOrderId,
-        gatewayPaymentId: gatewayPaymentId || match.gatewayPaymentId,
-        transactionRef: gatewayPaymentId || match.transactionRef,
-        fulfillmentStatus:
-          match.fulfillmentStatus === 'pending' ? 'confirmed' : match.fulfillmentStatus,
-        updatedAt: new Date().toISOString(),
-      };
-
-      const persisted = await ensureOrderPersistedForPayment(env, updated, persistedInDb);
-      const ledger = await upsertPaymentLedger(env, {
-        orderId: persisted.orderId,
-        orderNumber: String(match.orderNumber),
+      const transition = await applyWebhookPaymentTransition(env, {
+        match,
+        persistedInDb,
         provider: 'razorpay',
-        gatewayOrderId,
+        eventId,
+        eventType,
+        action: 'captured',
+        gatewayOrderId: gatewayOrderId || null,
         gatewayPaymentId: gatewayPaymentId || null,
-        webhookEventId: eventId,
         amountSubunits: reportedAmount || expectedSubunits,
         currency: reportedCurrency || expectedCurrency,
-        status: 'captured',
         rawMeta: { eventType, eventId },
       });
-      if (!ledger.ok) {
-        throw new Error(ledger.error || 'Failed to update payment ledger');
+
+      if (!transition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'razorpay',
+          eventId,
+          eventType,
+          quarantineReason: transition.code,
+          errorMessage: `Razorpay capture ${gatewayPaymentId || gatewayOrderId} triggered conflict (${transition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            gatewayPaymentId,
+            gatewayOrderId,
+            code: transition.code,
+            conflictOrderNumber: transition.conflictOrderNumber || null,
+          },
+        });
       }
 
-      const commitRes = await commitStockReservationForPayment(env, gatewayOrderId);
-      if (!commitRes.ok) {
-        throw new Error(commitRes.error || 'Failed to commit stock reservation');
+      if (gatewayOrderId) {
+        const commitRes = await commitStockReservationForPayment(env, gatewayOrderId);
+        if (!commitRes.ok) {
+          throw new Error(commitRes.error || 'Failed to commit stock reservation');
+        }
+        await deletePendingPaymentSession(env, gatewayOrderId);
       }
-      await deletePendingPaymentSession(env, gatewayOrderId);
 
-      await recordOrderEvent(env, {
-        orderNumber: String(match.orderNumber),
-        eventType: 'webhook_payment_captured',
-        title: `Razorpay webhook captured (${gatewayPaymentId || gatewayOrderId})`,
-        details: { provider: 'razorpay', eventId, paymentId: gatewayPaymentId },
-        actorRole: 'system',
-      });
-      await recordAuditLog(env, {
-        actorRole: 'system',
-        action: 'webhook_payment_captured',
-        entityType: 'payment',
-        entityId: String(match.orderNumber),
-        changes: { provider: 'razorpay', eventId, paymentId: gatewayPaymentId },
-      });
-      await dispatchCustomerOrderPush(env, {
-        event: 'payment_confirmed',
-        userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
-        orderNumber: String(match.orderNumber),
-      });
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_new_order',
-        orderNumber: String(match.orderNumber),
-        provider: 'razorpay',
-      });
+      if (transition.applied) {
+        await recordOrderEvent(env, {
+          orderNumber: String(match.orderNumber),
+          eventType: 'webhook_payment_captured',
+          title: `Razorpay webhook captured (${gatewayPaymentId || gatewayOrderId})`,
+          details: { provider: 'razorpay', eventId, paymentId: gatewayPaymentId },
+          actorRole: 'system',
+        });
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'webhook_payment_captured',
+          entityType: 'payment',
+          entityId: String(match.orderNumber),
+          changes: { provider: 'razorpay', eventId, paymentId: gatewayPaymentId },
+        });
+        await dispatchCustomerOrderPush(env, {
+          event: 'payment_confirmed',
+          userId: typeof transition.order.userId === 'string' ? transition.order.userId : null,
+          orderNumber: String(match.orderNumber),
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: String(match.orderNumber),
+          provider: 'razorpay',
+        });
+      }
     } else if (eventType === 'payment.authorized' && gatewayOrderId) {
       const found = await findOrderForWebhook(env, gatewayOrderId, orderNumberHint, gatewayPaymentId);
       if (!found) {
@@ -3199,18 +4577,37 @@ async function processVerifiedWebhookEvent(
           auditAction: 'webhook_malformed_amount',
         });
       }
-      await upsertPaymentLedger(env, {
-        orderId: typeof found.order.id === 'string' ? found.order.id : null,
-        orderNumber: String(found.order.orderNumber),
+      const authTransition = await applyWebhookPaymentTransition(env, {
+        match: found.order,
+        persistedInDb: found.persistedInDb,
         provider: 'razorpay',
+        eventId,
+        eventType,
+        action: 'authorized',
         gatewayOrderId,
         gatewayPaymentId: gatewayPaymentId || null,
-        webhookEventId: eventId,
         amountSubunits: parsedAuthAmt.subunits ?? expectedSubunits,
         currency: parsedAuthAmt.currency || expectedCurrency,
-        status: 'authorized',
         rawMeta: { eventType, eventId },
       });
+      if (!authTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'razorpay',
+          eventId,
+          eventType,
+          quarantineReason: authTransition.code,
+          errorMessage: `Razorpay authorization ${gatewayPaymentId || gatewayOrderId} triggered conflict (${authTransition.code}) on ${String(found.order.orderNumber)}.`,
+          orderNumber: String(found.order.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            gatewayPaymentId,
+            gatewayOrderId,
+            code: authTransition.code,
+            conflictOrderNumber: authTransition.conflictOrderNumber || null,
+          },
+        });
+      }
     } else if (eventType === 'payment.failed') {
       const found = await findOrderForWebhook(env, gatewayOrderId, orderNumberHint, gatewayPaymentId);
       if (!found) {
@@ -3235,34 +4632,47 @@ async function processVerifiedWebhookEvent(
         unitMode: 'subunits',
         required: false,
       });
-      const currentPaymentStatus = String(match.paymentStatus || 'pending');
       const failureCode = String(paymentEntity?.error_code || 'PAYMENT_FAILED').slice(0, 80);
       const failureReason = String(
         paymentEntity?.error_description || paymentEntity?.error_reason || 'Payment failed at gateway',
       ).slice(0, 300);
 
-      await upsertPaymentLedger(env, {
-        orderId: typeof match.id === 'string' ? match.id : null,
-        orderNumber: String(match.orderNumber),
+      const failTransition = await applyWebhookPaymentTransition(env, {
+        match,
+        persistedInDb,
         provider: 'razorpay',
+        eventId,
+        eventType,
+        action: 'failed',
         gatewayOrderId: gatewayOrderId || null,
         gatewayPaymentId: gatewayPaymentId || null,
-        webhookEventId: eventId,
         amountSubunits: parsedFailAmt.ok ? (parsedFailAmt.subunits ?? expectedSubunits) : expectedSubunits,
         currency: parsedFailAmt.ok ? (parsedFailAmt.currency || expectedCurrency) : expectedCurrency,
-        status: 'failed',
         failureCode,
         failureReason,
         rawMeta: { eventType, eventId },
       });
 
-      if (!PAID_OR_REFUNDED_ORDER_STATUSES.has(currentPaymentStatus)) {
-        const updated = {
-          ...match,
-          paymentStatus: 'failed',
-          updatedAt: new Date().toISOString(),
-        };
-        await ensureOrderPersistedForPayment(env, updated, persistedInDb);
+      if (!failTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'razorpay',
+          eventId,
+          eventType,
+          quarantineReason: failTransition.code,
+          errorMessage: `Razorpay payment.failed ${gatewayPaymentId || gatewayOrderId} triggered conflict (${failTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            gatewayPaymentId,
+            gatewayOrderId,
+            code: failTransition.code,
+            conflictOrderNumber: failTransition.conflictOrderNumber || null,
+          },
+        });
+      }
+
+      if (failTransition.applied) {
         if (gatewayOrderId) {
           await releaseStockReservationForPayment(env, gatewayOrderId, `Razorpay payment failed: ${failureReason}`);
         }
@@ -3279,13 +4689,13 @@ async function processVerifiedWebhookEvent(
           orderNumber: String(match.orderNumber),
           eventKeySuffix: eventId,
         });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_payment_failure',
+          orderNumber: String(match.orderNumber),
+          provider: 'razorpay',
+          eventKeySuffix: eventId,
+        });
       }
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_payment_failure',
-        orderNumber: String(match.orderNumber),
-        provider: 'razorpay',
-        eventKeySuffix: eventId,
-      });
     } else if (
       eventType === 'refund.created' ||
       eventType === 'refund.processed' ||
@@ -3420,6 +4830,21 @@ async function processVerifiedWebhookEvent(
             });
           }
 
+          if (failTotals.gatewayCollisionConflict) {
+            const reasonCode = failTotals.code || 'GATEWAY_REFUND_COLLISION';
+            return quarantineWebhookEvent(env, {
+              provider: 'razorpay',
+              eventId,
+              eventType,
+              quarantineReason: reasonCode,
+              errorMessage: `Razorpay refund ${refundId} triggered deterministic refund conflict (${reasonCode}) on ${String(match.orderNumber)}.`,
+              orderNumber: String(match.orderNumber),
+              httpStatus: 202,
+              auditAction: 'webhook_gateway_refund_conflict',
+              auditDetails: { refundId, code: reasonCode },
+            });
+          }
+
           if (failTotals.overRefundBlocked) {
             return quarantineWebhookEvent(env, {
               provider: 'razorpay',
@@ -3472,7 +4897,7 @@ async function processVerifiedWebhookEvent(
               },
               actorRole: 'system',
             });
-            await completeWebhookProcessing(env, 'razorpay', eventId, options?.completionOptions);
+            await requireWebhookCompletion(env, 'razorpay', eventId, options?.completionOptions);
             return {
               kind: 'processed',
               response: jsonResponse({
@@ -3491,7 +4916,7 @@ async function processVerifiedWebhookEvent(
             ? 'partially_refunded'
             : 'captured';
 
-          await upsertPaymentLedger(env, {
+          const failLedger = await upsertPaymentLedger(env, {
             orderId: typeof match.id === 'string' ? match.id : null,
             orderNumber: String(match.orderNumber),
             provider: 'razorpay',
@@ -3505,6 +4930,9 @@ async function processVerifiedWebhookEvent(
             refundStatus: 'failed',
             rawMeta: { eventType, refundId, refundCurrency, refundSubunits, eventId },
           });
+          if (!failLedger.ok) {
+            throw new Error(failLedger.error || 'Failed to update payment ledger for failed Razorpay refund');
+          }
 
           await recordOrderEvent(env, {
             orderNumber: String(match.orderNumber),
@@ -3556,6 +4984,21 @@ async function processVerifiedWebhookEvent(
               httpStatus: 202,
               auditAction: 'webhook_cross_order_refund_conflict',
               auditDetails: { refundId },
+            });
+          }
+
+          if (totals.gatewayCollisionConflict) {
+            const reasonCode = totals.code || 'GATEWAY_REFUND_COLLISION';
+            return quarantineWebhookEvent(env, {
+              provider: 'razorpay',
+              eventId,
+              eventType,
+              quarantineReason: reasonCode,
+              errorMessage: `Razorpay refund ${refundId} triggered deterministic refund conflict (${reasonCode}) on ${String(match.orderNumber)}.`,
+              orderNumber: String(match.orderNumber),
+              httpStatus: 202,
+              auditAction: 'webhook_gateway_refund_conflict',
+              auditDetails: { refundId, code: reasonCode },
             });
           }
 
@@ -3611,7 +5054,7 @@ async function processVerifiedWebhookEvent(
               },
               actorRole: 'system',
             });
-            await completeWebhookProcessing(env, 'razorpay', eventId, options?.completionOptions);
+            await requireWebhookCompletion(env, 'razorpay', eventId, options?.completionOptions);
             return {
               kind: 'processed',
               response: jsonResponse({
@@ -3631,7 +5074,7 @@ async function processVerifiedWebhookEvent(
               ? 'fully_refunded'
               : 'partially_refunded';
 
-          await upsertPaymentLedger(env, {
+          const rzpRefundLedger = await upsertPaymentLedger(env, {
             orderId: typeof match.id === 'string' ? match.id : null,
             orderNumber: String(match.orderNumber),
             provider: 'razorpay',
@@ -3657,6 +5100,9 @@ async function processVerifiedWebhookEvent(
               eventId,
             },
           });
+          if (!rzpRefundLedger.ok) {
+            throw new Error(rzpRefundLedger.error || 'Failed to update payment ledger for Razorpay refund');
+          }
 
           if (eventType === 'refund.processed') {
             const updated = {
@@ -3753,9 +5199,9 @@ async function processVerifiedWebhookEvent(
       const disputeAmount = parsedDispute.subunits!;
       const disputeCurrency = parsedDispute.currency!;
 
-      await recordPaymentDispute(env, {
-        orderId: typeof match.id === 'string' ? match.id : null,
-        orderNumber: String(match.orderNumber),
+      const disputeTransition = await applyWebhookDisputeTransition(env, {
+        match,
+        persistedInDb,
         provider: 'razorpay',
         providerDisputeId: disputeId,
         gatewayPaymentId: disputePaymentId || null,
@@ -3766,35 +5212,49 @@ async function processVerifiedWebhookEvent(
         rawMeta: { eventType, eventId },
       });
 
-      await ensureOrderPersistedForPayment(
-        env,
-        { ...match, disputeStatus: mappedDisputeStatus, updatedAt: new Date().toISOString() },
-        persistedInDb,
-      );
+      if (!disputeTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'razorpay',
+          eventId,
+          eventType,
+          quarantineReason: disputeTransition.code,
+          errorMessage: `Razorpay dispute ${disputeId} triggered conflict (${disputeTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_dispute_conflict',
+          auditDetails: {
+            disputeId,
+            code: disputeTransition.code,
+            conflictOrderNumber: disputeTransition.conflictOrderNumber || null,
+          },
+        });
+      }
 
-      await recordOrderEvent(env, {
-        orderNumber: String(match.orderNumber),
-        eventType: `webhook_dispute_${mappedDisputeStatus}`,
-        title: `Razorpay dispute ${mappedDisputeStatus} (${disputeId})`,
-        details: { provider: 'razorpay', disputeId, disputeAmount, disputeCurrency, eventId },
-        actorRole: 'system',
-      });
-      await recordAuditLog(env, {
-        actorRole: 'system',
-        action: `webhook_dispute_${mappedDisputeStatus}`,
-        entityType: 'payment',
-        entityId: String(match.orderNumber),
-        changes: { provider: 'razorpay', disputeId, disputeAmount, disputeCurrency },
-      });
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_payment_dispute',
-        orderNumber: String(match.orderNumber),
-        provider: 'razorpay',
-        eventKeySuffix: `${disputeId}:${mappedDisputeStatus}`,
-      });
+      if (disputeTransition.applied) {
+        await recordOrderEvent(env, {
+          orderNumber: String(match.orderNumber),
+          eventType: `webhook_dispute_${mappedDisputeStatus}`,
+          title: `Razorpay dispute ${mappedDisputeStatus} (${disputeId})`,
+          details: { provider: 'razorpay', disputeId, disputeAmount, disputeCurrency, eventId },
+          actorRole: 'system',
+        });
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: `webhook_dispute_${mappedDisputeStatus}`,
+          entityType: 'payment',
+          entityId: String(match.orderNumber),
+          changes: { provider: 'razorpay', disputeId, disputeAmount, disputeCurrency },
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_payment_dispute',
+          orderNumber: String(match.orderNumber),
+          provider: 'razorpay',
+          eventKeySuffix: `${disputeId}:${mappedDisputeStatus}`,
+        });
+      }
     }
 
-    await completeWebhookProcessing(env, 'razorpay', eventId, options?.completionOptions);
+    await requireWebhookCompletion(env, 'razorpay', eventId, options?.completionOptions);
     return { kind: 'processed', response: jsonResponse({ received: true, eventId, eventType }) };
   }
 
@@ -3875,60 +5335,69 @@ async function processVerifiedWebhookEvent(
         });
       }
 
-      const currentPaymentStatus = String(match.paymentStatus || 'pending');
-      const updated = {
-        ...match,
-        status: 'confirmed_live',
-        paymentStatus:
-          currentPaymentStatus === 'refunded' || currentPaymentStatus === 'partially_refunded'
-            ? currentPaymentStatus
-            : 'paid',
-        gatewayOrderId: piId,
-        gatewayPaymentId: piId,
-        transactionRef: piId,
-        fulfillmentStatus:
-          match.fulfillmentStatus === 'pending' ? 'confirmed' : match.fulfillmentStatus,
-        updatedAt: new Date().toISOString(),
-      };
-      const persisted = await ensureOrderPersistedForPayment(env, updated, persistedInDb);
-      await upsertPaymentLedger(env, {
-        orderId: persisted.orderId,
-        orderNumber: String(match.orderNumber),
+      const stripeTransition = await applyWebhookPaymentTransition(env, {
+        match,
+        persistedInDb,
         provider: 'stripe',
+        eventId,
+        eventType,
+        action: 'captured',
         gatewayOrderId: piId,
         gatewayPaymentId: piId,
-        webhookEventId: eventId,
         amountSubunits: reportedAmount || expectedSubunits,
         currency: reportedCurrency,
-        status: 'captured',
         rawMeta: { eventType, eventId },
       });
-      await commitStockReservationForPayment(env, piId);
+      if (!stripeTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'stripe',
+          eventId,
+          eventType,
+          quarantineReason: stripeTransition.code,
+          errorMessage: `Stripe capture ${piId} triggered conflict (${stripeTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            gatewayPaymentId: piId,
+            code: stripeTransition.code,
+            conflictOrderNumber: stripeTransition.conflictOrderNumber || null,
+          },
+        });
+      }
+
+      const commitRes = await commitStockReservationForPayment(env, piId);
+      if (!commitRes.ok) {
+        throw new Error(commitRes.error || 'Failed to commit stock reservation for Stripe payment');
+      }
       await deletePendingPaymentSession(env, piId);
-      await recordOrderEvent(env, {
-        orderNumber: String(match.orderNumber),
-        eventType: 'webhook_payment_captured',
-        title: `Stripe webhook captured (${piId})`,
-        details: { provider: 'stripe', eventId, paymentId: piId },
-        actorRole: 'system',
-      });
-      await recordAuditLog(env, {
-        actorRole: 'system',
-        action: 'webhook_payment_captured',
-        entityType: 'payment',
-        entityId: String(match.orderNumber),
-        changes: { provider: 'stripe', eventId, paymentId: piId },
-      });
-      await dispatchCustomerOrderPush(env, {
-        event: 'payment_confirmed',
-        userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
-        orderNumber: String(match.orderNumber),
-      });
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_new_order',
-        orderNumber: String(match.orderNumber),
-        provider: 'stripe',
-      });
+
+      if (stripeTransition.applied) {
+        await recordOrderEvent(env, {
+          orderNumber: String(match.orderNumber),
+          eventType: 'webhook_payment_captured',
+          title: `Stripe webhook captured (${piId})`,
+          details: { provider: 'stripe', eventId, paymentId: piId },
+          actorRole: 'system',
+        });
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'webhook_payment_captured',
+          entityType: 'payment',
+          entityId: String(match.orderNumber),
+          changes: { provider: 'stripe', eventId, paymentId: piId },
+        });
+        await dispatchCustomerOrderPush(env, {
+          event: 'payment_confirmed',
+          userId: typeof stripeTransition.order.userId === 'string' ? stripeTransition.order.userId : null,
+          orderNumber: String(match.orderNumber),
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: String(match.orderNumber),
+          provider: 'stripe',
+        });
+      }
     } else if (eventType === 'payment_intent.payment_failed' && piId) {
       const found = await findOrderForWebhook(env, piId, orderNumberHint, piId);
       if (!found) {
@@ -3954,26 +5423,39 @@ async function processVerifiedWebhookEvent(
         required: false,
       });
       const errObj = (piObj?.last_payment_error || {}) as Record<string, unknown>;
-      await upsertPaymentLedger(env, {
-        orderId: typeof match.id === 'string' ? match.id : null,
-        orderNumber: String(match.orderNumber),
+      const stripeFailTransition = await applyWebhookPaymentTransition(env, {
+        match,
+        persistedInDb,
         provider: 'stripe',
+        eventId,
+        eventType,
+        action: 'failed',
         gatewayOrderId: piId,
         gatewayPaymentId: piId,
-        webhookEventId: eventId,
         amountSubunits: parsedFail.ok ? (parsedFail.subunits ?? expectedSubunits) : expectedSubunits,
         currency: parsedFail.ok ? (parsedFail.currency || expectedCurrency) : expectedCurrency,
-        status: 'failed',
         failureCode: String(errObj.code || 'PAYMENT_FAILED'),
         failureReason: String(errObj.message || 'Stripe payment failed'),
         rawMeta: { eventType, eventId },
       });
-      if (!PAID_OR_REFUNDED_ORDER_STATUSES.has(String(match.paymentStatus || 'pending'))) {
-        await ensureOrderPersistedForPayment(
-          env,
-          { ...match, paymentStatus: 'failed', updatedAt: new Date().toISOString() },
-          persistedInDb,
-        );
+      if (!stripeFailTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'stripe',
+          eventId,
+          eventType,
+          quarantineReason: stripeFailTransition.code,
+          errorMessage: `Stripe payment_failed ${piId} triggered conflict (${stripeFailTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            gatewayPaymentId: piId,
+            code: stripeFailTransition.code,
+            conflictOrderNumber: stripeFailTransition.conflictOrderNumber || null,
+          },
+        });
+      }
+      if (stripeFailTransition.applied) {
         await releaseStockReservationForPayment(env, piId, 'Stripe payment failed');
         await dispatchCustomerOrderPush(env, {
           event: 'payment_failed',
@@ -3981,13 +5463,13 @@ async function processVerifiedWebhookEvent(
           orderNumber: String(match.orderNumber),
           eventKeySuffix: eventId,
         });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_payment_failure',
+          orderNumber: String(match.orderNumber),
+          provider: 'stripe',
+          eventKeySuffix: eventId,
+        });
       }
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_payment_failure',
-        orderNumber: String(match.orderNumber),
-        provider: 'stripe',
-        eventKeySuffix: eventId,
-      });
     } else if (
       eventType === 'refund.failed' ||
       eventType === 'refund.updated' ||
@@ -4116,6 +5598,21 @@ async function processVerifiedWebhookEvent(
           });
         }
 
+        if (totals.gatewayCollisionConflict) {
+          const reasonCode = totals.code || 'GATEWAY_REFUND_COLLISION';
+          return quarantineWebhookEvent(env, {
+            provider: 'stripe',
+            eventId,
+            eventType,
+            quarantineReason: reasonCode,
+            errorMessage: `Stripe refund ${stripeRefundId} triggered deterministic refund conflict (${reasonCode}) on ${String(match.orderNumber)}.`,
+            orderNumber: String(match.orderNumber),
+            httpStatus: 202,
+            auditAction: 'webhook_gateway_refund_conflict',
+            auditDetails: { refundId: stripeRefundId, code: reasonCode },
+          });
+        }
+
         if (totals.overRefundBlocked) {
           return quarantineWebhookEvent(env, {
             provider: 'stripe',
@@ -4169,7 +5666,7 @@ async function processVerifiedWebhookEvent(
             },
             actorRole: 'system',
           });
-          await completeWebhookProcessing(env, 'stripe', eventId, options?.completionOptions);
+          await requireWebhookCompletion(env, 'stripe', eventId, options?.completionOptions);
           return {
             kind: 'processed',
             response: jsonResponse({
@@ -4188,7 +5685,7 @@ async function processVerifiedWebhookEvent(
           ? 'partially_refunded'
           : 'captured';
 
-        await upsertPaymentLedger(env, {
+        const stripeRefundLedger = await upsertPaymentLedger(env, {
           orderId: typeof match.id === 'string' ? match.id : null,
           orderNumber: String(match.orderNumber),
           provider: 'stripe',
@@ -4207,6 +5704,9 @@ async function processVerifiedWebhookEvent(
               : 'partially_refunded',
           rawMeta: { eventType, eventId, stripeRefundId, stripeStatus },
         });
+        if (!stripeRefundLedger.ok) {
+          throw new Error(stripeRefundLedger.error || 'Failed to update payment ledger for Stripe refund');
+        }
 
         if (targetStatus === 'processed') {
           await ensureOrderPersistedForPayment(
@@ -4251,7 +5751,7 @@ async function processVerifiedWebhookEvent(
       }
     }
 
-    await completeWebhookProcessing(env, 'stripe', eventId, options?.completionOptions);
+    await requireWebhookCompletion(env, 'stripe', eventId, options?.completionOptions);
     return { kind: 'processed', response: jsonResponse({ received: true, eventId, eventType }) };
   }
 
@@ -4329,59 +5829,69 @@ async function processVerifiedWebhookEvent(
         });
       }
 
-      const currentPaymentStatus = String(match.paymentStatus || 'pending');
-      const updated = {
-        ...match,
-        status: 'confirmed_live',
-        paymentStatus:
-          currentPaymentStatus === 'refunded' || currentPaymentStatus === 'partially_refunded'
-            ? currentPaymentStatus
-            : 'paid',
-        gatewayPaymentId: cfPaymentId,
-        transactionRef: cfPaymentId,
-        fulfillmentStatus:
-          match.fulfillmentStatus === 'pending' ? 'confirmed' : match.fulfillmentStatus,
-        updatedAt: new Date().toISOString(),
-      };
-      const persisted = await ensureOrderPersistedForPayment(env, updated, persistedInDb);
-      await upsertPaymentLedger(env, {
-        orderId: persisted.orderId,
-        orderNumber: String(match.orderNumber),
+      const cfTransition = await applyWebhookPaymentTransition(env, {
+        match,
+        persistedInDb,
         provider: 'cashfree',
+        eventId,
+        eventType,
+        action: 'captured',
         gatewayOrderId: orderIdStr,
-        gatewayPaymentId: cfPaymentId,
-        webhookEventId: eventId,
+        gatewayPaymentId: cfPaymentId || null,
         amountSubunits: reportedSubunits || expectedSubunits,
         currency: reportedCurrency,
-        status: 'captured',
         rawMeta: { eventType, eventId },
       });
-      await commitStockReservationForPayment(env, orderIdStr);
+      if (!cfTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'cashfree',
+          eventId,
+          eventType,
+          quarantineReason: cfTransition.code,
+          errorMessage: `Cashfree capture ${cfPaymentId || orderIdStr} triggered conflict (${cfTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            gatewayPaymentId: cfPaymentId,
+            code: cfTransition.code,
+            conflictOrderNumber: cfTransition.conflictOrderNumber || null,
+          },
+        });
+      }
+
+      const cfCommitRes = await commitStockReservationForPayment(env, orderIdStr);
+      if (!cfCommitRes.ok) {
+        throw new Error(cfCommitRes.error || 'Failed to commit stock reservation for Cashfree payment');
+      }
       await deletePendingPaymentSession(env, orderIdStr);
-      await recordOrderEvent(env, {
-        orderNumber: String(match.orderNumber),
-        eventType: 'webhook_payment_captured',
-        title: `Cashfree webhook captured (${orderIdStr})`,
-        details: { provider: 'cashfree', eventId },
-        actorRole: 'system',
-      });
-      await recordAuditLog(env, {
-        actorRole: 'system',
-        action: 'webhook_payment_captured',
-        entityType: 'payment',
-        entityId: String(match.orderNumber),
-        changes: { provider: 'cashfree', eventId },
-      });
-      await dispatchCustomerOrderPush(env, {
-        event: 'payment_confirmed',
-        userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
-        orderNumber: String(match.orderNumber),
-      });
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_new_order',
-        orderNumber: String(match.orderNumber),
-        provider: 'cashfree',
-      });
+
+      if (cfTransition.applied) {
+        await recordOrderEvent(env, {
+          orderNumber: String(match.orderNumber),
+          eventType: 'webhook_payment_captured',
+          title: `Cashfree webhook captured (${orderIdStr})`,
+          details: { provider: 'cashfree', eventId },
+          actorRole: 'system',
+        });
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'webhook_payment_captured',
+          entityType: 'payment',
+          entityId: String(match.orderNumber),
+          changes: { provider: 'cashfree', eventId },
+        });
+        await dispatchCustomerOrderPush(env, {
+          event: 'payment_confirmed',
+          userId: typeof cfTransition.order.userId === 'string' ? cfTransition.order.userId : null,
+          orderNumber: String(match.orderNumber),
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: String(match.orderNumber),
+          provider: 'cashfree',
+        });
+      }
     } else if (eventType === 'PAYMENT_FAILED_WEBHOOK' && orderIdStr) {
       const found = await findOrderForWebhook(env, orderIdStr, orderIdStr, cfPaymentId);
       if (!found) {
@@ -4407,34 +5917,47 @@ async function processVerifiedWebhookEvent(
         required: false,
       });
 
-      await upsertPaymentLedger(env, {
-        orderId: typeof match.id === 'string' ? match.id : null,
-        orderNumber: String(match.orderNumber),
+      const cfFailTransition = await applyWebhookPaymentTransition(env, {
+        match,
+        persistedInDb,
         provider: 'cashfree',
+        eventId,
+        eventType,
+        action: 'failed',
         gatewayOrderId: orderIdStr,
-        gatewayPaymentId: cfPaymentId,
-        webhookEventId: eventId,
+        gatewayPaymentId: cfPaymentId || null,
         amountSubunits: parsedFailCf.ok ? (parsedFailCf.subunits ?? expectedSubunits) : expectedSubunits,
         currency: parsedFailCf.ok ? (parsedFailCf.currency || expectedCurrency) : expectedCurrency,
-        status: 'failed',
         failureCode: 'CASHFREE_FAILED',
         failureReason: String(paymentObj.payment_message || 'Cashfree payment failed'),
         rawMeta: { eventType, eventId },
       });
-      if (!PAID_OR_REFUNDED_ORDER_STATUSES.has(String(match.paymentStatus || 'pending'))) {
-        await ensureOrderPersistedForPayment(
-          env,
-          { ...match, paymentStatus: 'failed', updatedAt: new Date().toISOString() },
-          persistedInDb,
-        );
-        await releaseStockReservationForPayment(env, orderIdStr, 'Cashfree payment failed');
+      if (!cfFailTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'cashfree',
+          eventId,
+          eventType,
+          quarantineReason: cfFailTransition.code,
+          errorMessage: `Cashfree payment_failed ${cfPaymentId || orderIdStr} triggered conflict (${cfFailTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            gatewayPaymentId: cfPaymentId,
+            code: cfFailTransition.code,
+            conflictOrderNumber: cfFailTransition.conflictOrderNumber || null,
+          },
+        });
       }
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_payment_failure',
-        orderNumber: String(match.orderNumber),
-        provider: 'cashfree',
-        eventKeySuffix: eventId,
-      });
+      if (cfFailTransition.applied) {
+        await releaseStockReservationForPayment(env, orderIdStr, 'Cashfree payment failed');
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_payment_failure',
+          orderNumber: String(match.orderNumber),
+          provider: 'cashfree',
+          eventKeySuffix: eventId,
+        });
+      }
     } else if (eventType === 'REFUND_STATUS_WEBHOOK') {
       const refundObj = (dataObj.refund || {}) as Record<string, unknown>;
       const cfOrderId = String(refundObj.order_id || orderIdStr || '').trim();
@@ -4553,6 +6076,21 @@ async function processVerifiedWebhookEvent(
           });
         }
 
+        if (totals.gatewayCollisionConflict) {
+          const reasonCode = totals.code || 'GATEWAY_REFUND_COLLISION';
+          return quarantineWebhookEvent(env, {
+            provider: 'cashfree',
+            eventId,
+            eventType,
+            quarantineReason: reasonCode,
+            errorMessage: `Cashfree refund ${cfRefundId} triggered deterministic refund conflict (${reasonCode}) on ${String(match.orderNumber)}.`,
+            orderNumber: String(match.orderNumber),
+            httpStatus: 202,
+            auditAction: 'webhook_gateway_refund_conflict',
+            auditDetails: { refundId: cfRefundId, code: reasonCode },
+          });
+        }
+
         if (totals.overRefundBlocked) {
           return quarantineWebhookEvent(env, {
             provider: 'cashfree',
@@ -4606,7 +6144,7 @@ async function processVerifiedWebhookEvent(
             },
             actorRole: 'system',
           });
-          await completeWebhookProcessing(env, 'cashfree', eventId, options?.completionOptions);
+          await requireWebhookCompletion(env, 'cashfree', eventId, options?.completionOptions);
           return {
             kind: 'processed',
             response: jsonResponse({
@@ -4625,7 +6163,7 @@ async function processVerifiedWebhookEvent(
           ? 'partially_refunded'
           : 'captured';
 
-        await upsertPaymentLedger(env, {
+        const cfRefundLedger = await upsertPaymentLedger(env, {
           orderId: typeof match.id === 'string' ? match.id : null,
           orderNumber: String(match.orderNumber),
           provider: 'cashfree',
@@ -4644,6 +6182,9 @@ async function processVerifiedWebhookEvent(
               : 'partially_refunded',
           rawMeta: { eventType, eventId, cfRefundId, cfRefundStatus },
         });
+        if (!cfRefundLedger.ok) {
+          throw new Error(cfRefundLedger.error || 'Failed to update payment ledger for Cashfree refund');
+        }
 
         if (targetStatus === 'processed') {
           await ensureOrderPersistedForPayment(
@@ -4688,7 +6229,7 @@ async function processVerifiedWebhookEvent(
       }
     }
 
-    await completeWebhookProcessing(env, 'cashfree', eventId, options?.completionOptions);
+    await requireWebhookCompletion(env, 'cashfree', eventId, options?.completionOptions);
     return { kind: 'processed', response: jsonResponse({ received: true, eventId, eventType }) };
   }
 
@@ -4773,65 +6314,71 @@ async function processVerifiedWebhookEvent(
         });
       }
 
-      const currentPaymentStatus = String(match.paymentStatus || 'pending');
-      const nextPaymentStatus =
-        currentPaymentStatus === 'refunded' || currentPaymentStatus === 'partially_refunded'
-          ? currentPaymentStatus
-          : 'paid';
-
-      const updated = {
-        ...match,
-        status: 'confirmed_live',
-        paymentStatus: nextPaymentStatus,
-        paymentProvider: 'paypal',
-        gatewayOrderId: paypalOrderId || match.gatewayOrderId,
-        gatewayPaymentId: captureId || match.gatewayPaymentId,
-        transactionRef: captureId || match.transactionRef,
-        fulfillmentStatus:
-          match.fulfillmentStatus === 'pending' ? 'confirmed' : match.fulfillmentStatus,
-        updatedAt: new Date().toISOString(),
-      };
-      const persisted = await ensureOrderPersistedForPayment(env, updated, persistedInDb);
-      await upsertPaymentLedger(env, {
-        orderId: persisted.orderId,
-        orderNumber: String(match.orderNumber),
+      const ppTransition = await applyWebhookPaymentTransition(env, {
+        match,
+        persistedInDb,
         provider: 'paypal',
-        gatewayOrderId: paypalOrderId || String(match.gatewayOrderId || ''),
+        eventId,
+        eventType,
+        action: 'captured',
+        gatewayOrderId: paypalOrderId || String(match.gatewayOrderId || '') || null,
         gatewayPaymentId: captureId || null,
-        webhookEventId: eventId,
         amountSubunits: reportedSubunits || expectedSubunits,
         currency: reportedCurrency || expectedCurrency,
-        status: 'captured',
         rawMeta: { eventType, eventId },
       });
+      if (!ppTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'paypal',
+          eventId,
+          eventType,
+          quarantineReason: ppTransition.code,
+          errorMessage: `PayPal capture ${captureId || paypalOrderId} triggered conflict (${ppTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            captureId,
+            code: ppTransition.code,
+            conflictOrderNumber: ppTransition.conflictOrderNumber || null,
+          },
+        });
+      }
+
       if (paypalOrderId) {
-        await commitStockReservationForPayment(env, paypalOrderId);
+        const ppCommitRes = await commitStockReservationForPayment(env, paypalOrderId);
+        if (!ppCommitRes.ok) {
+          throw new Error(ppCommitRes.error || 'Failed to commit stock reservation for PayPal payment');
+        }
         await deletePendingPaymentSession(env, paypalOrderId);
       }
-      await recordOrderEvent(env, {
-        orderNumber: String(match.orderNumber),
-        eventType: 'webhook_payment_captured',
-        title: `PayPal webhook captured (${captureId || paypalOrderId})`,
-        details: { provider: 'paypal', eventId, captureId, currency: reportedCurrency || expectedCurrency },
-        actorRole: 'system',
-      });
-      await recordAuditLog(env, {
-        actorRole: 'system',
-        action: 'webhook_payment_captured',
-        entityType: 'payment',
-        entityId: String(match.orderNumber),
-        changes: { provider: 'paypal', eventId, captureId },
-      });
-      await dispatchCustomerOrderPush(env, {
-        event: 'payment_confirmed',
-        userId: typeof persisted.order.userId === 'string' ? persisted.order.userId : null,
-        orderNumber: String(match.orderNumber),
-      });
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_new_order',
-        orderNumber: String(match.orderNumber),
-        provider: 'paypal',
-      });
+
+      if (ppTransition.applied) {
+        await recordOrderEvent(env, {
+          orderNumber: String(match.orderNumber),
+          eventType: 'webhook_payment_captured',
+          title: `PayPal webhook captured (${captureId || paypalOrderId})`,
+          details: { provider: 'paypal', eventId, captureId, currency: reportedCurrency || expectedCurrency },
+          actorRole: 'system',
+        });
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'webhook_payment_captured',
+          entityType: 'payment',
+          entityId: String(match.orderNumber),
+          changes: { provider: 'paypal', eventId, captureId },
+        });
+        await dispatchCustomerOrderPush(env, {
+          event: 'payment_confirmed',
+          userId: typeof ppTransition.order.userId === 'string' ? ppTransition.order.userId : null,
+          orderNumber: String(match.orderNumber),
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_new_order',
+          orderNumber: String(match.orderNumber),
+          provider: 'paypal',
+        });
+      }
     } else if (
       eventType === 'PAYMENT.CAPTURE.DENIED' ||
       eventType === 'PAYMENT.CAPTURE.DECLINED'
@@ -4853,26 +6400,39 @@ async function processVerifiedWebhookEvent(
       if (providerMismatch) return { kind: 'rejected', response: providerMismatch };
 
       const { expectedSubunits, expectedCurrency } = getExpectedOrderPaymentAmounts(match);
-      await upsertPaymentLedger(env, {
-        orderId: typeof match.id === 'string' ? match.id : null,
-        orderNumber: String(match.orderNumber),
+      const ppFailTransition = await applyWebhookPaymentTransition(env, {
+        match,
+        persistedInDb,
         provider: 'paypal',
+        eventId,
+        eventType,
+        action: 'failed',
         gatewayOrderId: paypalOrderId || null,
         gatewayPaymentId: captureId || null,
-        webhookEventId: eventId,
         amountSubunits: expectedSubunits,
         currency: expectedCurrency,
-        status: 'failed',
         failureCode: eventType,
         failureReason: 'PayPal payment capture was denied or declined',
         rawMeta: { eventType, eventId },
       });
-      if (!PAID_OR_REFUNDED_ORDER_STATUSES.has(String(match.paymentStatus || 'pending'))) {
-        await ensureOrderPersistedForPayment(
-          env,
-          { ...match, paymentStatus: 'failed', updatedAt: new Date().toISOString() },
-          persistedInDb,
-        );
+      if (!ppFailTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'paypal',
+          eventId,
+          eventType,
+          quarantineReason: ppFailTransition.code,
+          errorMessage: `PayPal denial ${captureId || paypalOrderId} triggered conflict (${ppFailTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_payment_identifier_conflict',
+          auditDetails: {
+            captureId,
+            code: ppFailTransition.code,
+            conflictOrderNumber: ppFailTransition.conflictOrderNumber || null,
+          },
+        });
+      }
+      if (ppFailTransition.applied) {
         if (paypalOrderId) {
           await releaseStockReservationForPayment(env, paypalOrderId, 'PayPal capture denied');
         }
@@ -4882,13 +6442,13 @@ async function processVerifiedWebhookEvent(
           orderNumber: String(match.orderNumber),
           eventKeySuffix: eventId,
         });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_payment_failure',
+          orderNumber: String(match.orderNumber),
+          provider: 'paypal',
+          eventKeySuffix: eventId,
+        });
       }
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_payment_failure',
-        orderNumber: String(match.orderNumber),
-        provider: 'paypal',
-        eventKeySuffix: eventId,
-      });
     } else if (eventType === 'PAYMENT.CAPTURE.REFUNDED') {
       const found = await findOrderForWebhook(env, paypalOrderId, orderNumberHint, captureId);
       if (!found) {
@@ -4992,6 +6552,21 @@ async function processVerifiedWebhookEvent(
         });
       }
 
+      if (totals.gatewayCollisionConflict) {
+        const reasonCode = totals.code || 'GATEWAY_REFUND_COLLISION';
+        return quarantineWebhookEvent(env, {
+          provider: 'paypal',
+          eventId,
+          eventType,
+          quarantineReason: reasonCode,
+          errorMessage: `PayPal refund ${refundId} triggered deterministic refund conflict (${reasonCode}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_gateway_refund_conflict',
+          auditDetails: { refundId, code: reasonCode },
+        });
+      }
+
       if (totals.overRefundBlocked) {
         return quarantineWebhookEvent(env, {
           provider: 'paypal',
@@ -5044,7 +6619,7 @@ async function processVerifiedWebhookEvent(
           },
           actorRole: 'system',
         });
-        await completeWebhookProcessing(env, 'paypal', eventId, options?.completionOptions);
+        await requireWebhookCompletion(env, 'paypal', eventId, options?.completionOptions);
         return {
           kind: 'processed',
           response: jsonResponse({
@@ -5057,7 +6632,7 @@ async function processVerifiedWebhookEvent(
         };
       }
 
-      await upsertPaymentLedger(env, {
+      const ppRefundLedger = await upsertPaymentLedger(env, {
         orderId: typeof match.id === 'string' ? match.id : null,
         orderNumber: String(match.orderNumber),
         provider: 'paypal',
@@ -5071,6 +6646,9 @@ async function processVerifiedWebhookEvent(
         refundStatus: totals.isFull ? 'fully_refunded' : 'partially_refunded',
         rawMeta: { eventType, eventId, refundId, refundSubunits, refundCurrency },
       });
+      if (!ppRefundLedger.ok) {
+        throw new Error(ppRefundLedger.error || 'Failed to update payment ledger for PayPal refund');
+      }
 
       await ensureOrderPersistedForPayment(
         env,
@@ -5149,9 +6727,9 @@ async function processVerifiedWebhookEvent(
       const nextDisputeStatus: Exclude<DisputeStatusValue, 'none'> =
         eventType === 'CUSTOMER.DISPUTE.RESOLVED' ? 'closed' : 'open';
 
-      await recordPaymentDispute(env, {
-        orderId: typeof match.id === 'string' ? match.id : null,
-        orderNumber: String(match.orderNumber),
+      const ppDisputeTransition = await applyWebhookDisputeTransition(env, {
+        match,
+        persistedInDb,
         provider: 'paypal',
         providerDisputeId: disputeId,
         gatewayPaymentId: disputedCaptureId || null,
@@ -5161,27 +6739,43 @@ async function processVerifiedWebhookEvent(
         status: nextDisputeStatus,
         rawMeta: { eventType, eventId },
       });
-      await ensureOrderPersistedForPayment(
-        env,
-        { ...match, disputeStatus: nextDisputeStatus, updatedAt: new Date().toISOString() },
-        persistedInDb,
-      );
-      await recordOrderEvent(env, {
-        orderNumber: String(match.orderNumber),
-        eventType: `webhook_dispute_${nextDisputeStatus}`,
-        title: `PayPal dispute ${nextDisputeStatus} (${disputeId})`,
-        details: { provider: 'paypal', disputeId, disputeSubunits, disputeCurrency, eventId },
-        actorRole: 'system',
-      });
-      await dispatchAdminAlertPush(env, {
-        event: 'admin_payment_dispute',
-        orderNumber: String(match.orderNumber),
-        provider: 'paypal',
-        eventKeySuffix: `${disputeId}:${nextDisputeStatus}`,
-      });
+
+      if (!ppDisputeTransition.ok) {
+        return quarantineWebhookEvent(env, {
+          provider: 'paypal',
+          eventId,
+          eventType,
+          quarantineReason: ppDisputeTransition.code,
+          errorMessage: `PayPal dispute ${disputeId} triggered conflict (${ppDisputeTransition.code}) on ${String(match.orderNumber)}.`,
+          orderNumber: String(match.orderNumber),
+          httpStatus: 202,
+          auditAction: 'webhook_dispute_conflict',
+          auditDetails: {
+            disputeId,
+            code: ppDisputeTransition.code,
+            conflictOrderNumber: ppDisputeTransition.conflictOrderNumber || null,
+          },
+        });
+      }
+
+      if (ppDisputeTransition.applied) {
+        await recordOrderEvent(env, {
+          orderNumber: String(match.orderNumber),
+          eventType: `webhook_dispute_${nextDisputeStatus}`,
+          title: `PayPal dispute ${nextDisputeStatus} (${disputeId})`,
+          details: { provider: 'paypal', disputeId, disputeSubunits, disputeCurrency, eventId },
+          actorRole: 'system',
+        });
+        await dispatchAdminAlertPush(env, {
+          event: 'admin_payment_dispute',
+          orderNumber: String(match.orderNumber),
+          provider: 'paypal',
+          eventKeySuffix: `${disputeId}:${nextDisputeStatus}`,
+        });
+      }
     }
 
-    await completeWebhookProcessing(env, 'paypal', eventId, options?.completionOptions);
+    await requireWebhookCompletion(env, 'paypal', eventId, options?.completionOptions);
     return { kind: 'processed', response: jsonResponse({ received: true, eventId, eventType }) };
   }
 
@@ -5319,6 +6913,10 @@ export async function handlePaymentRoutes(
     });
     return jsonResponse({ ok: true, result: summary });
   }
+
+  // 2c-ii. Admin Held Refund Reservations Lifecycle (`payments:read` / `payments:manage`)
+  const heldRefundRes = await handleAdminHeldRefundRoutes(request, env, pathname);
+  if (heldRefundRes) return heldRefundRes;
 
   // 2d. Admin List Unresolved / Quarantined Webhooks (`payments:read`)
   if (pathname === '/api/admin/payments/unresolved-webhooks' && request.method === 'GET') {
@@ -7357,6 +8955,26 @@ export async function handlePaymentRoutes(
       if (begin.outcome === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true, eventId });
       }
+      if (begin.outcome === 'payload_conflict') {
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'webhook_event_payload_conflict',
+          entityType: 'payment',
+          entityId: eventId,
+          changes: { provider: 'razorpay', eventId, eventType },
+        });
+        return jsonResponse(
+          {
+            received: true,
+            conflict: true,
+            quarantined: true,
+            manualReviewRequired: true,
+            code: 'WEBHOOK_EVENT_PAYLOAD_CONFLICT',
+            eventId,
+          },
+          202,
+        );
+      }
       if (begin.outcome === 'quarantined') {
         return jsonResponse(
           {
@@ -7444,11 +9062,33 @@ export async function handlePaymentRoutes(
 
       const eventType = typeof payload.type === 'string' ? payload.type.trim() : '';
       const eventId =
-        typeof payload.id === 'string' && payload.id ? payload.id : `str_${await sha256Hex(rawText)}`;
+        typeof payload.id === 'string' && payload.id.trim()
+          ? payload.id.trim()
+          : `str_${await sha256Hex(rawText)}`;
 
       const begin = await beginWebhookProcessing(env, 'stripe', eventId, eventType, payload);
       if (begin.outcome === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true, eventId });
+      }
+      if (begin.outcome === 'payload_conflict') {
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'webhook_event_payload_conflict',
+          entityType: 'payment',
+          entityId: eventId,
+          changes: { provider: 'stripe', eventId, eventType },
+        });
+        return jsonResponse(
+          {
+            received: true,
+            conflict: true,
+            quarantined: true,
+            manualReviewRequired: true,
+            code: 'WEBHOOK_EVENT_PAYLOAD_CONFLICT',
+            eventId,
+          },
+          202,
+        );
       }
       if (begin.outcome === 'quarantined') {
         return jsonResponse(
@@ -7494,6 +9134,8 @@ export async function handlePaymentRoutes(
 
     // -------------------------------------------------------------------------
     // CASHFREE WEBHOOK (F13: Official x-webhook-timestamp replay verification <= 300s)
+    // Phase 9: Derive stable eventId from payload hash (excluding volatile retry header `ts`)
+    // so gateway retries with refreshed x-webhook-timestamp deduplicate cleanly.
     // -------------------------------------------------------------------------
     if (provider === 'cashfree') {
       const secret = env.CASHFREE_WEBHOOK_SECRET?.trim();
@@ -7519,11 +9161,35 @@ export async function handlePaymentRoutes(
       }
 
       const eventType = typeof payload.type === 'string' ? payload.type.trim() : '';
-      const eventId = `cf_${ts}_${await sha256Hex(rawText)}`;
+      const explicitCfId =
+        request.headers.get('x-idempotency-key')?.trim() ||
+        request.headers.get('x-webhook-event-id')?.trim() ||
+        '';
+      const eventId = explicitCfId || `cf_${await sha256Hex(rawText)}`;
 
       const begin = await beginWebhookProcessing(env, 'cashfree', eventId, eventType, payload);
       if (begin.outcome === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true, eventId });
+      }
+      if (begin.outcome === 'payload_conflict') {
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'webhook_event_payload_conflict',
+          entityType: 'payment',
+          entityId: eventId,
+          changes: { provider: 'cashfree', eventId, eventType },
+        });
+        return jsonResponse(
+          {
+            received: true,
+            conflict: true,
+            quarantined: true,
+            manualReviewRequired: true,
+            code: 'WEBHOOK_EVENT_PAYLOAD_CONFLICT',
+            eventId,
+          },
+          202,
+        );
       }
       if (begin.outcome === 'quarantined') {
         return jsonResponse(
@@ -7589,6 +9255,26 @@ export async function handlePaymentRoutes(
       const begin = await beginWebhookProcessing(env, 'paypal', eventId, eventType, payload);
       if (begin.outcome === 'duplicate') {
         return jsonResponse({ received: true, duplicate: true, eventId });
+      }
+      if (begin.outcome === 'payload_conflict') {
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'webhook_event_payload_conflict',
+          entityType: 'payment',
+          entityId: eventId,
+          changes: { provider: 'paypal', eventId, eventType },
+        });
+        return jsonResponse(
+          {
+            received: true,
+            conflict: true,
+            quarantined: true,
+            manualReviewRequired: true,
+            code: 'WEBHOOK_EVENT_PAYLOAD_CONFLICT',
+            eventId,
+          },
+          202,
+        );
       }
       if (begin.outcome === 'quarantined') {
         return jsonResponse(

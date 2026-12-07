@@ -508,6 +508,39 @@ function createSupabaseBackendMock(options: {
         { status: 200 },
       );
     }
+    if (url.includes('/rest/v1/rpc/apply_webhook_payment_transition_atomic')) {
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      const ord = orders.find((o) => o.orderNumber === body.p_order_number);
+      if (!ord) {
+        return new Response(JSON.stringify([{ ok: false, code: 'ORDER_NOT_FOUND', applied: false }]), {
+          status: 200,
+        });
+      }
+      if (body.p_action === 'captured') {
+        ord.paymentStatus = 'paid';
+        ord.status = 'confirmed_live';
+        if (ord.fulfillmentStatus === 'pending') ord.fulfillmentStatus = 'confirmed';
+        if (body.p_gateway_payment_id) ord.gatewayPaymentId = String(body.p_gateway_payment_id);
+      } else if (body.p_action === 'failed' && ord.paymentStatus === 'pending') {
+        ord.paymentStatus = 'failed';
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            ok: true,
+            code: 'APPLIED',
+            applied: true,
+            order_id: ord.id || `ord-uuid-${ord.orderNumber}`,
+            order_number: ord.orderNumber,
+            payment_status: ord.paymentStatus,
+            order_status: ord.status,
+            fulfillment_status: ord.fulfillmentStatus,
+            gateway_payment_id: ord.gatewayPaymentId,
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
     return new Response(JSON.stringify([]), { status: 200 });
   });
 }

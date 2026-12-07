@@ -754,3 +754,77 @@ export interface UnresolvedWebhookRecord {
   updatedAt: string;
   hasPayload: boolean;
 }
+
+export type HeldRefundResolutionAction = 'release' | 'confirm_processed';
+
+export type HeldRefundResolutionOutcome =
+  | 'resolved'
+  | 'already_resolved'
+  | 'conflict'
+  | 'failed';
+
+export interface HeldRefundResolutionAuditRecord {
+  id: string;
+  refundId: string;
+  orderNumber: string;
+  provider: string;
+  idempotencyKey: string | null;
+  action: HeldRefundResolutionAction;
+  outcome: 'resolved' | 'rejected';
+  outcomeCode: string;
+  actorUserId: string;
+  actorRole: 'admin' | 'super_admin';
+  priorStatus: string;
+  newStatus: string;
+  gatewayRefundId: string | null;
+  notes: string;
+  reconciliationRecordIds: string[];
+  createdAt: string;
+}
+
+export interface HeldRefundReservationRecord {
+  refundId: string;
+  orderNumber: string;
+  provider: string;
+  status: string;
+  heldForReview: boolean;
+  amountINR: number;
+  refundCurrency: string;
+  refundAmountSubunits: number;
+  gatewayRefundId: string | null;
+  conflictCode: string | null;
+  owningOrderNumber: string | null;
+  owningRefundId: string | null;
+  claimedGatewayRefundId: string | null;
+  errorMessage: string | null;
+  heldAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  resolution: {
+    action: string;
+    actor: string | null;
+    actorRole: string | null;
+    idempotencyKey: string | null;
+    notes: string | null;
+    at: string | null;
+  } | null;
+  auditHistory: HeldRefundResolutionAuditRecord[];
+}
+
+export interface ResolveHeldRefundReservationResponse {
+  ok: boolean;
+  outcome: HeldRefundResolutionOutcome;
+  code: string;
+  message: string;
+  idempotentReplay: boolean;
+  refundId: string;
+  orderNumber: string | null;
+  refundStatus: string | null;
+  action: HeldRefundResolutionAction | null;
+  gatewayRefundId: string | null;
+  cumulativeRefundedSubunits: number;
+  cumulativeRefundedINR: number;
+  orderPaymentStatus: string | null;
+  auditId: string | null;
+}
+

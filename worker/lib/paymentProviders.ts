@@ -519,6 +519,41 @@ export async function verifyPayPalWebhookSignature(params: {
     };
   }
 
+  // Phase 9: Enforce strict HTTPS PayPal cert URL host allowlist to prevent spoofed cert URLs / SSRF
+  let parsedCertUrl: URL;
+  try {
+    parsedCertUrl = new URL(certUrl);
+  } catch {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Invalid PayPal webhook certificate URL.',
+    };
+  }
+  const certHost = parsedCertUrl.hostname.toLowerCase();
+  if (
+    parsedCertUrl.protocol !== 'https:' ||
+    parsedCertUrl.username ||
+    parsedCertUrl.password ||
+    (certHost !== 'paypal.com' && !certHost.endsWith('.paypal.com'))
+  ) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'Untrusted PayPal webhook certificate URL host.',
+    };
+  }
+
+  // Phase 9: Enforce ISO-8601 transmission timestamp within 5-minute replay tolerance window
+  const transmissionMs = Date.parse(transmissionTime);
+  if (!Number.isFinite(transmissionMs) || Math.abs(Date.now() - transmissionMs) > 300_000) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'PayPal webhook timestamp is invalid or outside the allowed 5-minute replay window.',
+    };
+  }
+
   let webhookEvent: unknown;
   try {
     webhookEvent = JSON.parse(params.rawBody);
@@ -531,25 +566,34 @@ export async function verifyPayPalWebhookSignature(params: {
     return { ok: false, status: 502, error: auth.error };
   }
 
-  const verifyRes = await fetch(
-    `${getPayPalApiBase(params.env)}/v1/notifications/verify-webhook-signature`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${auth.token}`,
-        'Content-Type': 'application/json',
+  let verifyRes: Response;
+  try {
+    verifyRes = await fetch(
+      `${getPayPalApiBase(params.env)}/v1/notifications/verify-webhook-signature`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          auth_algo: authAlgo,
+          cert_url: certUrl,
+          transmission_id: transmissionId,
+          transmission_sig: transmissionSig,
+          transmission_time: transmissionTime,
+          webhook_id: webhookId,
+          webhook_event: webhookEvent,
+        }),
       },
-      body: JSON.stringify({
-        auth_algo: authAlgo,
-        cert_url: certUrl,
-        transmission_id: transmissionId,
-        transmission_sig: transmissionSig,
-        transmission_time: transmissionTime,
-        webhook_id: webhookId,
-        webhook_event: webhookEvent,
-      }),
-    },
-  );
+    );
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      error: 'PayPal webhook signature verification service unavailable.',
+    };
+  }
 
   if (!verifyRes.ok) {
     return {
@@ -559,7 +603,16 @@ export async function verifyPayPalWebhookSignature(params: {
     };
   }
 
-  const verifyData = (await verifyRes.json()) as { verification_status?: string };
+  let verifyData: { verification_status?: string };
+  try {
+    verifyData = (await verifyRes.json()) as { verification_status?: string };
+  } catch {
+    return {
+      ok: false,
+      status: 502,
+      error: 'Invalid response from PayPal webhook verification service.',
+    };
+  }
   if (verifyData.verification_status !== 'SUCCESS') {
     return {
       ok: false,
