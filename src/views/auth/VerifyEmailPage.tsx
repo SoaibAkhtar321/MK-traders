@@ -4,6 +4,10 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { AlertCircle, CheckCircle2, MailCheck } from 'lucide-react';
+import {
+  TurnstileWidget,
+  isTurnstileClientConfigured,
+} from '../../components/TurnstileWidget';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { authService } from '../../services/authService';
@@ -23,6 +27,8 @@ export function VerifyEmailPage() {
   const [statusMessage, setStatusMessage] = useState('');
   const [error, setError] = useState('');
   const [integrationNotice, setIntegrationNotice] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   const handleResend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -36,9 +42,15 @@ export function VerifyEmailPage() {
       return;
     }
 
+    if (isTurnstileClientConfigured() && !turnstileToken) {
+      setError('Please complete the human verification challenge before continuing.');
+      return;
+    }
+
     setResending(true);
-    const result = await authService.resendVerificationEmail(trimmed);
+    const result = await authService.resendVerificationEmail(trimmed, turnstileToken);
     setResending(false);
+    setTurnstileResetKey((k) => k + 1);
 
     if (!result.ok) {
       if (result.integrationPending) {
@@ -50,7 +62,9 @@ export function VerifyEmailPage() {
       }
       return;
     }
-    setStatusMessage('Verification email sent. Please check your inbox and spam folder.');
+    setStatusMessage(
+      'If an unverified account exists for this email, a fresh verification link has been sent. Please check your inbox and spam folder.',
+    );
   };
 
   return (
@@ -109,6 +123,11 @@ export function VerifyEmailPage() {
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
               className="w-full h-10 px-3 rounded-lg border border-[#D4CBB8] text-sm text-[#141914] focus:outline-none focus:border-[#173F32]"
+            />
+            <TurnstileWidget
+              action="resend_verification"
+              resetKey={turnstileResetKey}
+              onToken={setTurnstileToken}
             />
             <button
               type="submit"

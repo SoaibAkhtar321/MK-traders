@@ -278,6 +278,10 @@ export interface WorkerRuntimeState {
   processedWebhookIds: Set<string>;
   webhookEvents: Map<string, WebhookProcessingRecord>;
   pendingPayments: Map<string, PendingPaymentSession>;
+  paymentCreateIdempotency: Map<
+    string,
+    { requestHash: string; responseBody: Record<string, unknown>; createdAt: number }
+  >;
   idempotentOrders: Map<string, IdempotentOrderRecord>;
   customerProfiles: Map<string, Record<string, unknown>>;
   customerAddresses: Map<string, Record<string, unknown>[]>;
@@ -323,6 +327,10 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     processedWebhookIds: new Set<string>(),
     webhookEvents: new Map<string, WebhookProcessingRecord>(),
     pendingPayments: new Map<string, PendingPaymentSession>(),
+    paymentCreateIdempotency: new Map<
+      string,
+      { requestHash: string; responseBody: Record<string, unknown>; createdAt: number }
+    >(),
     idempotentOrders: new Map<string, IdempotentOrderRecord>(),
     customerProfiles: new Map<string, Record<string, unknown>>(),
     customerAddresses: new Map<string, Record<string, unknown>[]>(),

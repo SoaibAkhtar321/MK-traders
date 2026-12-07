@@ -69,7 +69,11 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { ASSETS } from '../data/categories';
 import { extractR2ObjectKey } from '../lib/mediaUrl';
-import { authService, type TotpFactorSummary } from '../services/authService';
+import {
+  authService,
+  type TotpEnrollmentData,
+  type TotpFactorSummary,
+} from '../services/authService';
 import { disablePushOnCurrentDevice } from '../services/pushNotifications';
 import {
   type AdminActorSummary,
@@ -393,6 +397,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   const [mfaFactors, setMfaFactors] = useState<TotpFactorSummary[]>([]);
   const [selectedMfaFactorId, setSelectedMfaFactorId] = useState('');
   const [mfaCodeInput, setMfaCodeInput] = useState('');
+  const [mfaEnrollment, setMfaEnrollment] = useState<TotpEnrollmentData | null>(null);
+  const [mfaEnrollBusy, setMfaEnrollBusy] = useState(false);
+  const [mfaCopiedSecret, setMfaCopiedSecret] = useState(false);
   const [adminEmailInput, setAdminEmailInput] = useState('');
   const [adminPasswordInput, setAdminPasswordInput] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
@@ -563,6 +570,22 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     loadTotpFactorsForChallenge,
   ]);
 
+  // Keep adminToken synchronized when Supabase silently refreshes the session JWT (~every 55-60 mins)
+  useEffect(() => {
+    if (!adminToken || !supabaseAccessToken || supabaseAccessToken === adminToken) return;
+    let active = true;
+    verifyAdminSession(supabaseAccessToken).then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setAdminToken(supabaseAccessToken);
+        setAdminActor(res.actor);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [adminToken, supabaseAccessToken]);
+
   const syncServerDashboardData = useCallback(
     async (token: string) => {
       setSyncingData(true);
@@ -668,13 +691,27 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     showToast(`Signed in as ${verified.actor.role === 'super_admin' ? 'Super Admin' : 'Admin'}.`);
   };
 
+  const handleStartMfaEnrollment = async () => {
+    setAuthError(null);
+    setMfaEnrollBusy(true);
+    const res = await authService.enrollTotpFactor('MK Traders Admin');
+    setMfaEnrollBusy(false);
+    if (!res.ok || !res.data) {
+      setAuthError(res.error || 'Could not start authenticator app setup.');
+      return;
+    }
+    setMfaEnrollment(res.data);
+    setMfaCodeInput('');
+  };
+
   const handleVerifyMfaSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     const code = mfaCodeInput.replace(/\s+/g, '');
-    if (!selectedMfaFactorId) {
+    const targetFactorId = mfaEnrollment ? mfaEnrollment.factorId : selectedMfaFactorId;
+    if (!targetFactorId) {
       setAuthError(
-        'No verified TOTP authenticator is enrolled on this account. Enroll a TOTP factor in Supabase Auth to satisfy AAL2.',
+        'Click "Set Up Authenticator App" below to enroll a TOTP factor on this administrator account.',
       );
       return;
     }
@@ -684,7 +721,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     }
 
     setAuthSubmitting(true);
-    const mfaRes = await authService.verifyTotpCode(selectedMfaFactorId, code);
+    const mfaRes = mfaEnrollment
+      ? await authService.verifyTotpEnrollment(targetFactorId, code)
+      : await authService.verifyTotpCode(targetFactorId, code);
     if (!mfaRes.ok || !mfaRes.data) {
       setAuthSubmitting(false);
       setAuthError(mfaRes.error || 'Invalid authenticator code.');
@@ -699,12 +738,17 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     }
 
     setMfaChallengeActive(false);
+    setMfaEnrollment(null);
     setMfaCodeInput('');
     setUnauthorizedCustomerEmail(null);
     setAdminToken(mfaRes.data.accessToken);
     setAdminActor(verified.actor);
     if (section === 'login') router.push('/admin/dashboard');
-    showToast('MFA verified. Signed in to Admin Panel.');
+    showToast(
+      mfaEnrollment
+        ? 'Authenticator enrolled & verified. Signed in to Admin Panel.'
+        : 'MFA verified. Signed in to Admin Panel.',
+    );
   };
 
   const handleSignOut = async () => {
@@ -1589,42 +1633,108 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                   </div>
                 )}
 
-                {mfaFactors.length === 0 ? (
-                  <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 leading-relaxed">
-                    Production admin access enforces AAL2 multi-factor authentication. Enroll a TOTP
-                    authenticator factor on your Supabase administrator account and sign in again.
+                {mfaFactors.length === 0 && !mfaEnrollment ? (
+                  <div className="space-y-3">
+                    <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 leading-relaxed">
+                      Production admin access requires two-factor authentication (AAL2). Set up an
+                      authenticator app (Google Authenticator, 1Password, or Authy) below to
+                      activate your administrator session.
+                    </div>
+                    <button
+                      type="button"
+                      disabled={mfaEnrollBusy}
+                      onClick={handleStartMfaEnrollment}
+                      className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      {mfaEnrollBusy
+                        ? 'Preparing Authenticator QR Code...'
+                        : 'Set Up Authenticator App (TOTP)'}
+                    </button>
                   </div>
                 ) : (
-                  <div>
-                    <label
-                      htmlFor="admin-mfa-code"
-                      className="block text-xs font-bold text-[#141914] mb-1.5"
-                    >
-                      6-Digit Authenticator Code
-                    </label>
-                    <input
-                      id="admin-mfa-code"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      maxLength={6}
-                      disabled={authSubmitting}
-                      value={mfaCodeInput}
-                      onChange={(e) => setMfaCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="123456"
-                      className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm tracking-[0.25em] font-mono text-[#141914] focus:bg-white focus:border-[#173F32] focus:outline-none"
-                    />
+                  <div className="space-y-3.5">
+                    {mfaEnrollment && (
+                      <div className="p-4 rounded-xl bg-[#F8F6F1] border border-[#DED6C6] space-y-3">
+                        <p className="text-xs font-bold text-[#141914]">
+                          1. Scan this QR code in your authenticator app
+                        </p>
+                        <div className="flex justify-center bg-white p-3 rounded-lg border border-[#DED6C6]">
+                          <img
+                            src={mfaEnrollment.qrCode}
+                            alt="TOTP Authenticator QR Code"
+                            className="w-44 h-44 object-contain"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-[11px] font-semibold text-[#4A5248]">
+                            Or enter this manual setup key:
+                          </p>
+                          <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white border border-[#DED6C6]">
+                            <code className="text-[11px] font-mono text-[#141914] break-all">
+                              {mfaEnrollment.secret}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(mfaEnrollment.secret);
+                                  setMfaCopiedSecret(true);
+                                  setTimeout(() => setMfaCopiedSecret(false), 2000);
+                                } catch {
+                                  // ignore clipboard failure
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#173F32]/30 text-[11px] font-semibold text-[#173F32] hover:bg-[#E7F0EA] shrink-0 cursor-pointer"
+                            >
+                              {mfaCopiedSecret ? (
+                                <Check className="w-3 h-3" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              <span>{mfaCopiedSecret ? 'Copied' : 'Copy'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <label
+                        htmlFor="admin-mfa-code"
+                        className="block text-xs font-bold text-[#141914] mb-1.5"
+                      >
+                        {mfaEnrollment
+                          ? '2. Enter the 6-Digit Code to Confirm Enrollment'
+                          : '6-Digit Authenticator Code'}
+                      </label>
+                      <input
+                        id="admin-mfa-code"
+                        type="text"
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        maxLength={6}
+                        disabled={authSubmitting}
+                        value={mfaCodeInput}
+                        onChange={(e) => setMfaCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="123456"
+                        className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm tracking-[0.25em] font-mono text-[#141914] focus:bg-white focus:border-[#173F32] focus:outline-none"
+                      />
+                    </div>
                   </div>
                 )}
 
                 <div className="flex flex-col gap-2">
-                  {mfaFactors.length > 0 && (
+                  {(mfaFactors.length > 0 || mfaEnrollment) && (
                     <button
                       type="submit"
                       disabled={authSubmitting}
                       className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-60"
                     >
-                      {authSubmitting ? 'Verifying Code...' : 'Verify & Open Admin Panel'}
+                      {authSubmitting
+                        ? 'Verifying Code...'
+                        : mfaEnrollment
+                        ? 'Confirm Authenticator & Open Admin Panel'
+                        : 'Verify & Open Admin Panel'}
                     </button>
                   )}
                   <button
@@ -1632,6 +1742,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                     onClick={async () => {
                       await signOutSupabase();
                       setMfaChallengeActive(false);
+                      setMfaEnrollment(null);
                       setMfaCodeInput('');
                       setAuthError(null);
                     }}

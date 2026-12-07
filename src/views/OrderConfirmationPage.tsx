@@ -12,6 +12,7 @@ import {
   MessageCircle,
   Phone,
   Printer,
+  RefreshCw,
   ShieldCheck,
   UserPlus,
 } from 'lucide-react';
@@ -29,8 +30,11 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { consumeOrderConfirmationHandoff, storeTrackingHandoff } from '../lib/handoff';
 import { formatLockedOrderTotal } from '../config/currency';
-import { uploadBankTransferProof } from '../services/paymentGateway';
-import type { DemoOrderRecord } from '../types/store';
+import {
+  fetchOrderStatusFromServer,
+  uploadBankTransferProof,
+} from '../services/paymentGateway';
+import type { DemoOrderRecord, FulfillmentStatus, PaymentStatus } from '../types/store';
 
 function formatStatusLabel(value?: string): string {
   if (!value) return 'Pending';
@@ -42,13 +46,21 @@ function formatStatusLabel(value?: string): string {
 export function OrderConfirmationPage() {
   const router = useRouter();
   const [handoffOrder, setHandoffOrder] = useState<DemoOrderRecord | null>(null);
-  const { lastOrder, businessSettings } = useStore();
+  const { lastOrder, businessSettings, updateOrderFulfillment } = useStore();
   const { isAuthenticated, accessToken } = useAuth();
   const [copiedField, setCopiedField] = useState<'order' | 'token' | null>(null);
   const [proofFile, setProofFile] = useState<File | null>(null);
   const [proofWireRef, setProofWireRef] = useState('');
   const [proofUploading, setProofUploading] = useState(false);
   const [proofFeedback, setProofFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [refreshingStatus, setRefreshingStatus] = useState(false);
+  const [statusSyncNote, setStatusSyncNote] = useState<string | null>(null);
+  const [liveStatusPatch, setLiveStatusPatch] = useState<{
+    paymentStatus?: PaymentStatus;
+    fulfillmentStatus?: FulfillmentStatus;
+    courierName?: string | null;
+    trackingNumber?: string | null;
+  } | null>(null);
 
   useEffect(() => {
     const received = consumeOrderConfirmationHandoff();
@@ -57,7 +69,16 @@ export function OrderConfirmationPage() {
     }
   }, []);
 
-  const order = handoffOrder || lastOrder;
+  const baseOrder = handoffOrder || lastOrder;
+  const order: DemoOrderRecord | null = baseOrder
+    ? {
+        ...baseOrder,
+        paymentStatus: liveStatusPatch?.paymentStatus ?? baseOrder.paymentStatus,
+        fulfillmentStatus: liveStatusPatch?.fulfillmentStatus ?? baseOrder.fulfillmentStatus,
+        courierName: liveStatusPatch?.courierName ?? baseOrder.courierName,
+        trackingNumber: liveStatusPatch?.trackingNumber ?? baseOrder.trackingNumber,
+      }
+    : null;
 
   if (!order) {
     return (
@@ -155,42 +176,92 @@ export function OrderConfirmationPage() {
             </div>
 
             {/* Separate Payment Status & Order Fulfilment Status Badges */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="p-3.5 rounded-xl bg-[#FAF8F3] border border-[#E5DEC9] flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5B6158]">
-                    Payment Status
-                  </p>
-                  <p className="text-sm font-bold text-[#141914] mt-0.5">
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-3.5 rounded-xl bg-[#FAF8F3] border border-[#E5DEC9] flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5B6158]">
+                      Payment Status
+                    </p>
+                    <p className="text-sm font-bold text-[#141914] mt-0.5">
+                      {paymentStatusLabel}
+                    </p>
+                    <p className="text-[11px] text-[#4A5248] mt-0.5">{order.paymentLabel}</p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded text-xs font-bold shrink-0 ${
+                      order.paymentStatus === 'paid'
+                        ? 'bg-[#EFF7F1] text-[#173F32] border border-[#C6E2CE]'
+                        : 'bg-[#FAF4E8] text-[#7A591C] border border-[#E6D4AA]'
+                    }`}
+                  >
                     {paymentStatusLabel}
-                  </p>
-                  <p className="text-[11px] text-[#4A5248] mt-0.5">{order.paymentLabel}</p>
+                  </span>
                 </div>
-                <span
-                  className={`px-2.5 py-1 rounded text-xs font-bold shrink-0 ${
-                    order.paymentStatus === 'paid'
-                      ? 'bg-[#EFF7F1] text-[#173F32] border border-[#C6E2CE]'
-                      : 'bg-[#FAF4E8] text-[#7A591C] border border-[#E6D4AA]'
-                  }`}
-                >
-                  {paymentStatusLabel}
-                </span>
+
+                <div className="p-3.5 rounded-xl bg-[#FAF8F3] border border-[#E5DEC9] flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5B6158]">
+                      Order Fulfilment Status
+                    </p>
+                    <p className="text-sm font-bold text-[#141914] mt-0.5">
+                      {fulfillmentStatusLabel}
+                    </p>
+                    <p className="text-[11px] text-[#4A5248] mt-0.5">{order.shippingLabel}</p>
+                  </div>
+                  <span className="px-2.5 py-1 rounded text-xs font-bold bg-[#EFF7F1] text-[#173F32] border border-[#C6E2CE] shrink-0">
+                    {fulfillmentStatusLabel}
+                  </span>
+                </div>
               </div>
 
-              <div className="p-3.5 rounded-xl bg-[#FAF8F3] border border-[#E5DEC9] flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5B6158]">
-                    Order Fulfilment Status
-                  </p>
-                  <p className="text-sm font-bold text-[#141914] mt-0.5">
-                    {fulfillmentStatusLabel}
-                  </p>
-                  <p className="text-[11px] text-[#4A5248] mt-0.5">{order.shippingLabel}</p>
+              {(order.guestAccessToken || accessToken) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 print:hidden">
+                  <span className="text-[11px] text-[#4A5248]">
+                    {statusSyncNote ||
+                      (order.paymentStatus === 'pending'
+                        ? 'Waiting on bank transfer or gateway confirmation? Check live status from server.'
+                        : 'Status synced with MK Traders server.')}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={refreshingStatus}
+                    onClick={async () => {
+                      setRefreshingStatus(true);
+                      setStatusSyncNote(null);
+                      const fresh = await fetchOrderStatusFromServer(
+                        order.orderNumber,
+                        order.guestAccessToken || undefined,
+                        accessToken || undefined,
+                      );
+                      setRefreshingStatus(false);
+                      if (!fresh) {
+                        setStatusSyncNote('Could not refresh order status right now. Please try again shortly.');
+                        return;
+                      }
+                      setLiveStatusPatch({
+                        paymentStatus: fresh.paymentStatus,
+                        fulfillmentStatus: fresh.fulfillmentStatus,
+                        courierName: fresh.courierName,
+                        trackingNumber: fresh.trackingNumber,
+                      });
+                      updateOrderFulfillment(order.orderNumber, {
+                        paymentStatus: fresh.paymentStatus,
+                        fulfillmentStatus: fresh.fulfillmentStatus,
+                        courierName: fresh.courierName || undefined,
+                        trackingNumber: fresh.trackingNumber || undefined,
+                      });
+                      setStatusSyncNote(
+                        `Latest server status checked at ${new Date().toLocaleTimeString('en-IN')}.`,
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#CFC6B4] bg-white text-[11px] font-semibold text-[#173F32] hover:border-[#173F32] disabled:opacity-60 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshingStatus ? 'animate-spin' : ''}`} />
+                    <span>{refreshingStatus ? 'Checking...' : 'Refresh Status'}</span>
+                  </button>
                 </div>
-                <span className="px-2.5 py-1 rounded text-xs font-bold bg-[#EFF7F1] text-[#173F32] border border-[#C6E2CE] shrink-0">
-                  {fulfillmentStatusLabel}
-                </span>
-              </div>
+              )}
             </div>
 
             {/* Protected Guest Order Tracking Box — NEVER puts access token in any URL */}

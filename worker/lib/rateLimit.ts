@@ -71,6 +71,16 @@ export function getClientIp(request: Request): string {
   return 'unknown';
 }
 
+function pruneDevBuckets(now: number): void {
+  if (devBuckets.size <= 2000) return;
+  for (const [k, b] of devBuckets.entries()) {
+    const expiredLock = !b.lockedUntilMs || b.lockedUntilMs <= now;
+    if (expiredLock && now - b.windowStartMs > 3600_000) {
+      devBuckets.delete(k);
+    }
+  }
+}
+
 function checkLocalBucket(
   key: string,
   limit: number,
@@ -79,6 +89,7 @@ function checkLocalBucket(
   lockoutSeconds = 900,
 ): RateLimitDecision {
   const now = Date.now();
+  pruneDevBuckets(now);
   const existing = devBuckets.get(key);
 
   if (existing?.lockedUntilMs && existing.lockedUntilMs > now) {
@@ -247,6 +258,11 @@ export async function checkLockoutStatus(
       }
       return { locked: false, retryAfterSeconds: 0 };
     }
+    if (isProductionEnv(env)) {
+      return { locked: true, retryAfterSeconds: 30 };
+    }
+  } else if (isProductionEnv(env)) {
+    return { locked: true, retryAfterSeconds: 30 };
   }
 
   const local = devBuckets.get(hashedKey);

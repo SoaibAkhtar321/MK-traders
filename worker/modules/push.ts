@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomHex } from '../lib/crypto';
 import { isProductionEnv } from '../lib/env';
-import { jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+import { jsonError, jsonResponse, parseJsonBody, safeDecodeURIComponent } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
   inspectSupabaseError,
@@ -2208,9 +2208,10 @@ export async function handlePushRoutes(
     const auth = await requireCustomer(request, env);
     if (!auth.authorized) return auth.response;
 
-    const subId = decodeURIComponent(
+    const decodedSubId = safeDecodeURIComponent(
       pathname.slice('/api/customer/push/subscriptions/'.length),
-    ).trim();
+    );
+    const subId = decodedSubId ? decodedSubId.trim() : '';
     if (!subId) {
       return jsonError('Subscription ID is required.', 400, 'MISSING_SUBSCRIPTION_ID');
     }
@@ -2392,9 +2393,10 @@ export async function handlePushRoutes(
     const guard = await requireAdmin(request, env, 'dashboard:read');
     if (!guard.authorized) return guard.response;
 
-    const subId = decodeURIComponent(
+    const decodedSubId = safeDecodeURIComponent(
       pathname.slice('/api/admin/push/subscriptions/'.length),
-    ).trim();
+    );
+    const subId = decodedSubId ? decodedSubId.trim() : '';
     if (!subId) {
       return jsonError('Subscription ID is required.', 400, 'MISSING_SUBSCRIPTION_ID');
     }

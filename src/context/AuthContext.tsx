@@ -325,8 +325,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     authTransitionSeqRef.current += 1;
     hasConfirmedAuthenticatedUserRef.current = false;
 
+    const token = session?.access_token || null;
+    const wasAdmin = activeRoleRef.current === 'admin' || activeRoleRef.current === 'super_admin';
+
     await enqueuePushSync(async () => {
-      const token = session?.access_token || null;
       const currentSub = await getCurrentBrowserPushSubscription().catch(() => null);
       const currentEndpoint = currentSub?.endpoint || null;
 
@@ -356,7 +358,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       clearStoredPushOwnerUserId();
     });
 
-    await authService.logout();
+    await authService.logout({ revokeAdminToken: wasAdmin ? token : null });
     activeUserIdRef.current = null;
     activeRoleRef.current = 'guest';
     setSession(null);

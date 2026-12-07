@@ -14,6 +14,7 @@ import {
   parseContentRangeTotal,
   parseJsonBody,
   parsePaginationParams,
+  safeDecodeURIComponent,
   sanitizeSlug,
 } from '../lib/http';
 import {
@@ -698,11 +699,18 @@ export async function handleProductRoutes(
       }
 
       if (isSupabaseConfigured(env)) {
-        await supabaseAdminFetch(env, `products?id=eq.${encodeURIComponent(id)}`, {
+        const patchRes = await supabaseAdminFetch(env, `products?id=eq.${encodeURIComponent(id)}`, {
           method: 'PATCH',
           headers: { Prefer: 'return=minimal' },
           body: JSON.stringify({ status, updated_at: now }),
         });
+        if (!patchRes || !patchRes.ok) {
+          return jsonError(
+            `Failed to update product status for ${id}.`,
+            502,
+            'PRODUCT_PERSIST_FAILED',
+          );
+        }
       }
     }
 
@@ -1040,9 +1048,10 @@ export async function handleProductRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const sourceId = decodeURIComponent(
+    const decodedSourceId = safeDecodeURIComponent(
       pathname.slice('/api/admin/products/'.length, -'/duplicate'.length),
-    ).trim();
+    );
+    const sourceId = decodedSourceId ? decodedSourceId.trim() : '';
     if (!sourceId) {
       return jsonError('Product ID is required.', 400, 'MISSING_PRODUCT_ID');
     }
@@ -1091,19 +1100,22 @@ export async function handleProductRoutes(
       updatedAt: new Date().toISOString(),
     };
 
-    runtimeState.products.unshift(clone);
     if (isSupabaseConfigured(env)) {
       const upsertRes = await supabaseAdminFetch(env, 'products?on_conflict=id', {
         method: 'POST',
         headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
         body: JSON.stringify(buildSupabaseProductColumns(clone)),
       });
-      if (upsertRes && upsertRes.ok && clonedImages.length > 0) {
+      if (!upsertRes || !upsertRes.ok) {
+        return jsonError('Failed to duplicate product in database.', 502, 'PRODUCT_PERSIST_FAILED');
+      }
+      if (clonedImages.length > 0) {
         await syncProductImages(env, newId, clonedImages);
       }
     } else if (clonedImages.length > 0) {
       runtimeState.productImages.set(newId, clonedImages);
     }
+    runtimeState.products.unshift(clone);
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
@@ -1119,7 +1131,8 @@ export async function handleProductRoutes(
 
   // 7. Admin Update / Delete Product by ID (`products:write`)
   if (pathname.startsWith('/api/admin/products/')) {
-    const productId = decodeURIComponent(pathname.slice('/api/admin/products/'.length)).trim();
+    const decodedProductId = safeDecodeURIComponent(pathname.slice('/api/admin/products/'.length));
+    const productId = decodedProductId ? decodedProductId.trim() : '';
     if (!productId) {
       return jsonError('Product ID is required.', 400, 'MISSING_PRODUCT_ID');
     }
@@ -1285,11 +1298,17 @@ export async function handleProductRoutes(
         }
       }
 
+      if (isSupabaseConfigured(env)) {
+        const delRes = await supabaseAdminFetch(env, `products?id=eq.${encodeURIComponent(productId)}`, {
+          method: 'DELETE',
+        });
+        if (!delRes || !delRes.ok) {
+          return jsonError('Failed to delete product from database.', 502, 'PRODUCT_DELETE_FAILED');
+        }
+      }
+
       runtimeState.products = runtimeState.products.filter((p) => String(p.id) !== productId);
       runtimeState.productImages.delete(productId);
-      await supabaseAdminFetch(env, `products?id=eq.${encodeURIComponent(productId)}`, {
-        method: 'DELETE',
-      });
 
       if (existingR2Keys.size > 0) {
         await deleteR2ObjectsIfOrphaned(

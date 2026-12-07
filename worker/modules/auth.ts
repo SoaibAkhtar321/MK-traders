@@ -408,11 +408,15 @@ export async function handleAuthRoutes(
       return jsonError('Please enter a valid admin email and password.', 400, 'INVALID_CREDENTIALS');
     }
 
-    // Check progressive failure lockout BEFORE calling Supabase Auth
+    // Check progressive failure lockouts BEFORE calling Supabase Auth (both IP+email and email-wide)
     const ip = getClientIp(request);
-    const activeLockout = await checkLockoutStatus(env, `admin_login_fail:${ip}:${email}`);
-    if (activeLockout.locked) {
-      return buildRateLimitedResponse(activeLockout.retryAfterSeconds, true);
+    const [ipEmailLockout, accountLockout] = await Promise.all([
+      checkLockoutStatus(env, `admin_login_fail:${ip}:${email}`),
+      checkLockoutStatus(env, `admin_login_fail:email:${email}`),
+    ]);
+    if (ipEmailLockout.locked || accountLockout.locked) {
+      const retry = Math.max(ipEmailLockout.retryAfterSeconds, accountLockout.retryAfterSeconds);
+      return buildRateLimitedResponse(retry, true);
     }
 
     const supaCfg = getSupabaseAuthConfig(env);
@@ -435,24 +439,26 @@ export async function handleAuthRoutes(
       });
 
       if (!authRes.ok) {
-        // Record failed attempt with progressive 5-failure -> 15-minute lockout
-        const failDecision = await consumeRateLimitKey(
-          env,
-          `admin_login_fail:${ip}:${email}`,
-          4,
-          900,
-          5,
-          900,
+        // Record failed attempt with progressive 5-failure per IP+email and 10-failure account-wide 15-minute lockout
+        const [failDecision, accountFailDecision] = await Promise.all([
+          consumeRateLimitKey(env, `admin_login_fail:${ip}:${email}`, 4, 900, 5, 900),
+          consumeRateLimitKey(env, `admin_login_fail:email:${email}`, 9, 900, 10, 900),
+        ]);
+        const isBlocked = !failDecision.allowed || !accountFailDecision.allowed;
+        const isLocked = failDecision.locked || accountFailDecision.locked;
+        const retryAfter = Math.max(
+          failDecision.retryAfterSeconds,
+          accountFailDecision.retryAfterSeconds,
         );
         await recordAuditLog(env, {
           actorRole: 'system',
           action: 'admin_login_failed',
           entityType: 'auth',
           entityId: email,
-          changes: { locked: failDecision.locked, attempts: failDecision.count },
+          changes: { locked: isLocked, attempts: failDecision.count },
         });
-        if (!failDecision.allowed) {
-          return buildRateLimitedResponse(failDecision.retryAfterSeconds, failDecision.locked);
+        if (isBlocked) {
+          return buildRateLimitedResponse(retryAfter, isLocked);
         }
         return jsonError('Invalid administrator email or password.', 401, 'INVALID_CREDENTIALS');
       }
@@ -472,13 +478,15 @@ export async function handleAuthRoutes(
 
       const role = await resolveUserRoleFromDatabase(env, userId);
       if (role !== 'admin' && role !== 'super_admin') {
-        const failDecision = await consumeRateLimitKey(
-          env,
-          `admin_login_fail:${ip}:${email}`,
-          4,
-          900,
-          5,
-          900,
+        const [failDecision, accountFailDecision] = await Promise.all([
+          consumeRateLimitKey(env, `admin_login_fail:${ip}:${email}`, 4, 900, 5, 900),
+          consumeRateLimitKey(env, `admin_login_fail:email:${email}`, 9, 900, 10, 900),
+        ]);
+        const isBlocked = !failDecision.allowed || !accountFailDecision.allowed;
+        const isLocked = failDecision.locked || accountFailDecision.locked;
+        const retryAfter = Math.max(
+          failDecision.retryAfterSeconds,
+          accountFailDecision.retryAfterSeconds,
         );
         await recordAuditLog(env, {
           actorUserId: userId,
@@ -488,8 +496,8 @@ export async function handleAuthRoutes(
           entityId: userId,
           changes: { role },
         });
-        if (!failDecision.allowed) {
-          return buildRateLimitedResponse(failDecision.retryAfterSeconds, failDecision.locked);
+        if (isBlocked) {
+          return buildRateLimitedResponse(retryAfter, isLocked);
         }
         return jsonError(
           'Your account does not have administrator access. Contact a super administrator.',
@@ -552,6 +560,16 @@ export async function handleAuthRoutes(
       return jsonError('Please enter a valid email address and password.', 400, 'INVALID_CREDENTIALS');
     }
 
+    const ip = getClientIp(request);
+    const [ipEmailLockout, accountLockout] = await Promise.all([
+      checkLockoutStatus(env, `customer_login_fail:${ip}:${email}`),
+      checkLockoutStatus(env, `customer_login_fail:email:${email}`),
+    ]);
+    if (ipEmailLockout.locked || accountLockout.locked) {
+      const retry = Math.max(ipEmailLockout.retryAfterSeconds, accountLockout.retryAfterSeconds);
+      return buildRateLimitedResponse(retry, true);
+    }
+
     const supaCfg = getSupabaseAuthConfig(env);
     if (!supaCfg) {
       return jsonError('Customer login is temporarily unavailable.', 503, 'AUTH_CONFIG_PENDING');
@@ -578,6 +596,17 @@ export async function handleAuthRoutes(
             403,
             'EMAIL_NOT_CONFIRMED',
           );
+        }
+        const [failDecision, accountFailDecision] = await Promise.all([
+          consumeRateLimitKey(env, `customer_login_fail:${ip}:${email}`, 5, 900, 6, 900),
+          consumeRateLimitKey(env, `customer_login_fail:email:${email}`, 11, 900, 12, 900),
+        ]);
+        if (!failDecision.allowed || !accountFailDecision.allowed) {
+          const retry = Math.max(
+            failDecision.retryAfterSeconds,
+            accountFailDecision.retryAfterSeconds,
+          );
+          return buildRateLimitedResponse(retry, failDecision.locked || accountFailDecision.locked);
         }
         return jsonError('Incorrect email address or password.', 401, 'INVALID_CREDENTIALS');
       }
@@ -779,6 +808,80 @@ export async function handleAuthRoutes(
     }
   }
 
+  // 5b. Rate-limited + Turnstile-verified Resend Email Verification Proxy
+  if (pathname === '/api/auth/resend-verification' && request.method === 'POST') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const parsed = await parseJsonBody<{
+      email?: unknown;
+      emailRedirectTo?: unknown;
+      turnstileToken?: unknown;
+    }>(request, 16_384);
+    if (!parsed.ok) return parsed.response;
+
+    const email = typeof parsed.data.email === 'string' ? parsed.data.email.trim().toLowerCase() : '';
+
+    const limited = await enforceRateLimit(request, env, {
+      scope: 'resend_verification',
+      limit: 5,
+      windowSeconds: 900,
+      identifier: email || null,
+      identifierLimit: 3,
+    });
+    if (limited) return limited;
+
+    const turnstile = await verifyTurnstileToken(request, env, parsed.data.turnstileToken);
+    if (!turnstile.ok) return turnstile.response;
+
+    if (!isValidEmail(email)) {
+      return jsonError('Please enter a valid email address.', 400, 'INVALID_EMAIL');
+    }
+
+    const supaCfg = getSupabaseAuthConfig(env);
+    if (!supaCfg) {
+      return jsonError(
+        'Email verification service is temporarily unavailable.',
+        503,
+        'AUTH_CONFIG_PENDING',
+      );
+    }
+
+    const hasExplicitRedirect =
+      typeof parsed.data.emailRedirectTo === 'string' && parsed.data.emailRedirectTo.trim().length > 0;
+    const redirectTo = resolveSafeRedirectUrl(env, parsed.data.emailRedirectTo);
+    if (hasExplicitRedirect && !redirectTo) {
+      return jsonError('The requested redirect URL is not allowed.', 400, 'INVALID_REDIRECT_URL');
+    }
+
+    const resendUrl = redirectTo
+      ? `${supaCfg.url}/auth/v1/resend?redirect_to=${encodeURIComponent(redirectTo)}`
+      : `${supaCfg.url}/auth/v1/resend`;
+
+    try {
+      await fetch(resendUrl, {
+        method: 'POST',
+        headers: {
+          apikey: supaCfg.anonKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          type: 'signup',
+          email,
+          ...(redirectTo ? { options: { emailRedirectTo: redirectTo } } : {}),
+        }),
+      });
+
+      // Always return a generic response to prevent account enumeration
+      return jsonResponse({
+        ok: true,
+        message: 'If an unverified account exists for this email, a verification link has been sent.',
+      });
+    } catch {
+      return jsonError('Verification email service temporarily unavailable.', 502, 'AUTH_UNAVAILABLE');
+    }
+  }
+
   // 6. Admin Session Logout (persisted revocation in public.revoked_admin_sessions)
   if (pathname === '/api/admin/auth/logout' && request.method === 'POST') {
     const guard = await requireAdmin(request, env, undefined, { allowAal1ForLogout: true });
@@ -790,7 +893,14 @@ export async function handleAuthRoutes(
         : Date.now() + 1000 * 60 * 60 * 24,
     ).toISOString();
 
-    await revokeAdminSession(env, guard.actor.tokenKey, guard.actor.id, expiresAtIso);
+    const revoked = await revokeAdminSession(env, guard.actor.tokenKey, guard.actor.id, expiresAtIso);
+    if (!revoked && isProductionEnv(env)) {
+      return jsonError(
+        'Could not confirm session revocation. Please try signing out again.',
+        503,
+        'LOGOUT_REVOCATION_FAILED',
+      );
+    }
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,

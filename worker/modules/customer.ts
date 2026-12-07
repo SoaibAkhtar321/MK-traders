@@ -1,6 +1,6 @@
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
 import { assertProductionPersistence } from '../lib/env';
-import { jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+import { jsonError, jsonResponse, parseJsonBody, safeDecodeURIComponent } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
   getPersistedCustomerCart,
@@ -294,10 +294,8 @@ export async function handleCustomerRoutes(
       updatedAt,
     };
 
-    runtimeState.customerProfiles.set(user.id, updatedProfile);
-
     if (isSupabaseConfigured(env)) {
-      await supabaseAdminFetch(env, 'profiles', {
+      const profileRes = await supabaseAdminFetch(env, 'profiles', {
         method: 'POST',
         headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
         body: JSON.stringify({
@@ -310,8 +308,12 @@ export async function handleCustomerRoutes(
           updated_at: updatedAt,
         }),
       });
+      if (!profileRes || !profileRes.ok) {
+        return jsonError('Could not save profile changes. Please try again.', 502, 'PROFILE_PERSIST_FAILED');
+      }
     }
 
+    runtimeState.customerProfiles.set(user.id, updatedProfile);
     return jsonResponse({ ok: true, profile: updatedProfile });
   }
 
@@ -369,7 +371,7 @@ export async function handleCustomerRoutes(
 
     if (isSupabaseConfigured(env)) {
       if (addr.isDefault) {
-        await supabaseAdminFetch(
+        const clearRes = await supabaseAdminFetch(
           env,
           `addresses?user_id=eq.${encodeURIComponent(user.id)}`,
           {
@@ -378,6 +380,9 @@ export async function handleCustomerRoutes(
             body: JSON.stringify({ is_default: false, updated_at: now }),
           },
         );
+        if (!clearRes || !clearRes.ok) {
+          return jsonError('Could not update default address preference.', 502, 'ADDRESS_PERSIST_FAILED');
+        }
       }
 
       const createRes = await supabaseAdminFetch(env, 'addresses', {
@@ -401,12 +406,14 @@ export async function handleCustomerRoutes(
           updated_at: now,
         }),
       });
-      if (createRes && createRes.ok) {
-        const createdRows = (await createRes.json()) as Record<string, unknown>[];
-        if (createdRows[0]) {
-          return jsonResponse({ ok: true, address: mapSupabaseAddressRow(createdRows[0]) }, 201);
-        }
+      if (!createRes || !createRes.ok) {
+        return jsonError('Could not save address. Please try again.', 502, 'ADDRESS_PERSIST_FAILED');
       }
+      const createdRows = (await createRes.json()) as Record<string, unknown>[];
+      if (!createdRows[0]) {
+        return jsonError('Could not confirm saved address.', 502, 'ADDRESS_PERSIST_FAILED');
+      }
+      return jsonResponse({ ok: true, address: mapSupabaseAddressRow(createdRows[0]) }, 201);
     }
 
     const existing = runtimeState.customerAddresses.get(user.id) || [];
@@ -437,7 +444,8 @@ export async function handleCustomerRoutes(
     });
     if (rateLimited) return rateLimited;
 
-    const addressId = decodeURIComponent(pathname.slice('/api/customer/addresses/'.length)).trim();
+    const decodedAddressId = safeDecodeURIComponent(pathname.slice('/api/customer/addresses/'.length));
+    const addressId = decodedAddressId ? decodedAddressId.trim() : '';
     if (!addressId) return jsonError('Address ID is required.', 400, 'MISSING_ADDRESS_ID');
 
     const parsed = await parseJsonBody<Record<string, unknown>>(request, 32_768);
@@ -450,7 +458,7 @@ export async function handleCustomerRoutes(
 
     if (isSupabaseConfigured(env)) {
       if (parsed.data.isDefault === true) {
-        await supabaseAdminFetch(
+        const clearRes = await supabaseAdminFetch(
           env,
           `addresses?user_id=eq.${encodeURIComponent(user.id)}`,
           {
@@ -459,6 +467,9 @@ export async function handleCustomerRoutes(
             body: JSON.stringify({ is_default: false, updated_at: now }),
           },
         );
+        if (!clearRes || !clearRes.ok) {
+          return jsonError('Could not update default address preference.', 502, 'ADDRESS_PERSIST_FAILED');
+        }
       }
 
       const patchPayload: Record<string, unknown> = { updated_at: now };
@@ -496,11 +507,12 @@ export async function handleCustomerRoutes(
           body: JSON.stringify(patchPayload),
         },
       );
-      if (updateRes && updateRes.ok) {
-        const rows = (await updateRes.json()) as Record<string, unknown>[];
-        if (!rows[0]) return jsonError('Address not found.', 404, 'ADDRESS_NOT_FOUND');
-        return jsonResponse({ ok: true, address: mapSupabaseAddressRow(rows[0]) });
+      if (!updateRes || !updateRes.ok) {
+        return jsonError('Could not update address. Please try again.', 502, 'ADDRESS_PERSIST_FAILED');
       }
+      const rows = (await updateRes.json()) as Record<string, unknown>[];
+      if (!rows[0]) return jsonError('Address not found.', 404, 'ADDRESS_NOT_FOUND');
+      return jsonResponse({ ok: true, address: mapSupabaseAddressRow(rows[0]) });
     }
 
     const existing = runtimeState.customerAddresses.get(user.id) || [];
@@ -542,15 +554,19 @@ export async function handleCustomerRoutes(
     });
     if (rateLimited) return rateLimited;
 
-    const addressId = decodeURIComponent(pathname.slice('/api/customer/addresses/'.length)).trim();
+    const decodedAddressId = safeDecodeURIComponent(pathname.slice('/api/customer/addresses/'.length));
+    const addressId = decodedAddressId ? decodedAddressId.trim() : '';
     if (!addressId) return jsonError('Address ID is required.', 400, 'MISSING_ADDRESS_ID');
 
     if (isSupabaseConfigured(env)) {
-      await supabaseAdminFetch(
+      const delRes = await supabaseAdminFetch(
         env,
         `addresses?id=eq.${encodeURIComponent(addressId)}&user_id=eq.${encodeURIComponent(user.id)}`,
         { method: 'DELETE', headers: { Prefer: 'return=minimal' } },
       );
+      if (!delRes || !delRes.ok) {
+        return jsonError('Could not delete address. Please try again.', 502, 'ADDRESS_DELETE_FAILED');
+      }
     }
 
     const existing = runtimeState.customerAddresses.get(user.id) || [];
@@ -646,46 +662,56 @@ export async function handleCustomerRoutes(
       }))
       .filter((i) => i.productId && i.variantId);
 
-    runtimeState.customerCarts.set(user.id, sanitized);
-
     if (isSupabaseConfigured(env)) {
-      await savePersistedCustomerCart(env, user.id, sanitized);
-
       const now = new Date().toISOString();
       const cartUpsert = await supabaseAdminFetch(env, 'carts?on_conflict=user_id', {
         method: 'POST',
         headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
         body: JSON.stringify({ user_id: user.id, updated_at: now }),
       });
-      if (cartUpsert && cartUpsert.ok) {
-        const carts = (await cartUpsert.json()) as { id?: string }[];
-        const cartId = carts[0]?.id;
-        if (cartId) {
-          await supabaseAdminFetch(env, `cart_items?cart_id=eq.${encodeURIComponent(cartId)}`, {
-            method: 'DELETE',
-            headers: { Prefer: 'return=minimal' },
-          });
-          if (sanitized.length > 0) {
-            await supabaseAdminFetch(env, 'cart_items', {
-              method: 'POST',
-              headers: { Prefer: 'return=minimal' },
-              body: JSON.stringify(
-                sanitized.map((i) => ({
-                  cart_id: cartId,
-                  product_id: i.productId,
-                  variant_id: i.variantId,
-                  selected_size: i.selectedSize || null,
-                  selected_color: i.selectedColor || null,
-                  quantity: i.quantity,
-                  updated_at: now,
-                })),
-              ),
-            });
-          }
+      if (!cartUpsert || !cartUpsert.ok) {
+        return jsonError('Could not save cart. Please try again.', 502, 'CART_PERSIST_FAILED');
+      }
+      const carts = (await cartUpsert.json()) as { id?: string }[];
+      const cartId = carts[0]?.id;
+      if (!cartId) {
+        return jsonError('Could not confirm saved cart.', 502, 'CART_PERSIST_FAILED');
+      }
+      const clearItemsRes = await supabaseAdminFetch(
+        env,
+        `cart_items?cart_id=eq.${encodeURIComponent(cartId)}`,
+        {
+          method: 'DELETE',
+          headers: { Prefer: 'return=minimal' },
+        },
+      );
+      if (!clearItemsRes || !clearItemsRes.ok) {
+        return jsonError('Could not update cart items. Please try again.', 502, 'CART_PERSIST_FAILED');
+      }
+      if (sanitized.length > 0) {
+        const insertItemsRes = await supabaseAdminFetch(env, 'cart_items', {
+          method: 'POST',
+          headers: { Prefer: 'return=minimal' },
+          body: JSON.stringify(
+            sanitized.map((i) => ({
+              cart_id: cartId,
+              product_id: i.productId,
+              variant_id: i.variantId,
+              selected_size: i.selectedSize || null,
+              selected_color: i.selectedColor || null,
+              quantity: i.quantity,
+              updated_at: now,
+            })),
+          ),
+        });
+        if (!insertItemsRes || !insertItemsRes.ok) {
+          return jsonError('Could not persist cart items. Please try again.', 502, 'CART_PERSIST_FAILED');
         }
       }
+      await savePersistedCustomerCart(env, user.id, sanitized);
     }
 
+    runtimeState.customerCarts.set(user.id, sanitized);
     return jsonResponse({ ok: true, count: sanitized.length });
   }
 
@@ -822,6 +848,25 @@ export async function handleCustomerRoutes(
           });
         }
       }
+
+      // Only fall back when the RPC function itself is missing (404 / PGRST202).
+      // Fail closed on transient DB/network errors to prevent non-atomic race conditions.
+      let rpcMissing = false;
+      if (rpcRes && rpcRes.status === 404) {
+        rpcMissing = true;
+      } else if (rpcRes && !rpcRes.ok) {
+        const errText = await rpcRes.text().catch(() => '');
+        if (errText.includes('PGRST202')) {
+          rpcMissing = true;
+        }
+      }
+      if (!rpcMissing) {
+        return jsonError(
+          'Order verification service is temporarily unavailable. Please try again shortly.',
+          503,
+          'ORDER_CLAIM_UNAVAILABLE',
+        );
+      }
     }
 
     // 5b. Worker runtime fallback (or if migration 0004 RPC not yet applied)
@@ -834,20 +879,25 @@ export async function handleCustomerRoutes(
         `orders?order_number=eq.${encodeURIComponent(orderNumber)}&select=payload,user_id,guest_access_token_hash&limit=1`,
         { method: 'GET' },
       );
-      if (supaRes && supaRes.ok) {
-        const rows = (await supaRes.json()) as {
-          payload?: Record<string, unknown>;
-          user_id?: string | null;
-          guest_access_token_hash?: string | null;
-        }[];
-        if (rows[0]?.payload) {
-          order = {
-            ...rows[0].payload,
-            userId: rows[0].user_id ?? rows[0].payload.userId ?? null,
-            guestAccessTokenHash:
-              rows[0].guest_access_token_hash ?? rows[0].payload.guestAccessTokenHash ?? null,
-          };
-        }
+      if (!supaRes || !supaRes.ok) {
+        return jsonError(
+          'Order verification service is temporarily unavailable. Please try again shortly.',
+          503,
+          'ORDER_CLAIM_UNAVAILABLE',
+        );
+      }
+      const rows = (await supaRes.json()) as {
+        payload?: Record<string, unknown>;
+        user_id?: string | null;
+        guest_access_token_hash?: string | null;
+      }[];
+      if (rows[0]?.payload) {
+        order = {
+          ...rows[0].payload,
+          userId: rows[0].user_id ?? rows[0].payload.userId ?? null,
+          guestAccessTokenHash:
+            rows[0].guest_access_token_hash ?? rows[0].payload.guestAccessTokenHash ?? null,
+        };
       }
     }
 
@@ -883,24 +933,35 @@ export async function handleCustomerRoutes(
       updatedAt: now,
     };
 
-    upsertRuntimeOrder(claimedOrder);
-
     if (isSupabaseConfigured(env)) {
-      await supabaseAdminFetch(
-        env,
-        `orders?order_number=eq.${encodeURIComponent(orderNumber)}`,
-        {
-          method: 'PATCH',
-          headers: { Prefer: 'return=minimal' },
-          body: JSON.stringify({
-            user_id: user.id,
-            is_guest: false,
-            payload: claimedOrder,
-            updated_at: now,
-          }),
-        },
-      );
+      const claimFilter =
+        order.userId && String(order.userId) === user.id
+          ? `orders?order_number=eq.${encodeURIComponent(orderNumber)}&user_id=eq.${encodeURIComponent(user.id)}`
+          : `orders?order_number=eq.${encodeURIComponent(orderNumber)}&user_id=is.null`;
+      const patchRes = await supabaseAdminFetch(env, claimFilter, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify({
+          user_id: user.id,
+          is_guest: false,
+          payload: claimedOrder,
+          updated_at: now,
+        }),
+      });
+      if (!patchRes || !patchRes.ok) {
+        return jsonError('Could not complete order claim. Please try again.', 502, 'ORDER_CLAIM_FAILED');
+      }
+      const patchedRows = (await patchRes.json()) as unknown[];
+      if (!Array.isArray(patchedRows) || patchedRows.length === 0) {
+        return jsonError(
+          'This order is already linked to another customer account.',
+          409,
+          'ORDER_ALREADY_CLAIMED',
+        );
+      }
     }
+
+    upsertRuntimeOrder(claimedOrder);
 
     await recordAuditLog(env, {
       actorRole: 'system',

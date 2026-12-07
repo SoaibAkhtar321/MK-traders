@@ -1,6 +1,7 @@
 import { buildCsvDocument, csvDownloadResponse } from '../lib/csv';
 import { isProductionEnv } from '../lib/env';
 import { jsonError, jsonResponse } from '../lib/http';
+import { enforceRateLimit } from '../lib/rateLimit';
 import {
   inspectSupabaseError,
   isSupabaseConfigured,
@@ -465,6 +466,15 @@ export async function handleAnalyticsRoutes(
 
     const guard = await requireAdmin(request, env, requiredPermission);
     if (!guard.authorized) return guard.response;
+
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'admin_csv_export',
+      limit: 20,
+      windowSeconds: 300,
+      identifier: guard.actor.id || 'admin',
+      identifierLimit: 20,
+    });
+    if (rateLimited) return rateLimited;
 
     const url = new URL(request.url);
     const dateStamp = new Date().toISOString().slice(0, 10);

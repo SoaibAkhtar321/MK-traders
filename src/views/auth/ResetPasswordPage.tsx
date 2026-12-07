@@ -1,11 +1,12 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { AlertCircle, CheckCircle2, Eye, EyeOff, Lock } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
+import { supabase } from '../../lib/supabaseClient';
 import { authService } from '../../services/authService';
 
 export function ResetPasswordPage() {
@@ -23,6 +24,79 @@ export function ResetPasswordPage() {
   const [done, setDone] = useState(false);
   const [error, setError] = useState('');
   const [integrationNotice, setIntegrationNotice] = useState('');
+  const [recoveryState, setRecoveryState] = useState<'checking' | 'ready' | 'invalid'>(
+    isConfigured ? 'checking' : 'ready',
+  );
+
+  useEffect(() => {
+    if (!isConfigured || !supabase) {
+      return;
+    }
+
+    let active = true;
+    const client = supabase;
+
+    const initRecoverySession = async () => {
+      try {
+        const searchParams = new URLSearchParams(window.location.search);
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        const urlError =
+          searchParams.get('error_description') ||
+          hashParams.get('error_description') ||
+          searchParams.get('error') ||
+          hashParams.get('error');
+
+        if (urlError) {
+          if (!active) return;
+          setError(decodeURIComponent(urlError.replace(/\+/g, ' ')));
+          setRecoveryState('invalid');
+          return;
+        }
+
+        const code = searchParams.get('code');
+        if (code) {
+          const { error: exchangeError } = await client.auth.exchangeCodeForSession(code);
+          window.history.replaceState({}, document.title, window.location.pathname);
+          if (exchangeError) {
+            if (!active) return;
+            setError(
+              exchangeError.message ||
+                'Your password reset link is invalid or has expired. Request a fresh link.',
+            );
+            setRecoveryState('invalid');
+            return;
+          }
+        }
+
+        const { data } = await client.auth.getSession();
+        if (!active) return;
+        if (data.session) {
+          setRecoveryState('ready');
+        } else {
+          setRecoveryState('invalid');
+        }
+      } catch {
+        if (!active) return;
+        setError('Could not verify your password reset session. Please request a fresh link.');
+        setRecoveryState('invalid');
+      }
+    };
+
+    void initRecoverySession();
+
+    const { data: listener } = client.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return;
+      if ((event === 'PASSWORD_RECOVERY' || event === 'SIGNED_IN') && nextSession) {
+        setError('');
+        setRecoveryState('ready');
+      }
+    });
+
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [isConfigured]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -87,6 +161,26 @@ export function ResetPasswordPage() {
               >
                 Continue to Sign In
               </button>
+            </div>
+          ) : isConfigured && recoveryState === 'checking' ? (
+            <div className="p-4 rounded-lg bg-[#F8F6F1] border border-[#DED6C6] text-xs text-[#2E352D]">
+              Verifying your password recovery link...
+            </div>
+          ) : isConfigured && recoveryState === 'invalid' ? (
+            <div className="space-y-4">
+              <div className="p-4 rounded-lg bg-[#FDF2F2] border border-[#F2C6C6] text-xs text-[#9E2A2B] flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  {error ||
+                    'Your password reset link is missing, invalid, or has expired. Please request a fresh recovery link.'}
+                </span>
+              </div>
+              <Link
+                href="/forgot-password"
+                className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-semibold flex items-center justify-center"
+              >
+                Request New Reset Link
+              </Link>
             </div>
           ) : (
             <form onSubmit={handleSubmit} noValidate className="space-y-4">

@@ -266,6 +266,19 @@ describe('payment capability gating & P1.1 multi-currency Razorpay international
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
         }
+        if (url.startsWith('https://api.razorpay.com/v1/payments/')) {
+          const payId = url.slice('https://api.razorpay.com/v1/payments/'.length);
+          return new Response(
+            JSON.stringify({
+              id: payId,
+              order_id: `order_rzp_${currency.toLowerCase()}`,
+              status: 'captured',
+              amount: razorpaySentPayload?.amount,
+              currency: razorpaySentPayload?.currency,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
         return new Response(JSON.stringify({}), { status: 200 });
       });
 

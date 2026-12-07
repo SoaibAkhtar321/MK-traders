@@ -1,5 +1,5 @@
 import { assertProductionPersistence } from '../lib/env';
-import { jsonError, jsonResponse, parseJsonBody } from '../lib/http';
+import { jsonError, jsonResponse, parseJsonBody, safeDecodeURIComponent } from '../lib/http';
 import { recordAuditLog, recordOrderEvent } from '../lib/state';
 import type { Env, FulfillmentStatusValue } from '../types';
 import { requireAdmin } from './auth';
@@ -79,9 +79,10 @@ export async function handleShippingRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const orderNumber = decodeURIComponent(
+    const decodedOrderNumber = safeDecodeURIComponent(
       pathname.slice('/api/admin/orders/'.length, -'/shipment'.length),
-    ).trim();
+    );
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
     if (!orderNumber) {
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }

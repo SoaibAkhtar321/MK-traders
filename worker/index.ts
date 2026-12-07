@@ -8,7 +8,7 @@ import {
 } from './lib/http';
 import { handleAdminRoutes } from './modules/admin';
 import { handleAnalyticsRoutes } from './modules/analytics';
-import { handleAuthRoutes } from './modules/auth';
+import { handleAuthRoutes, requireAdmin } from './modules/auth';
 import { handleCustomerRoutes } from './modules/customer';
 import { handleEnquiryRoutes } from './modules/enquiries';
 import { isEmailConfigured, processEmailOutbox } from './modules/notifications';
@@ -83,17 +83,33 @@ const workerHandler = {
         try {
           if (pathname === '/api/health' && request.method === 'GET') {
             const envReport = validateWorkerEnv(env);
-            const gateway = detectGatewayConfig(env);
-            const shipping = getShippingProviderStatus(env);
+            let showDiagnostics = !envReport.isProduction;
 
-            const healthResponse = jsonResponse(
-              {
-                status: envReport.ready ? 'ok' : 'degraded',
-                service: 'mk-traders-api',
+            if (envReport.isProduction) {
+              const authHeader = request.headers.get('authorization') || '';
+              if (authHeader.startsWith('Bearer ')) {
+                const adminGuard = await requireAdmin(request, env, 'dashboard:read');
+                if (adminGuard.authorized) {
+                  showDiagnostics = true;
+                }
+              }
+            }
+
+            const basePayload = {
+              status: envReport.ready ? 'ok' : 'degraded',
+              service: 'mk-traders-api',
+              ready: envReport.ready,
+              timestamp: new Date().toISOString(),
+            };
+
+            let payload: Record<string, unknown> = basePayload;
+            if (showDiagnostics) {
+              const gateway = detectGatewayConfig(env);
+              const shipping = getShippingProviderStatus(env);
+              payload = {
+                ...basePayload,
                 runtime: 'cloudflare-workers',
                 environment: envReport.environment,
-                ready: envReport.ready,
-                timestamp: new Date().toISOString(),
                 missingRequiredCount: envReport.missingRequired.length,
                 missingRequired: envReport.missingRequired,
                 r2BindingConfigured: envReport.configured.r2Binding,
@@ -106,7 +122,11 @@ const workerHandler = {
                 shippingProvider: shipping.activeProvider,
                 paymentMode: gateway.mode,
                 activePaymentProvider: gateway.activeProvider,
-              },
+              };
+            }
+
+            const healthResponse = jsonResponse(
+              payload,
               envReport.isProduction && !envReport.ready ? 503 : 200,
             );
             return applyStrictCorsHeaders(request, env, healthResponse, false);

@@ -10,8 +10,10 @@ import {
   parseContentRangeTotal,
   parseJsonBody,
   parsePaginationParams,
+  safeDecodeURIComponent,
   sanitizeSlug,
 } from '../lib/http';
+import { enforceRateLimit } from '../lib/rateLimit';
 import {
   inspectSupabaseError,
   isSupabaseConfigured,
@@ -174,8 +176,11 @@ export async function handleAdminRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const rawSlug = decodeURIComponent(pathname.slice('/api/admin/categories/'.length)).trim();
-    const slug = sanitizeSlug(rawSlug);
+    const decodedSlug = safeDecodeURIComponent(pathname.slice('/api/admin/categories/'.length));
+    if (decodedSlug === null) {
+      return jsonError('Invalid category slug encoding.', 400, 'INVALID_CATEGORY_SLUG');
+    }
+    const slug = sanitizeSlug(decodedSlug.trim());
     if (!slug || !ALLOWED_CATEGORY_SLUGS.has(slug)) {
       return jsonError('Valid category slug is required.', 400, 'INVALID_CATEGORY_SLUG');
     }
@@ -262,39 +267,49 @@ export async function handleAdminRoutes(
       updatedAt: now,
     };
 
+    if (isSupabaseConfigured(env)) {
+      const catRes = await supabaseAdminFetch(env, 'categories?on_conflict=slug', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          slug,
+          name: String(updated.name || slug),
+          short_name: String(updated.shortName || updated.name || slug),
+          tagline: String(updated.tagline || ''),
+          description: String(updated.description || ''),
+          subcategories: Array.isArray(updated.subcategories) ? updated.subcategories : [],
+          image_url: updated.heroImage ? String(updated.heroImage) : null,
+          sort_order: typeof updated.sortOrder === 'number' ? updated.sortOrder : 0,
+          is_active: typeof updated.isActive === 'boolean' ? updated.isActive : true,
+          seo_title: typeof updated.seoTitle === 'string' && updated.seoTitle ? updated.seoTitle : null,
+          seo_description:
+            typeof updated.seoDescription === 'string' && updated.seoDescription
+              ? updated.seoDescription
+              : null,
+          canonical_url:
+            typeof updated.canonicalUrl === 'string' && updated.canonicalUrl
+              ? updated.canonicalUrl
+              : null,
+          og_image: typeof updated.ogImage === 'string' && updated.ogImage ? updated.ogImage : null,
+          faq_entries: Array.isArray(updated.faqEntries) ? updated.faqEntries : [],
+          updated_at: now,
+        }),
+      });
+      if (!catRes || !catRes.ok) {
+        const inspected = await inspectSupabaseError(
+          'admin_category_upsert',
+          catRes,
+          'Failed to save category changes.',
+        );
+        return jsonError(inspected.safeMessage, 502, 'CATEGORY_PERSIST_FAILED');
+      }
+    }
+
     if (existingIdx >= 0) {
       runtimeState.categories[existingIdx] = updated;
     } else {
       runtimeState.categories.push(updated);
     }
-
-    await supabaseAdminFetch(env, 'categories?on_conflict=slug', {
-      method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify({
-        slug,
-        name: String(updated.name || slug),
-        short_name: String(updated.shortName || updated.name || slug),
-        tagline: String(updated.tagline || ''),
-        description: String(updated.description || ''),
-        subcategories: Array.isArray(updated.subcategories) ? updated.subcategories : [],
-        image_url: updated.heroImage ? String(updated.heroImage) : null,
-        sort_order: typeof updated.sortOrder === 'number' ? updated.sortOrder : 0,
-        is_active: typeof updated.isActive === 'boolean' ? updated.isActive : true,
-        seo_title: typeof updated.seoTitle === 'string' && updated.seoTitle ? updated.seoTitle : null,
-        seo_description:
-          typeof updated.seoDescription === 'string' && updated.seoDescription
-            ? updated.seoDescription
-            : null,
-        canonical_url:
-          typeof updated.canonicalUrl === 'string' && updated.canonicalUrl
-            ? updated.canonicalUrl
-            : null,
-        og_image: typeof updated.ogImage === 'string' && updated.ogImage ? updated.ogImage : null,
-        faq_entries: Array.isArray(updated.faqEntries) ? updated.faqEntries : [],
-        updated_at: now,
-      }),
-    });
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
@@ -975,7 +990,8 @@ export async function handleAdminRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const productId = decodeURIComponent(pathname.slice('/api/admin/inventory/'.length)).trim();
+    const decodedProductId = safeDecodeURIComponent(pathname.slice('/api/admin/inventory/'.length));
+    const productId = decodedProductId ? decodedProductId.trim() : '';
     if (!productId || productId.length > 100) {
       return jsonError('Valid product ID is required.', 400, 'INVALID_PRODUCT_ID');
     }
@@ -1207,7 +1223,8 @@ export async function handleAdminRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const customerId = decodeURIComponent(pathname.slice('/api/admin/customers/'.length)).trim();
+    const decodedCustomerId = safeDecodeURIComponent(pathname.slice('/api/admin/customers/'.length));
+    const customerId = decodedCustomerId ? decodedCustomerId.trim() : '';
     if (!customerId || customerId.length > 100) {
       return jsonError('Valid customer ID is required.', 400, 'INVALID_CUSTOMER_ID');
     }
@@ -1786,6 +1803,15 @@ export async function handleAdminRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'admin_roles_write',
+      limit: 20,
+      windowSeconds: 300,
+      identifier: guard.actor.id || 'admin',
+      identifierLimit: 20,
+    });
+    if (rateLimited) return rateLimited;
+
     const parsed = await parseJsonBody<{
       email?: unknown;
       userId?: unknown;
@@ -1830,6 +1856,30 @@ export async function handleAdminRoutes(
         );
       }
 
+      if (role === 'customer' && guard.actor.id && guard.actor.id === targetUserId) {
+        return jsonError(
+          'You cannot demote your own super_admin account from the active session.',
+          400,
+          'SELF_DEMOTION_BLOCKED',
+        );
+      }
+
+      if (role === 'customer') {
+        // Must delete elevated roles in Supabase so demoted users do not retain admin access
+        const delRes = await supabaseAdminFetch(
+          env,
+          `user_roles?user_id=eq.${encodeURIComponent(targetUserId)}&role=in.(admin,super_admin)`,
+          { method: 'DELETE' },
+        );
+        if (!delRes || !delRes.ok) {
+          return jsonError(
+            'Could not remove elevated roles for this user (the database protects the last remaining super_admin).',
+            400,
+            'ROLE_REVOKE_REJECTED',
+          );
+        }
+      }
+
       const upsertRes = await supabaseAdminFetch(env, 'user_roles', {
         method: 'POST',
         headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
@@ -1846,6 +1896,13 @@ export async function handleAdminRoutes(
     } else {
       if (!targetUserId) {
         targetUserId = `local_${email.replace(/[^a-z0-9]/g, '_')}`;
+      }
+      if (role === 'customer' && guard.actor.id && guard.actor.id === targetUserId) {
+        return jsonError(
+          'You cannot demote your own super_admin account from the active session.',
+          400,
+          'SELF_DEMOTION_BLOCKED',
+        );
       }
     }
 
@@ -1893,7 +1950,17 @@ export async function handleAdminRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const targetUserId = decodeURIComponent(pathname.slice('/api/admin/roles/'.length)).trim();
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'admin_roles_write',
+      limit: 20,
+      windowSeconds: 300,
+      identifier: guard.actor.id || 'admin',
+      identifierLimit: 20,
+    });
+    if (rateLimited) return rateLimited;
+
+    const decodedTargetUserId = safeDecodeURIComponent(pathname.slice('/api/admin/roles/'.length));
+    const targetUserId = decodedTargetUserId ? decodedTargetUserId.trim() : '';
     const url = new URL(request.url);
     const roleToRevoke = (url.searchParams.get('role') || 'admin').trim();
 

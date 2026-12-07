@@ -8,6 +8,7 @@ import {
   formatCurrencyMinorUnits,
   isSupportedCurrency,
   majorToMinorUnits,
+  validatePostalCodeForCountry,
   type SupportedCurrencyCode,
 } from '../../src/config/currency';
 import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
@@ -23,6 +24,7 @@ import {
   parseContentRangeTotal,
   parseJsonBody,
   parsePaginationParams,
+  safeDecodeURIComponent,
 } from '../lib/http';
 import {
   attachBaseline,
@@ -309,7 +311,7 @@ export function formatDeliveryAddressString(c: ValidatedCustomerAddress): string
     .slice(0, 600);
 }
 
-function validateCustomerAddress(
+export function validateCustomerAddress(
   raw: unknown,
 ):
   | { ok: true; customer: ValidatedCustomerAddress }
@@ -407,8 +409,11 @@ function validateCustomerAddress(
     if (!INDIA_PIN_REGEX.test(postalCode)) {
       fieldErrors.postalCode = 'Enter a valid 6-digit Indian PIN code.';
     }
-  } else if (postalCode.length < 3) {
-    fieldErrors.postalCode = 'Postal code is required.';
+  } else {
+    const postalCheck = validatePostalCodeForCountry(postalCode, countryCode);
+    if (!postalCheck.valid) {
+      fieldErrors.postalCode = postalCheck.error || 'Postal code is required.';
+    }
   }
 
   if (Object.keys(fieldErrors).length > 0) {
@@ -491,6 +496,7 @@ export async function validateAndPriceOrderItems(
   const productMap = loadedProducts.products;
 
   const verifiedItems: VerifiedOrderItem[] = [];
+  const cumulativeQtyByProduct = new Map<string, number>();
   let subtotalINR = 0;
   let volumeSavingsINR = 0;
 
@@ -530,13 +536,14 @@ export async function validateAndPriceOrderItems(
 
     if (
       (catalogProduct.status || 'published') !== 'published' ||
-      catalogProduct.availability === 'out_of_stock'
+      catalogProduct.availability === 'out_of_stock' ||
+      (catalogProduct.availability === 'bulk_enquiry' && catalogProduct.enableBuyNow === false)
     ) {
       return {
         ok: false,
         status: 400,
         code: 'PRODUCT_UNAVAILABLE',
-        message: `"${catalogProduct.name}" is currently unavailable for purchase.`,
+        message: `"${catalogProduct.name}" is currently unavailable for direct online purchase.`,
       };
     }
 
@@ -572,10 +579,13 @@ export async function validateAndPriceOrderItems(
       };
     }
 
+    const nextProductTotalQty = (cumulativeQtyByProduct.get(productId) || 0) + qty;
+    cumulativeQtyByProduct.set(productId, nextProductTotalQty);
+
     if (
       typeof catalogProduct.stockQuantity === 'number' &&
       catalogProduct.stockQuantity >= 0 &&
-      qty > catalogProduct.stockQuantity
+      nextProductTotalQty > catalogProduct.stockQuantity
     ) {
       return {
         ok: false,
@@ -2860,7 +2870,8 @@ export async function handleOrderRoutes(
 
   // 3. Secure Order Tracking Status (requires X-Order-Token header or Bearer JWT; NEVER reads ?token= from URL)
   if (pathname.startsWith('/api/orders/') && request.method === 'GET') {
-    const orderNumber = decodeURIComponent(pathname.slice('/api/orders/'.length)).trim();
+    const decodedOrderNumber = safeDecodeURIComponent(pathname.slice('/api/orders/'.length));
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
     if (!orderNumber) {
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }
@@ -3199,9 +3210,10 @@ export async function handleOrderRoutes(
     const guard = await requireAdmin(request, env, 'orders:manage');
     if (!guard.authorized) return guard.response;
 
-    const orderNumber = decodeURIComponent(
+    const decodedOrderNumber = safeDecodeURIComponent(
       pathname.slice('/api/admin/orders/'.length, -'/details'.length),
-    ).trim();
+    );
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
     if (!orderNumber) {
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }
@@ -3395,9 +3407,10 @@ export async function handleOrderRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const orderNumber = decodeURIComponent(
+    const decodedOrderNumber = safeDecodeURIComponent(
       pathname.slice('/api/admin/orders/'.length, -'/notes'.length),
-    ).trim();
+    );
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
     if (!orderNumber) {
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }
@@ -3496,9 +3509,10 @@ export async function handleOrderRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const orderNumber = decodeURIComponent(
+    const decodedOrderNumber = safeDecodeURIComponent(
       pathname.slice('/api/admin/orders/'.length, -'/refund'.length),
-    ).trim();
+    );
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
     if (!orderNumber) {
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }
@@ -5192,9 +5206,10 @@ export async function handleOrderRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const orderNumber = decodeURIComponent(
+    const decodedOrderNumber = safeDecodeURIComponent(
       pathname.slice('/api/admin/orders/'.length, -'/return-restock'.length),
-    ).trim();
+    );
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
     if (!orderNumber) {
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }
@@ -5319,7 +5334,8 @@ export async function handleOrderRoutes(
     if (prodGuard) return prodGuard;
 
     const rawSegment = pathname.slice('/api/admin/orders/'.length, -'/fulfillment'.length);
-    const orderNumber = decodeURIComponent(rawSegment).trim();
+    const decodedOrderNumber = safeDecodeURIComponent(rawSegment);
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
     if (!orderNumber) {
       return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
     }
@@ -5639,7 +5655,11 @@ export async function handleOrderRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const orderNumber = decodeURIComponent(proofUploadMatch[1]).trim();
+    const decodedOrderNumber = safeDecodeURIComponent(proofUploadMatch[1]);
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
+    if (!orderNumber) {
+      return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
+    }
     const rateLimited = await enforceRateLimit(request, env, {
       scope: 'payment_proof_upload',
       limit: 10,
@@ -5887,7 +5907,11 @@ export async function handleOrderRoutes(
     const guard = await requireAdmin(request, env, 'payments:read');
     if (!guard.authorized) return guard.response;
 
-    const orderNumber = decodeURIComponent(adminProofMatch[1]).trim();
+    const decodedOrderNumber = safeDecodeURIComponent(adminProofMatch[1]);
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
+    if (!orderNumber) {
+      return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
+    }
     const order = await findOrderByNumber(env, orderNumber);
     const proofKey = typeof order?.paymentProofKey === 'string' ? order.paymentProofKey : '';
     const proofKeyMatch = proofKey.match(
@@ -5942,7 +5966,11 @@ export async function handleOrderRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const orderNumber = decodeURIComponent(verifyBankMatch[1]).trim();
+    const decodedOrderNumber = safeDecodeURIComponent(verifyBankMatch[1]);
+    const orderNumber = decodedOrderNumber ? decodedOrderNumber.trim() : '';
+    if (!orderNumber) {
+      return jsonError('Order number is required.', 400, 'MISSING_ORDER_NUMBER');
+    }
     const parsed = await parseJsonBody<{
       wireReference?: unknown;
       receivedAmountSubunits?: unknown;

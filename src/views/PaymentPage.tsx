@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -67,6 +67,13 @@ const INTERNATIONAL_PAYMENT_TABS: { id: PaymentMethodId; label: string; subtitle
   },
 ];
 
+function generatePaymentIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `pay_${crypto.randomUUID()}`;
+  }
+  return `pay_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export function PaymentPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -107,6 +114,14 @@ export function PaymentPage() {
   const [wireRef, setWireRef] = useState('');
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
+  const [pendingRazorpayVerification, setPendingRazorpayVerification] = useState<{
+    gatewayOrderId: string;
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+  } | null>(null);
+
+  const paymentIdempotencyKeyRef = useRef<string | null>(null);
 
   const bankTransferConfigured =
     areBankTransferDetailsConfigured() || Boolean(gatewayConfig.bankTransferConfigured);
@@ -218,15 +233,39 @@ export function PaymentPage() {
 
   const checkoutPath = isDirectBuyNow ? '/checkout?mode=buy-now' : '/checkout';
 
-  const completeVerifiedOrder = (order: DemoOrderRecord) => {
-    paymentSandboxService.persistDemoOrder(order);
-    setLastOrder(order);
+  const paymentAttemptFingerprint = JSON.stringify({
+    items: activeItems.map((i) => [
+      i.productId,
+      i.variantId,
+      i.quantity,
+      i.selectedSize || '',
+      i.selectedColor || '',
+    ]),
+    method: selectedMethod,
+    currency: isIndia ? 'INR' : region.currency,
+    shippingMethod: checkoutDraft?.shippingMethod || '',
+    promoCode: promoCode || '',
+    postalCode: checkoutDraft?.customer.postalCode || '',
+  });
+
+  useEffect(() => {
+    paymentIdempotencyKeyRef.current = generatePaymentIdempotencyKey();
+  }, [paymentAttemptFingerprint]);
+
+  const completeVerifiedOrder = (order: DemoOrderRecord, guestAccessToken?: string) => {
+    const mergedOrder: DemoOrderRecord = guestAccessToken
+      ? { ...order, guestAccessToken }
+      : order;
+    setPendingRazorpayVerification(null);
+    paymentIdempotencyKeyRef.current = generatePaymentIdempotencyKey();
+    paymentSandboxService.persistDemoOrder(mergedOrder);
+    setLastOrder(mergedOrder);
     if (isDirectBuyNow) {
       clearDirectCheckout();
     } else {
       clearCart();
     }
-    storeOrderConfirmationHandoff(order);
+    storeOrderConfirmationHandoff(mergedOrder);
     router.push('/order-confirmation');
   };
 
@@ -270,7 +309,7 @@ export function PaymentPage() {
     let active = true;
     setIsProcessing(true);
     setStatusMessage('Capturing & verifying your PayPal payment on server...');
-    verifyPaymentOrder({ gatewayOrderId: paypalTokenParam }).then((verifyRes) => {
+    verifyPaymentOrder({ gatewayOrderId: paypalTokenParam }, accessToken).then((verifyRes) => {
       if (!active) return;
       setIsProcessing(false);
       setStatusMessage(null);
@@ -280,16 +319,13 @@ export function PaymentPage() {
         );
         return;
       }
-      const orderWithToken: DemoOrderRecord = verifyRes.guestAccessToken
-        ? { ...verifyRes.order, guestAccessToken: verifyRes.guestAccessToken }
-        : verifyRes.order;
-      completeVerifiedOrder(orderWithToken);
+      completeVerifiedOrder(verifyRes.order, verifyRes.guestAccessToken);
     });
     return () => {
       active = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paypalReturnFlag, paypalCancelFlag, paypalTokenParam]);
+  }, [paypalReturnFlag, paypalCancelFlag, paypalTokenParam, accessToken]);
 
   if (!hasHydrated) {
     return (
@@ -419,6 +455,24 @@ export function PaymentPage() {
     ? isDomesticOnlineLive
     : isInternationalCardLive || isPayPalLive;
 
+  const handleRetryRazorpayVerification = async () => {
+    if (!pendingRazorpayVerification) return;
+    setErrorBanner(null);
+    setIsProcessing(true);
+    setStatusMessage('Re-verifying your captured Razorpay payment with server...');
+    const verifyRes = await verifyPaymentOrder(pendingRazorpayVerification, accessToken);
+    setIsProcessing(false);
+    setStatusMessage(null);
+    if (!verifyRes.verified || !verifyRes.order) {
+      setErrorBanner(
+        verifyRes.error ||
+          'Payment verification is still pending. Please wait a moment and click Retry Verification again, or contact support with your payment ID.',
+      );
+      return;
+    }
+    completeVerifiedOrder(verifyRes.order, verifyRes.guestAccessToken);
+  };
+
   const handlePayNow = async () => {
     if (!isSelectedMethodAvailable) {
       setErrorBanner(
@@ -435,6 +489,7 @@ export function PaymentPage() {
     }
 
     setErrorBanner(null);
+    setPendingRazorpayVerification(null);
     setStatusMessage(
       selectedMethod === 'bank_transfer'
         ? 'Recording bank transfer order...'
@@ -445,6 +500,10 @@ export function PaymentPage() {
     setIsProcessing(true);
 
     const requestedCurrency = isIndia ? 'INR' : region.currency;
+
+    if (!paymentIdempotencyKeyRef.current) {
+      paymentIdempotencyKeyRef.current = generatePaymentIdempotencyKey();
+    }
 
     const createRes = await createPaymentOrder(
       {
@@ -466,6 +525,7 @@ export function PaymentPage() {
         turnstileToken: !isAuthenticated ? turnstileToken : undefined,
       },
       accessToken,
+      paymentIdempotencyKeyRef.current,
     );
 
     if (!createRes.ok) {
@@ -500,6 +560,7 @@ export function PaymentPage() {
       setStatusMessage('Loading Razorpay Checkout...');
       const loaded = await loadRazorpayCheckoutScript();
       if (!loaded || !window.Razorpay) {
+        if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
         setIsProcessing(false);
         setStatusMessage(null);
         setErrorBanner(
@@ -523,30 +584,38 @@ export function PaymentPage() {
         theme: { color: '#173F32' },
         modal: {
           ondismiss: () => {
+            if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
             setIsProcessing(false);
             setStatusMessage(null);
             setErrorBanner('Payment window closed before completion. You can retry anytime.');
           },
         },
         handler: async (response: Record<string, string>) => {
-          setStatusMessage('Verifying payment signature with server...');
-          const verifyRes = await verifyPaymentOrder({
+          const verificationProof = {
             gatewayOrderId: orderSession.gatewayOrderId,
             razorpay_order_id: response.razorpay_order_id,
             razorpay_payment_id: response.razorpay_payment_id,
             razorpay_signature: response.razorpay_signature,
-          });
+          };
+          setStatusMessage('Verifying payment signature with server...');
+          const verifyRes = await verifyPaymentOrder(verificationProof, accessToken);
           setIsProcessing(false);
           setStatusMessage(null);
           if (!verifyRes.verified || !verifyRes.order) {
-            setErrorBanner(verifyRes.error || 'Razorpay signature verification failed.');
+            if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
+            setPendingRazorpayVerification(verificationProof);
+            setErrorBanner(
+              verifyRes.error ||
+                'Razorpay authorized your payment, but confirmation did not complete. Click "Retry Verification" below — do not pay again.',
+            );
             return;
           }
-          completeVerifiedOrder(verifyRes.order);
+          completeVerifiedOrder(verifyRes.order, verifyRes.guestAccessToken);
         },
       });
 
       rzp.on('payment.failed', (resp: Record<string, unknown>) => {
+        if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
         setIsProcessing(false);
         setStatusMessage(null);
         const errObj = resp.error as { description?: string } | undefined;
@@ -564,42 +633,44 @@ export function PaymentPage() {
       selectedMethod !== 'bank_transfer'
     ) {
       setStatusMessage(`Verifying ${orderSession.provider.toUpperCase()} payment status...`);
-      const verifyRes = await verifyPaymentOrder({
-        gatewayOrderId: orderSession.gatewayOrderId,
-      });
+      const verifyRes = await verifyPaymentOrder(
+        { gatewayOrderId: orderSession.gatewayOrderId },
+        accessToken,
+      );
       setIsProcessing(false);
       setStatusMessage(null);
       if (!verifyRes.verified || !verifyRes.order) {
+        if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
         setErrorBanner(
           verifyRes.error ||
             `Your ${orderSession.provider.toUpperCase()} payment session awaits completion.`,
         );
         return;
       }
-      completeVerifiedOrder(verifyRes.order);
+      completeVerifiedOrder(verifyRes.order, verifyRes.guestAccessToken);
       return;
     }
 
     // 3. Direct Bank Transfer Recording (paymentStatus stays strictly 'pending')
     if (selectedMethod === 'bank_transfer') {
-      const verifyRes = await verifyPaymentOrder({
-        gatewayOrderId: orderSession.gatewayOrderId,
-        wireReference: wireRef.trim() || undefined,
-      });
+      const verifyRes = await verifyPaymentOrder(
+        {
+          gatewayOrderId: orderSession.gatewayOrderId,
+          wireReference: wireRef.trim() || undefined,
+        },
+        accessToken,
+      );
 
       setIsProcessing(false);
       setStatusMessage(null);
 
       if (!verifyRes.verified || !verifyRes.order) {
+        if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
         setErrorBanner(verifyRes.error || 'Could not record bank transfer order.');
         return;
       }
 
-      const orderWithToken: DemoOrderRecord = verifyRes.guestAccessToken
-        ? { ...verifyRes.order, guestAccessToken: verifyRes.guestAccessToken }
-        : verifyRes.order;
-
-      completeVerifiedOrder(orderWithToken);
+      completeVerifiedOrder(verifyRes.order, verifyRes.guestAccessToken);
       return;
     }
 
@@ -706,27 +777,46 @@ export function PaymentPage() {
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-5 h-5 text-red-700 shrink-0 mt-0.5" />
                 <div>
-                  <p className="text-sm font-bold">Payment Failed or Abandoned</p>
+                  <p className="text-sm font-bold">
+                    {pendingRazorpayVerification
+                      ? 'Payment Captured — Verification Retry Needed'
+                      : 'Payment Failed or Abandoned'}
+                  </p>
                   <p className="text-xs mt-0.5 text-red-900">{errorBanner}</p>
                   <p className="text-[11px] mt-1 text-red-800">
-                    No charge is confirmed until verified by the payment gateway. Any temporary stock hold releases automatically if abandoned.
+                    {pendingRazorpayVerification
+                      ? `Payment reference ${pendingRazorpayVerification.razorpay_payment_id} is saved locally. Retry verification below instead of starting a duplicate payment.`
+                      : 'No charge is confirmed until verified by the payment gateway. Any temporary stock hold releases automatically if abandoned.'}
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <Link
-                  href={checkoutPath}
-                  className="px-3.5 py-2 bg-white border border-red-300 text-xs font-bold text-red-900 hover:bg-red-100 whitespace-nowrap rounded-lg"
-                >
-                  {isIndia ? 'Switch to COD' : 'Back to Checkout'}
-                </Link>
-                <button
-                  type="button"
-                  onClick={() => setErrorBanner(null)}
-                  className="px-4 py-2 bg-[#8F2420] text-white text-xs font-bold hover:bg-[#741C19] whitespace-nowrap cursor-pointer rounded-lg"
-                >
-                  Try Again
-                </button>
+                {pendingRazorpayVerification ? (
+                  <button
+                    type="button"
+                    disabled={isProcessing}
+                    onClick={handleRetryRazorpayVerification}
+                    className="px-4 py-2 bg-[#173F32] text-white text-xs font-bold hover:bg-[#102B24] disabled:opacity-60 whitespace-nowrap cursor-pointer rounded-lg"
+                  >
+                    {isProcessing ? 'Verifying...' : 'Retry Verification'}
+                  </button>
+                ) : (
+                  <>
+                    <Link
+                      href={checkoutPath}
+                      className="px-3.5 py-2 bg-white border border-red-300 text-xs font-bold text-red-900 hover:bg-red-100 whitespace-nowrap rounded-lg"
+                    >
+                      {isIndia ? 'Switch to COD' : 'Back to Checkout'}
+                    </Link>
+                    <button
+                      type="button"
+                      onClick={() => setErrorBanner(null)}
+                      className="px-4 py-2 bg-[#8F2420] text-white text-xs font-bold hover:bg-[#741C19] whitespace-nowrap cursor-pointer rounded-lg"
+                    >
+                      Try Again
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           )}

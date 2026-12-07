@@ -10,6 +10,7 @@ import {
   parseContentRangeTotal,
   parseJsonBody,
   parsePaginationParams,
+  safeDecodeURIComponent,
 } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
 import { isSupabaseConfigured, recordAuditLog, runtimeState, supabaseAdminFetch } from '../lib/state';
@@ -48,8 +49,8 @@ function findCatalogProduct(productId?: string, productSlug?: string): Product |
   return null;
 }
 
-async function syncEnquiryToSupabase(env: Env, enquiry: Record<string, unknown>): Promise<void> {
-  if (!isSupabaseConfigured(env)) return;
+async function syncEnquiryToSupabase(env: Env, enquiry: Record<string, unknown>): Promise<boolean> {
+  if (!isSupabaseConfigured(env)) return true;
 
   // Primary table defined in migrations 0001 + 0004: `bulk_enquiries`
   const primaryRes = await supabaseAdminFetch(env, 'bulk_enquiries?on_conflict=reference_id', {
@@ -78,10 +79,10 @@ async function syncEnquiryToSupabase(env: Env, enquiry: Record<string, unknown>)
     }),
   });
 
-  if (primaryRes && primaryRes.ok) return;
+  if (primaryRes && primaryRes.ok) return true;
 
   // Backward compatibility if an older environment uses `enquiries`
-  await supabaseAdminFetch(env, 'enquiries', {
+  const fallbackRes = await supabaseAdminFetch(env, 'enquiries', {
     method: 'POST',
     headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
     body: JSON.stringify({
@@ -94,6 +95,8 @@ async function syncEnquiryToSupabase(env: Env, enquiry: Record<string, unknown>)
       updated_at: String(enquiry.updatedAt || new Date().toISOString()),
     }),
   });
+
+  return Boolean(fallbackRes && fallbackRes.ok);
 }
 
 export async function handleEnquiryRoutes(
@@ -288,12 +291,19 @@ export async function handleEnquiryRoutes(
       payload: normalizedPayload,
     };
 
+    const persisted = await syncEnquiryToSupabase(env, record);
+    if (!persisted) {
+      return jsonError(
+        'Could not submit your enquiry right now. Please try again shortly.',
+        502,
+        'ENQUIRY_PERSIST_FAILED',
+      );
+    }
+
     runtimeState.enquiries.unshift(record);
     if (runtimeState.enquiries.length > 250) {
       runtimeState.enquiries = runtimeState.enquiries.slice(0, 250);
     }
-
-    await syncEnquiryToSupabase(env, record);
 
     await recordAuditLog(env, {
       actorRole: 'system',
@@ -433,7 +443,8 @@ export async function handleEnquiryRoutes(
     const guard = await requireAdmin(request, env, 'enquiries:manage');
     if (!guard.authorized) return guard.response;
 
-    const referenceId = decodeURIComponent(pathname.slice('/api/admin/enquiries/'.length)).trim();
+    const decodedRef = safeDecodeURIComponent(pathname.slice('/api/admin/enquiries/'.length));
+    const referenceId = decodedRef ? decodedRef.trim() : '';
     if (!referenceId) {
       return jsonError('Enquiry referenceId is required.', 400, 'MISSING_REFERENCE_ID');
     }
@@ -476,14 +487,17 @@ export async function handleEnquiryRoutes(
       updated.adminNotes = parsed.data.adminNotes.trim().slice(0, 1000);
     }
 
+    const persisted = await syncEnquiryToSupabase(env, updated);
+    if (!persisted) {
+      return jsonError('Could not save enquiry update.', 502, 'ENQUIRY_PERSIST_FAILED');
+    }
+
     const idx = runtimeState.enquiries.findIndex((e) => String(e.referenceId) === referenceId);
     if (idx >= 0) {
       runtimeState.enquiries[idx] = updated;
     } else {
       runtimeState.enquiries.unshift(updated);
     }
-
-    await syncEnquiryToSupabase(env, updated);
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,

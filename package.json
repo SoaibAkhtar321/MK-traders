@@ -57,5 +57,8 @@
   },
   "keywords": [],
   "author": "",
+  "overrides": {
+    "terser": ">=5.51.3"
+  },
   "license": "ISC"
 }

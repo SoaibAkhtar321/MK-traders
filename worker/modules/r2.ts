@@ -1,6 +1,12 @@
 import { randomHex } from '../lib/crypto';
 import { assertProductionPersistence } from '../lib/env';
-import { jsonError, jsonResponse, parseJsonBody, sanitizeSlug } from '../lib/http';
+import {
+  jsonError,
+  jsonResponse,
+  parseJsonBody,
+  safeDecodeURIComponent,
+  sanitizeSlug,
+} from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
 import { recordAuditLog, runtimeState, supabaseAdminFetch } from '../lib/state';
 import type { Env } from '../types';
@@ -231,7 +237,10 @@ export async function handleR2Routes(
 ): Promise<Response | null> {
   // 1. Public read route for approved public media prefixes (products/, categories/, banners/, uploads/)
   if (pathname.startsWith('/api/media/') && (request.method === 'GET' || request.method === 'HEAD')) {
-    const objectKey = decodeURIComponent(pathname.slice('/api/media/'.length));
+    const objectKey = safeDecodeURIComponent(pathname.slice('/api/media/'.length));
+    if (objectKey === null) {
+      return jsonError('Invalid media object path encoding.', 400, 'INVALID_MEDIA_PATH');
+    }
     if (!isApprovedPublicKey(objectKey)) {
       return jsonError('Invalid or restricted media object path.', 403, 'FORBIDDEN_MEDIA_PATH');
     }
@@ -247,9 +256,15 @@ export async function handleR2Routes(
 
     const headers = new Headers();
     object.writeHttpMetadata(headers);
+    const servedMime = (headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!ALLOWED_MIME_TYPES[servedMime]) {
+      headers.set('Content-Type', 'application/octet-stream');
+    }
     headers.set('etag', object.httpEtag);
     headers.set('Cache-Control', 'public, max-age=31536000, immutable');
     headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
+    headers.set('Cross-Origin-Resource-Policy', 'same-site');
 
     return new Response(request.method === 'HEAD' ? null : object.body, {
       status: 200,
@@ -444,7 +459,10 @@ export async function handleR2Routes(
       return jsonError('Cloudflare R2 binding is not configured.', 503, 'R2_NOT_BOUND');
     }
 
-    const objectKey = decodeURIComponent(pathname.slice('/api/admin/uploads/r2/'.length));
+    const objectKey = safeDecodeURIComponent(pathname.slice('/api/admin/uploads/r2/'.length));
+    if (objectKey === null) {
+      return jsonError('Invalid media object path encoding.', 400, 'INVALID_MEDIA_PATH');
+    }
     if (!isApprovedPublicKey(objectKey)) {
       return jsonError('Cannot delete outside approved media folders.', 403, 'FORBIDDEN_MEDIA_PATH');
     }

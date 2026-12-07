@@ -35,6 +35,14 @@ export interface TotpFactorSummary {
   status: string;
 }
 
+export interface TotpEnrollmentData {
+  factorId: string;
+  qrCode: string;
+  secret: string;
+  uri: string;
+  friendlyName: string;
+}
+
 const POST_AUTH_REDIRECT_KEY = 'mk_traders_post_auth_redirect_v1';
 
 const PENDING_MSG =
@@ -374,6 +382,58 @@ export const authService = {
   },
 
   /**
+   * Starts in-app TOTP authenticator enrollment for an authenticated user (e.g., first-time admin MFA setup).
+   */
+  async enrollTotpFactor(
+    friendlyName = 'MK Traders Admin',
+  ): Promise<AuthActionResult<TotpEnrollmentData>> {
+    if (!supabase) return { ok: false, integrationPending: true, error: PENDING_MSG };
+    try {
+      // Remove any stale unverified TOTP factors so re-enrollment does not collide on friendlyName
+      const existing = await supabase.auth.mfa.listFactors().catch(() => null);
+      const unverifiedTotp = (existing?.data?.all || []).filter(
+        (f) => f.factor_type === 'totp' && f.status === 'unverified',
+      );
+      for (const stale of unverifiedTotp) {
+        await supabase.auth.mfa.unenroll({ factorId: stale.id }).catch(() => null);
+      }
+
+      const { data, error } = await supabase.auth.mfa.enroll({
+        factorType: 'totp',
+        friendlyName,
+      });
+      if (error || !data || !data.totp) {
+        return {
+          ok: false,
+          error: error?.message || 'Could not start authenticator enrollment.',
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          factorId: data.id,
+          qrCode: data.totp.qr_code,
+          secret: data.totp.secret,
+          uri: data.totp.uri,
+          friendlyName: data.friendly_name || friendlyName,
+        },
+      };
+    } catch {
+      return { ok: false, error: 'Unable to enroll TOTP authenticator right now.' };
+    }
+  },
+
+  /**
+   * Confirms a newly enrolled TOTP factor with its first 6-digit code and elevates session to AAL2.
+   */
+  async verifyTotpEnrollment(
+    factorId: string,
+    code: string,
+  ): Promise<AuthActionResult<{ accessToken: string }>> {
+    return this.verifyTotpCode(factorId, code);
+  },
+
+  /**
    * Routes customer sign-up through the rate-limited, Turnstile-verified `/api/auth/signup` proxy.
    */
   async signUpWithEmail(payload: {
@@ -530,16 +590,43 @@ export const authService = {
     return { ok: true };
   },
 
-  async resendVerificationEmail(email: string): Promise<AuthActionResult> {
+  async resendVerificationEmail(
+    email: string,
+    turnstileToken?: string | null,
+  ): Promise<AuthActionResult> {
     if (!supabase) {
       return { ok: false, integrationPending: true, error: PENDING_MSG };
     }
-    const { error } = await supabase.auth.resend({
-      type: 'signup',
-      email: email.trim(),
-    });
-    if (error) return { ok: false, error: error.message };
-    return { ok: true };
+    const emailRedirectTo =
+      typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : undefined;
+    try {
+      const res = await fetch('/api/auth/resend-verification', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          emailRedirectTo,
+          turnstileToken: turnstileToken || undefined,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        code?: string;
+      };
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data.code,
+          integrationPending: data.code === 'AUTH_CONFIG_PENDING',
+          error: data.error || 'Could not resend verification email.',
+        };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Unable to reach email verification service right now.' };
+    }
   },
 
   async updateUserProfile(
@@ -586,7 +673,17 @@ export const authService = {
     return { ok: true };
   },
 
-  async logout(): Promise<AuthActionResult> {
+  async logout(options?: { revokeAdminToken?: string | null }): Promise<AuthActionResult> {
+    if (options?.revokeAdminToken) {
+      try {
+        await fetch('/api/admin/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${options.revokeAdminToken}` },
+        });
+      } catch {
+        // Best-effort server revocation; always proceed to clear local Supabase session
+      }
+    }
     if (!supabase) return { ok: true };
     const { error } = await supabase.auth.signOut();
     if (error) return { ok: false, error: error.message };

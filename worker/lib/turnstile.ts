@@ -85,6 +85,25 @@ export async function verifyTurnstileToken(
       };
     }
 
+    if (isProd && typeof result.hostname === 'string' && result.hostname.trim() && env.APP_URL?.trim()) {
+      try {
+        const expectedHost = new URL(env.APP_URL.trim()).hostname.toLowerCase();
+        const actualHost = result.hostname.trim().toLowerCase();
+        if (expectedHost && actualHost !== expectedHost) {
+          return {
+            ok: false,
+            response: jsonError(
+              'Security verification domain mismatch. Please reload the page and try again.',
+              403,
+              'TURNSTILE_HOSTNAME_MISMATCH',
+            ),
+          };
+        }
+      } catch {
+        // Ignore malformed APP_URL
+      }
+    }
+
     return { ok: true };
   } catch {
     return {

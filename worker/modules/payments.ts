@@ -24,11 +24,11 @@ import { resolveServerFxRateTable } from '../lib/fxRates';
 import { attachBaseline } from '../lib/orderConcurrency';
 import {
   buildPaginationMeta,
-  isValidEmail,
   jsonError,
   jsonResponse,
   parseJsonBody,
   parsePaginationParams,
+  safeDecodeURIComponent,
 } from '../lib/http';
 import {
   capturePayPalOrder,
@@ -89,11 +89,13 @@ import { isEmailConfigured, sendOrderNotification } from './notifications';
 import { dispatchAdminAlertPush, dispatchCustomerOrderPush } from './push';
 import {
   ORDER_STALE_WRITE_CODE,
+  computeOrderRequestHash,
   createAuthoritativeOrder,
   findOrderByNumber,
   stripSensitiveOrderFields,
   updateAuthoritativeOrder,
   validateAndPriceOrderItems,
+  validateCustomerAddress,
 } from './orders';
 
 const ALLOWED_METHODS: PaymentMethodKey[] = [
@@ -7538,7 +7540,8 @@ export async function handlePaymentRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const reconId = decodeURIComponent(reconResolveMatch[1] || '').trim();
+    const decodedReconId = safeDecodeURIComponent(reconResolveMatch[1] || '');
+    const reconId = decodedReconId ? decodedReconId.trim() : '';
     if (!reconId) {
       return jsonError('Invalid reconciliation record ID.', 400, 'INVALID_RECON_ID');
     }
@@ -7707,31 +7710,25 @@ export async function handlePaymentRoutes(
       );
     }
 
-    if (
-      rawItems.length === 0 ||
-      !customer ||
-      typeof customer.fullName !== 'string' ||
-      !customer.fullName.trim() ||
-      (emailVal && !isValidEmail(emailVal))
-    ) {
-      return jsonError(
-        'Valid order items and customer contact details are required.',
+    const customerCheck = validateCustomerAddress(body.customer);
+    if (rawItems.length === 0 || !customerCheck.ok) {
+      return jsonResponse(
+        {
+          error: !customerCheck.ok
+            ? customerCheck.message
+            : 'Valid order items and customer contact details are required.',
+          code: 'INVALID_ORDER_PAYLOAD',
+          ...(!customerCheck.ok ? { fieldErrors: customerCheck.fieldErrors } : {}),
+        },
         400,
-        'INVALID_ORDER_PAYLOAD',
       );
     }
+    const validatedCustomer = customerCheck.customer;
 
     // Authoritative server-side price, MOQ, stock, promo, shipping, and tax calculation (Supabase-backed in prod)
-    const countryCode =
-      typeof customer.countryCode === 'string' && customer.countryCode.trim()
-        ? customer.countryCode.trim().toUpperCase().slice(0, 6)
-        : 'IN';
+    const countryCode = validatedCustomer.countryCode || 'IN';
     const customerCountryName =
-      typeof customer.countryName === 'string' && customer.countryName.trim()
-        ? customer.countryName.trim()
-        : countryCode === 'IN'
-        ? 'India'
-        : countryCode;
+      validatedCustomer.countryName || (countryCode === 'IN' ? 'India' : countryCode);
     const shippingMethod = String(body.shippingMethod || 'domestic_standard');
     const priced = await validateAndPriceOrderItems(env, rawItems, {
       shippingMethod,
@@ -7769,520 +7766,599 @@ export async function handlePaymentRoutes(
     const settlementAmountSubunits = currencyResolution.settlementAmountSubunits;
     const fxQuote = currencyResolution.fxQuote;
 
-    const billingAddress =
-      body.billingAddress && typeof body.billingAddress === 'object' && !Array.isArray(body.billingAddress)
-        ? (body.billingAddress as Record<string, unknown>)
-        : null;
+    const rawIdempotencyKey =
+      request.headers.get('idempotency-key')?.trim() ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '');
+    const idempotencyKey = rawIdempotencyKey ? rawIdempotencyKey.slice(0, 128) : '';
 
-    const orderNumber = generateOrderNumber();
-    const guestAccessToken = randomHex(32);
-    const guestAccessTokenHash = await sha256Hex(guestAccessToken);
-    const verifiedUserId = verifiedCustomer ? verifiedCustomer.id : null;
-    const isGuestOrder = !verifiedUserId;
-
-    const draftOrder: Record<string, unknown> = {
-      orderNumber,
-      guestAccessTokenHash,
-      isGuestOrder,
-      userId: verifiedUserId,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      status: method === 'bank_transfer' ? 'order_placed' : 'pending_payment',
-      fulfillmentStatus: 'pending',
-      paymentStatus: 'pending',
-      paymentProvider: targetProvider,
-      currency: paymentCurrency,
-      catalogCurrency: 'INR',
-      paymentCurrency,
-      presentmentCurrency: paymentCurrency,
-      presentmentAmountSubunits: providerAmountSubunits,
-      providerCurrency,
-      providerAmountSubunits,
-      baseAmountINR: totalINR,
-      baseAmountSubunits: settlementAmountSubunits,
-      settlementCurrency: 'INR',
-      settlementAmountSubunits,
-      fxRate: fxQuote.rate,
-      fxRateUsed: fxQuote.rate,
-      fxRateSource: fxQuote.source,
-      fxRateTimestamp: fxQuote.timestamp,
-      disputeStatus: 'none',
-      items: verifiedItems,
-      customer,
-      ...(billingAddress ? { billingAddress } : {}),
-      shippingMethod,
-      shippingLabel: String(body.shippingLabel || 'Standard Domestic Courier'),
+    const baseRequestHash = await computeOrderRequestHash({
+      items: priced.items.map((it) => ({
+        productId: it.productId,
+        variantId: it.variantId,
+        quantity: it.quantity,
+      })),
+      customer: {
+        fullName: validatedCustomer.fullName,
+        phone: validatedCustomer.phone,
+        email: validatedCustomer.email,
+        postalCode: validatedCustomer.postalCode,
+        countryCode: validatedCustomer.countryCode,
+      },
       paymentMethod: method,
-      paymentLabel: String(body.paymentLabel || method),
-      orderNotes: typeof body.orderNotes === 'string' ? body.orderNotes.slice(0, 600) : '',
-      subtotalINR: computedSubtotalINR,
-      discountINR,
+      shippingMethod,
       promoCode: appliedPromoCode,
-      shippingINR,
-      taxINR,
-      totalINR,
-      refundedINR: 0,
-    };
+    });
+    const paymentCreateHash = await sha256Hex(
+      `${baseRequestHash}|${targetProvider}|${providerCurrency}|${providerAmountSubunits}`,
+    );
 
-    const verifiedPricingPayload = {
-      catalogCurrency: 'INR' as const,
-      subtotalINR: computedSubtotalINR,
-      discountINR,
-      shippingINR,
-      taxINR,
-      totalINR,
-      paymentCurrency,
-      providerCurrency,
-      providerAmountSubunits,
-      formattedPayableAmount: formatCurrencyMinorUnits(providerAmountSubunits, providerCurrency),
-      settlementCurrency: 'INR' as const,
-      fxRate: fxQuote.rate,
-      fxRateSource: fxQuote.source,
-      fxRateTimestamp: fxQuote.timestamp,
-    };
+    const runPaymentOrderCreation = async (): Promise<Response> => {
+      if (idempotencyKey) {
+        const nowMs = Date.now();
+        for (const [k, v] of runtimeState.paymentCreateIdempotency.entries()) {
+          if (nowMs - v.createdAt > 30 * 60 * 1000) {
+            runtimeState.paymentCreateIdempotency.delete(k);
+          }
+        }
+        const existingIdemp = runtimeState.paymentCreateIdempotency.get(idempotencyKey);
+        if (existingIdemp) {
+          if (existingIdemp.requestHash !== paymentCreateHash) {
+            return jsonError(
+              'Idempotency-Key was already used with different checkout items, currency, or payment details.',
+              409,
+              'IDEMPOTENCY_CONFLICT',
+            );
+          }
+          return jsonResponse({ ...existingIdemp.responseBody, idempotentReplay: true });
+        }
+      }
 
-    try {
-      // 1. Live Razorpay Order Creation (Domestic INR + Multi-Currency International when activated)
-      if (targetProvider === 'razorpay') {
-        const keyId = env.RAZORPAY_KEY_ID!.trim();
-        const keySecret = env.RAZORPAY_KEY_SECRET!.trim();
-        const auth = btoa(`${keyId}:${keySecret}`);
+      const billingAddress =
+        body.billingAddress && typeof body.billingAddress === 'object' && !Array.isArray(body.billingAddress)
+          ? (body.billingAddress as Record<string, unknown>)
+          : null;
 
-        const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
-          method: 'POST',
-          headers: {
-            Authorization: `Basic ${auth}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            amount: providerAmountSubunits,
-            currency: providerCurrency,
-            receipt: orderNumber,
-            notes: {
-              order_number: orderNumber,
-              customer_name: String(customer.fullName).slice(0, 120),
-              customer_email: emailVal.slice(0, 120),
-              payment_method_hint: method,
-              catalog_currency: 'INR',
-              payment_currency: paymentCurrency,
-              fx_rate: String(fxQuote.rate),
-              fx_source: fxQuote.source,
+      const orderNumber = generateOrderNumber();
+      const guestAccessToken = randomHex(32);
+      const guestAccessTokenHash = await sha256Hex(guestAccessToken);
+      const verifiedUserId = verifiedCustomer ? verifiedCustomer.id : null;
+      const isGuestOrder = !verifiedUserId;
+
+      const draftOrder: Record<string, unknown> = {
+        orderNumber,
+        guestAccessTokenHash,
+        isGuestOrder,
+        userId: verifiedUserId,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        status: method === 'bank_transfer' ? 'order_placed' : 'pending_payment',
+        fulfillmentStatus: 'pending',
+        paymentStatus: 'pending',
+        paymentProvider: targetProvider,
+        currency: paymentCurrency,
+        catalogCurrency: 'INR',
+        paymentCurrency,
+        presentmentCurrency: paymentCurrency,
+        presentmentAmountSubunits: providerAmountSubunits,
+        providerCurrency,
+        providerAmountSubunits,
+        baseAmountINR: totalINR,
+        baseAmountSubunits: settlementAmountSubunits,
+        settlementCurrency: 'INR',
+        settlementAmountSubunits,
+        fxRate: fxQuote.rate,
+        fxRateUsed: fxQuote.rate,
+        fxRateSource: fxQuote.source,
+        fxRateTimestamp: fxQuote.timestamp,
+        disputeStatus: 'none',
+        items: verifiedItems,
+        customer: validatedCustomer,
+        ...(billingAddress ? { billingAddress } : {}),
+        shippingMethod,
+        shippingLabel: String(body.shippingLabel || 'Standard Domestic Courier'),
+        paymentMethod: method,
+        paymentLabel: String(body.paymentLabel || method),
+        orderNotes: typeof body.orderNotes === 'string' ? body.orderNotes.slice(0, 600) : '',
+        subtotalINR: computedSubtotalINR,
+        discountINR,
+        promoCode: appliedPromoCode,
+        shippingINR,
+        taxINR,
+        totalINR,
+        refundedINR: 0,
+      };
+
+      const verifiedPricingPayload = {
+        catalogCurrency: 'INR' as const,
+        subtotalINR: computedSubtotalINR,
+        discountINR,
+        shippingINR,
+        taxINR,
+        totalINR,
+        paymentCurrency,
+        providerCurrency,
+        providerAmountSubunits,
+        formattedPayableAmount: formatCurrencyMinorUnits(providerAmountSubunits, providerCurrency),
+        settlementCurrency: 'INR' as const,
+        fxRate: fxQuote.rate,
+        fxRateSource: fxQuote.source,
+        fxRateTimestamp: fxQuote.timestamp,
+      };
+
+      const rememberIdempotentResponse = (payloadObj: Record<string, unknown>) => {
+        if (idempotencyKey) {
+          runtimeState.paymentCreateIdempotency.set(idempotencyKey, {
+            requestHash: paymentCreateHash,
+            responseBody: payloadObj,
+            createdAt: Date.now(),
+          });
+        }
+        return jsonResponse(payloadObj);
+      };
+
+      try {
+        // 1. Live Razorpay Order Creation (Domestic INR + Multi-Currency International when activated)
+        if (targetProvider === 'razorpay') {
+          const keyId = env.RAZORPAY_KEY_ID!.trim();
+          const keySecret = env.RAZORPAY_KEY_SECRET!.trim();
+          const auth = btoa(`${keyId}:${keySecret}`);
+
+          const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${auth}`,
+              'Content-Type': 'application/json',
             },
-          }),
-        });
+            body: JSON.stringify({
+              amount: providerAmountSubunits,
+              currency: providerCurrency,
+              receipt: orderNumber,
+              notes: {
+                order_number: orderNumber,
+                customer_name: validatedCustomer.fullName.slice(0, 120),
+                customer_email: validatedCustomer.email.slice(0, 120),
+                payment_method_hint: method,
+                catalog_currency: 'INR',
+                payment_currency: paymentCurrency,
+                fx_rate: String(fxQuote.rate),
+                fx_source: fxQuote.source,
+              },
+            }),
+          });
 
-        const rzpData = (await rzpRes.json()) as { id?: string; error?: { description?: string } };
-        if (!rzpRes.ok || !rzpData.id) {
-          return jsonError(
-            rzpData?.error?.description || 'Razorpay order creation failed. Check API credentials.',
-            502,
-            'RAZORPAY_CREATE_FAILED',
-          );
-        }
+          const rzpData = (await rzpRes.json()) as { id?: string; error?: { description?: string } };
+          if (!rzpRes.ok || !rzpData.id) {
+            return jsonError(
+              rzpData?.error?.description || 'Razorpay order creation failed. Check API credentials.',
+              502,
+              'RAZORPAY_CREATE_FAILED',
+            );
+          }
 
-        const rsv = await reserveStockForPendingPayment(env, rzpData.id, orderNumber, verifiedItems);
-        if (!rsv.ok) {
-          return jsonError(rsv.message, rsv.status, rsv.code);
-        }
+          const rsv = await reserveStockForPendingPayment(env, rzpData.id, orderNumber, verifiedItems);
+          if (!rsv.ok) {
+            return jsonError(rsv.message, rsv.status, rsv.code);
+          }
 
-        const pendingOrder = { ...draftOrder, gatewayOrderId: rzpData.id };
-        const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
-        const ledgerRes = await upsertPaymentLedger(env, {
-          orderId: persisted.orderId,
-          orderNumber,
-          provider: 'razorpay',
-          gatewayOrderId: rzpData.id,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          status: 'initiated',
-          rawMeta: {
-            method,
-            paymentCurrency,
+          const pendingOrder = { ...draftOrder, gatewayOrderId: rzpData.id };
+          const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
+          const ledgerRes = await upsertPaymentLedger(env, {
+            orderId: persisted.orderId,
+            orderNumber,
+            provider: 'razorpay',
+            gatewayOrderId: rzpData.id,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            status: 'initiated',
+            rawMeta: {
+              method,
+              paymentCurrency,
+              providerCurrency,
+              settlementCurrency: 'INR',
+              fxRate: fxQuote.rate,
+              fxRateSource: fxQuote.source,
+            },
+          });
+          if (!ledgerRes.ok) {
+            await releaseStockReservationForPayment(env, rzpData.id, 'Payment ledger creation failed');
+            return jsonError(
+              ledgerRes.error || 'Unable to record payment attempt.',
+              503,
+              'PAYMENT_LEDGER_FAILED',
+            );
+          }
+
+          const saved = await savePendingPaymentSession(env, {
+            orderNumber,
+            provider: 'razorpay',
+            gatewayOrderId: rzpData.id,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
             providerCurrency,
+            catalogCurrency: 'INR',
             settlementCurrency: 'INR',
             fxRate: fxQuote.rate,
             fxRateSource: fxQuote.source,
-          },
-        });
-        if (!ledgerRes.ok) {
-          await releaseStockReservationForPayment(env, rzpData.id, 'Payment ledger creation failed');
-          return jsonError(
-            ledgerRes.error || 'Unable to record payment attempt.',
-            503,
-            'PAYMENT_LEDGER_FAILED',
-          );
-        }
-
-        const saved = await savePendingPaymentSession(env, {
-          orderNumber,
-          provider: 'razorpay',
-          gatewayOrderId: rzpData.id,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          providerCurrency,
-          catalogCurrency: 'INR',
-          settlementCurrency: 'INR',
-          fxRate: fxQuote.rate,
-          fxRateSource: fxQuote.source,
-          fxRateTimestamp: fxQuote.timestamp,
-          method,
-          createdAt: Date.now(),
-          guestAccessToken,
-          guestAccessTokenHash,
-          draftOrder: persisted.order,
-        });
-        if (!saved) {
-          await releaseStockReservationForPayment(env, rzpData.id, 'Payment session save failed');
-          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
-        }
-
-        return jsonResponse({
-          mode: 'live',
-          provider: 'razorpay',
-          orderNumber,
-          gatewayOrderId: rzpData.id,
-          razorpayKeyId: keyId,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          verifiedPricing: verifiedPricingPayload,
-        });
-      }
-
-      // 2. Live PayPal Orders v2 Creation (Independent International Provider)
-      if (targetProvider === 'paypal') {
-        const appBase = env.APP_URL?.trim().replace(/\/+$/, '') || 'http://localhost:3000';
-        const idempotencyKey =
-          request.headers.get('idempotency-key')?.trim() || `mkt-pp-${orderNumber}`;
-
-        const ppOrder = await createPayPalOrder({
-          env,
-          orderNumber,
-          currency: providerCurrency,
-          amountSubunits: providerAmountSubunits,
-          returnUrl: `${appBase}/payment?paypal_return=1&order=${encodeURIComponent(orderNumber)}`,
-          cancelUrl: `${appBase}/payment?paypal_cancelled=1&order=${encodeURIComponent(orderNumber)}`,
-          idempotencyKey,
-        });
-
-        if (!ppOrder.ok) {
-          return jsonError(ppOrder.error, 502, 'PAYPAL_CREATE_FAILED');
-        }
-
-        const rsv = await reserveStockForPendingPayment(env, ppOrder.gatewayOrderId, orderNumber, verifiedItems);
-        if (!rsv.ok) {
-          return jsonError(rsv.message, rsv.status, rsv.code);
-        }
-
-        const pendingOrder = { ...draftOrder, gatewayOrderId: ppOrder.gatewayOrderId };
-        const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
-        const ledgerRes = await upsertPaymentLedger(env, {
-          orderId: persisted.orderId,
-          orderNumber,
-          provider: 'paypal',
-          gatewayOrderId: ppOrder.gatewayOrderId,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          status: 'initiated',
-          rawMeta: {
+            fxRateTimestamp: fxQuote.timestamp,
             method,
-            paypalStatus: ppOrder.status,
+            createdAt: Date.now(),
+            guestAccessToken,
+            guestAccessTokenHash,
+            draftOrder: persisted.order,
+          });
+          if (!saved) {
+            await releaseStockReservationForPayment(env, rzpData.id, 'Payment session save failed');
+            return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+          }
+
+          return rememberIdempotentResponse({
+            mode: 'live',
+            provider: 'razorpay',
+            orderNumber,
+            gatewayOrderId: rzpData.id,
+            razorpayKeyId: keyId,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            verifiedPricing: verifiedPricingPayload,
+          });
+        }
+
+        // 2. Live PayPal Orders v2 Creation (Independent International Provider)
+        if (targetProvider === 'paypal') {
+          const appBase = env.APP_URL?.trim().replace(/\/+$/, '') || 'http://localhost:3000';
+          const ppIdempotencyKey = idempotencyKey || `mkt-pp-${orderNumber}`;
+
+          const ppOrder = await createPayPalOrder({
+            env,
+            orderNumber,
+            currency: providerCurrency,
+            amountSubunits: providerAmountSubunits,
+            returnUrl: `${appBase}/payment?paypal_return=1&order=${encodeURIComponent(orderNumber)}`,
+            cancelUrl: `${appBase}/payment?paypal_cancelled=1&order=${encodeURIComponent(orderNumber)}`,
+            idempotencyKey: ppIdempotencyKey,
+          });
+
+          if (!ppOrder.ok) {
+            return jsonError(ppOrder.error, 502, 'PAYPAL_CREATE_FAILED');
+          }
+
+          const rsv = await reserveStockForPendingPayment(env, ppOrder.gatewayOrderId, orderNumber, verifiedItems);
+          if (!rsv.ok) {
+            return jsonError(rsv.message, rsv.status, rsv.code);
+          }
+
+          const pendingOrder = { ...draftOrder, gatewayOrderId: ppOrder.gatewayOrderId };
+          const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
+          const ledgerRes = await upsertPaymentLedger(env, {
+            orderId: persisted.orderId,
+            orderNumber,
+            provider: 'paypal',
+            gatewayOrderId: ppOrder.gatewayOrderId,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            status: 'initiated',
+            rawMeta: {
+              method,
+              paypalStatus: ppOrder.status,
+              fxRate: fxQuote.rate,
+              fxRateSource: fxQuote.source,
+            },
+          });
+          if (!ledgerRes.ok) {
+            await releaseStockReservationForPayment(env, ppOrder.gatewayOrderId, 'Payment ledger creation failed');
+            return jsonError(
+              ledgerRes.error || 'Unable to record payment attempt.',
+              503,
+              'PAYMENT_LEDGER_FAILED',
+            );
+          }
+
+          const saved = await savePendingPaymentSession(env, {
+            orderNumber,
+            provider: 'paypal',
+            gatewayOrderId: ppOrder.gatewayOrderId,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            providerCurrency,
+            catalogCurrency: 'INR',
+            settlementCurrency: 'INR',
             fxRate: fxQuote.rate,
             fxRateSource: fxQuote.source,
-          },
-        });
-        if (!ledgerRes.ok) {
-          await releaseStockReservationForPayment(env, ppOrder.gatewayOrderId, 'Payment ledger creation failed');
-          return jsonError(
-            ledgerRes.error || 'Unable to record payment attempt.',
-            503,
-            'PAYMENT_LEDGER_FAILED',
-          );
+            fxRateTimestamp: fxQuote.timestamp,
+            method: 'paypal',
+            createdAt: Date.now(),
+            guestAccessToken,
+            guestAccessTokenHash,
+            draftOrder: persisted.order,
+          });
+          if (!saved) {
+            await releaseStockReservationForPayment(env, ppOrder.gatewayOrderId, 'Payment session save failed');
+            return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+          }
+
+          return rememberIdempotentResponse({
+            mode: 'live',
+            provider: 'paypal',
+            orderNumber,
+            gatewayOrderId: ppOrder.gatewayOrderId,
+            paypalClientId: env.PAYPAL_CLIENT_ID?.trim() || null,
+            paypalApproveUrl: ppOrder.approveUrl,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            verifiedPricing: verifiedPricingPayload,
+          });
         }
 
-        const saved = await savePendingPaymentSession(env, {
-          orderNumber,
-          provider: 'paypal',
-          gatewayOrderId: ppOrder.gatewayOrderId,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          providerCurrency,
-          catalogCurrency: 'INR',
-          settlementCurrency: 'INR',
-          fxRate: fxQuote.rate,
-          fxRateSource: fxQuote.source,
-          fxRateTimestamp: fxQuote.timestamp,
-          method: 'paypal',
-          createdAt: Date.now(),
-          guestAccessToken,
-          guestAccessTokenHash,
-          draftOrder: persisted.order,
-        });
-        if (!saved) {
-          await releaseStockReservationForPayment(env, ppOrder.gatewayOrderId, 'Payment session save failed');
-          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
-        }
+        // 3. Live Stripe PaymentIntent Creation (Gated behind STRIPE_INDIA_ELIGIBLE=true)
+        if (targetProvider === 'stripe') {
+          const stripeSecret = env.STRIPE_SECRET_KEY!.trim();
+          const params = new URLSearchParams({
+            amount: String(providerAmountSubunits),
+            currency: providerCurrency.toLowerCase(),
+            'automatic_payment_methods[enabled]': 'true',
+            'metadata[order_number]': orderNumber,
+            'metadata[payment_currency]': paymentCurrency,
+            ...(validatedCustomer.email ? { receipt_email: validatedCustomer.email } : {}),
+          });
 
-        return jsonResponse({
-          mode: 'live',
-          provider: 'paypal',
-          orderNumber,
-          gatewayOrderId: ppOrder.gatewayOrderId,
-          paypalClientId: env.PAYPAL_CLIENT_ID?.trim() || null,
-          paypalApproveUrl: ppOrder.approveUrl,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          verifiedPricing: verifiedPricingPayload,
-        });
-      }
-
-      // 3. Live Stripe PaymentIntent Creation (Gated behind STRIPE_INDIA_ELIGIBLE=true)
-      if (targetProvider === 'stripe') {
-        const stripeSecret = env.STRIPE_SECRET_KEY!.trim();
-        const params = new URLSearchParams({
-          amount: String(providerAmountSubunits),
-          currency: providerCurrency.toLowerCase(),
-          'automatic_payment_methods[enabled]': 'true',
-          'metadata[order_number]': orderNumber,
-          'metadata[payment_currency]': paymentCurrency,
-          ...(emailVal ? { receipt_email: emailVal } : {}),
-        });
-
-        const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${stripeSecret}`,
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: params.toString(),
-        });
-
-        const stripeData = (await stripeRes.json()) as {
-          id?: string;
-          client_secret?: string;
-          error?: { message?: string };
-        };
-        if (!stripeRes.ok || !stripeData.id || !stripeData.client_secret) {
-          return jsonError(
-            stripeData?.error?.message || 'Stripe PaymentIntent creation failed.',
-            502,
-            'STRIPE_CREATE_FAILED',
-          );
-        }
-
-        const rsv = await reserveStockForPendingPayment(env, stripeData.id, orderNumber, verifiedItems);
-        if (!rsv.ok) {
-          return jsonError(rsv.message, rsv.status, rsv.code);
-        }
-
-        const pendingOrder = { ...draftOrder, gatewayOrderId: stripeData.id };
-        const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
-        await upsertPaymentLedger(env, {
-          orderId: persisted.orderId,
-          orderNumber,
-          provider: 'stripe',
-          gatewayOrderId: stripeData.id,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          status: 'initiated',
-          rawMeta: { method, fxRate: fxQuote.rate, fxRateSource: fxQuote.source },
-        });
-
-        const saved = await savePendingPaymentSession(env, {
-          orderNumber,
-          provider: 'stripe',
-          gatewayOrderId: stripeData.id,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          providerCurrency,
-          catalogCurrency: 'INR',
-          settlementCurrency: 'INR',
-          fxRate: fxQuote.rate,
-          fxRateSource: fxQuote.source,
-          fxRateTimestamp: fxQuote.timestamp,
-          method,
-          createdAt: Date.now(),
-          guestAccessToken,
-          guestAccessTokenHash,
-          draftOrder: persisted.order,
-        });
-        if (!saved) {
-          await releaseStockReservationForPayment(env, stripeData.id, 'Payment session save failed');
-          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
-        }
-
-        return jsonResponse({
-          mode: 'live',
-          provider: 'stripe',
-          orderNumber,
-          gatewayOrderId: stripeData.id,
-          clientSecret: stripeData.client_secret,
-          stripePublishableKey: env.STRIPE_PUBLISHABLE_KEY?.trim() || null,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          verifiedPricing: verifiedPricingPayload,
-        });
-      }
-
-      // 4. Live Cashfree Order Creation (Domestic INR Only)
-      if (targetProvider === 'cashfree') {
-        const cfId = env.CASHFREE_CLIENT_ID!.trim();
-        const cfSecret = env.CASHFREE_CLIENT_SECRET!.trim();
-        const cfBase =
-          env.CASHFREE_ENV === 'production'
-            ? 'https://api.cashfree.com/pg/orders'
-            : 'https://sandbox.cashfree.com/pg/orders';
-
-        const cfRes = await fetch(cfBase, {
-          method: 'POST',
-          headers: {
-            'x-client-id': cfId,
-            'x-client-secret': cfSecret,
-            'x-api-version': '2023-08-01',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            order_id: orderNumber,
-            order_amount: totalINR,
-            order_currency: 'INR',
-            customer_details: {
-              customer_id: `cust_${randomHex(4)}`,
-              customer_name: String(customer.fullName).slice(0, 100),
-              customer_email: emailVal || 'guest@mktraders.in',
-              customer_phone:
-                String(customer.phone || '9999999999')
-                  .replace(/\D/g, '')
-                  .slice(-10) || '9999999999',
+          const stripeRes = await fetch('https://api.stripe.com/v1/payment_intents', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${stripeSecret}`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+              ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
             },
-          }),
-        });
+            body: params.toString(),
+          });
 
-        const cfData = (await cfRes.json()) as {
-          payment_session_id?: string;
-          message?: string;
-        };
-        if (!cfRes.ok || !cfData.payment_session_id) {
-          return jsonError(
-            cfData?.message || 'Cashfree order creation failed.',
-            502,
-            'CASHFREE_CREATE_FAILED',
-          );
+          const stripeData = (await stripeRes.json()) as {
+            id?: string;
+            client_secret?: string;
+            error?: { message?: string };
+          };
+          if (!stripeRes.ok || !stripeData.id || !stripeData.client_secret) {
+            return jsonError(
+              stripeData?.error?.message || 'Stripe PaymentIntent creation failed.',
+              502,
+              'STRIPE_CREATE_FAILED',
+            );
+          }
+
+          const rsv = await reserveStockForPendingPayment(env, stripeData.id, orderNumber, verifiedItems);
+          if (!rsv.ok) {
+            return jsonError(rsv.message, rsv.status, rsv.code);
+          }
+
+          const pendingOrder = { ...draftOrder, gatewayOrderId: stripeData.id };
+          const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
+          const ledgerRes = await upsertPaymentLedger(env, {
+            orderId: persisted.orderId,
+            orderNumber,
+            provider: 'stripe',
+            gatewayOrderId: stripeData.id,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            status: 'initiated',
+            rawMeta: { method, fxRate: fxQuote.rate, fxRateSource: fxQuote.source },
+          });
+          if (!ledgerRes.ok) {
+            await releaseStockReservationForPayment(env, stripeData.id, 'Payment ledger creation failed');
+            return jsonError(
+              ledgerRes.error || 'Unable to record payment attempt.',
+              503,
+              'PAYMENT_LEDGER_FAILED',
+            );
+          }
+
+          const saved = await savePendingPaymentSession(env, {
+            orderNumber,
+            provider: 'stripe',
+            gatewayOrderId: stripeData.id,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            providerCurrency,
+            catalogCurrency: 'INR',
+            settlementCurrency: 'INR',
+            fxRate: fxQuote.rate,
+            fxRateSource: fxQuote.source,
+            fxRateTimestamp: fxQuote.timestamp,
+            method,
+            createdAt: Date.now(),
+            guestAccessToken,
+            guestAccessTokenHash,
+            draftOrder: persisted.order,
+          });
+          if (!saved) {
+            await releaseStockReservationForPayment(env, stripeData.id, 'Payment session save failed');
+            return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+          }
+
+          return rememberIdempotentResponse({
+            mode: 'live',
+            provider: 'stripe',
+            orderNumber,
+            gatewayOrderId: stripeData.id,
+            clientSecret: stripeData.client_secret,
+            stripePublishableKey: env.STRIPE_PUBLISHABLE_KEY?.trim() || null,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            verifiedPricing: verifiedPricingPayload,
+          });
         }
 
-        const rsv = await reserveStockForPendingPayment(env, orderNumber, orderNumber, verifiedItems);
-        if (!rsv.ok) {
-          return jsonError(rsv.message, rsv.status, rsv.code);
+        // 4. Live Cashfree Order Creation (Domestic INR Only)
+        if (targetProvider === 'cashfree') {
+          const cfId = env.CASHFREE_CLIENT_ID!.trim();
+          const cfSecret = env.CASHFREE_CLIENT_SECRET!.trim();
+          const cfBase =
+            env.CASHFREE_ENV === 'production'
+              ? 'https://api.cashfree.com/pg/orders'
+              : 'https://sandbox.cashfree.com/pg/orders';
+
+          const cfRes = await fetch(cfBase, {
+            method: 'POST',
+            headers: {
+              'x-client-id': cfId,
+              'x-client-secret': cfSecret,
+              'x-api-version': '2023-08-01',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              order_id: orderNumber,
+              order_amount: totalINR,
+              order_currency: 'INR',
+              customer_details: {
+                customer_id: `cust_${randomHex(4)}`,
+                customer_name: validatedCustomer.fullName.slice(0, 100),
+                customer_email: validatedCustomer.email || 'guest@mktraders.in',
+                customer_phone:
+                  String(validatedCustomer.phone || '9999999999')
+                    .replace(/\D/g, '')
+                    .slice(-10) || '9999999999',
+              },
+            }),
+          });
+
+          const cfData = (await cfRes.json()) as {
+            payment_session_id?: string;
+            message?: string;
+          };
+          if (!cfRes.ok || !cfData.payment_session_id) {
+            return jsonError(
+              cfData?.message || 'Cashfree order creation failed.',
+              502,
+              'CASHFREE_CREATE_FAILED',
+            );
+          }
+
+          const rsv = await reserveStockForPendingPayment(env, orderNumber, orderNumber, verifiedItems);
+          if (!rsv.ok) {
+            return jsonError(rsv.message, rsv.status, rsv.code);
+          }
+
+          const pendingOrder = { ...draftOrder, gatewayOrderId: orderNumber };
+          const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
+          const ledgerRes = await upsertPaymentLedger(env, {
+            orderId: persisted.orderId,
+            orderNumber,
+            provider: 'cashfree',
+            gatewayOrderId: orderNumber,
+            amountSubunits: providerAmountSubunits,
+            currency: 'INR',
+            status: 'initiated',
+            rawMeta: { method },
+          });
+          if (!ledgerRes.ok) {
+            await releaseStockReservationForPayment(env, orderNumber, 'Payment ledger creation failed');
+            return jsonError(
+              ledgerRes.error || 'Unable to record payment attempt.',
+              503,
+              'PAYMENT_LEDGER_FAILED',
+            );
+          }
+
+          const saved = await savePendingPaymentSession(env, {
+            orderNumber,
+            provider: 'cashfree',
+            gatewayOrderId: orderNumber,
+            amountSubunits: providerAmountSubunits,
+            currency: 'INR',
+            providerCurrency: 'INR',
+            catalogCurrency: 'INR',
+            settlementCurrency: 'INR',
+            fxRate: 1,
+            fxRateSource: 'catalog-base',
+            fxRateTimestamp: fxQuote.timestamp,
+            method,
+            createdAt: Date.now(),
+            guestAccessToken,
+            guestAccessTokenHash,
+            draftOrder: persisted.order,
+          });
+          if (!saved) {
+            await releaseStockReservationForPayment(env, orderNumber, 'Payment session save failed');
+            return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+          }
+
+          return rememberIdempotentResponse({
+            mode: 'live',
+            provider: 'cashfree',
+            orderNumber,
+            gatewayOrderId: orderNumber,
+            paymentSessionId: cfData.payment_session_id,
+            amountSubunits: providerAmountSubunits,
+            currency: 'INR',
+            verifiedPricing: verifiedPricingPayload,
+          });
         }
 
-        const pendingOrder = { ...draftOrder, gatewayOrderId: orderNumber };
-        const persisted = await ensureOrderPersistedForPayment(env, pendingOrder, false);
-        await upsertPaymentLedger(env, {
-          orderId: persisted.orderId,
-          orderNumber,
-          provider: 'cashfree',
-          gatewayOrderId: orderNumber,
-          amountSubunits: providerAmountSubunits,
-          currency: 'INR',
-          status: 'initiated',
-          rawMeta: { method },
-        });
+        // 5. Domestic Bank Transfer / International SWIFT Wire Order (paymentStatus stays strictly 'pending')
+        if (targetProvider === 'bank_transfer') {
+          const refId = `bnk_ord_${randomHex(6)}`;
+          const saved = await savePendingPaymentSession(env, {
+            orderNumber,
+            provider: 'bank_transfer',
+            gatewayOrderId: refId,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            providerCurrency,
+            catalogCurrency: 'INR',
+            settlementCurrency: 'INR',
+            fxRate: fxQuote.rate,
+            fxRateSource: fxQuote.source,
+            fxRateTimestamp: fxQuote.timestamp,
+            method: 'bank_transfer',
+            createdAt: Date.now(),
+            guestAccessToken,
+            guestAccessTokenHash,
+            draftOrder: { ...draftOrder, gatewayOrderId: refId },
+          });
+          if (!saved) {
+            return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+          }
 
-        const saved = await savePendingPaymentSession(env, {
-          orderNumber,
-          provider: 'cashfree',
-          gatewayOrderId: orderNumber,
-          amountSubunits: providerAmountSubunits,
-          currency: 'INR',
-          providerCurrency: 'INR',
-          catalogCurrency: 'INR',
-          settlementCurrency: 'INR',
-          fxRate: 1,
-          fxRateSource: 'catalog-base',
-          fxRateTimestamp: fxQuote.timestamp,
-          method,
-          createdAt: Date.now(),
-          guestAccessToken,
-          guestAccessTokenHash,
-          draftOrder: persisted.order,
-        });
-        if (!saved) {
-          await releaseStockReservationForPayment(env, orderNumber, 'Payment session save failed');
-          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
+          return rememberIdempotentResponse({
+            mode: 'sandbox',
+            provider: 'bank_transfer',
+            orderNumber,
+            gatewayOrderId: refId,
+            amountSubunits: providerAmountSubunits,
+            currency: providerCurrency,
+            verifiedPricing: verifiedPricingPayload,
+            bankTransferInstructions: {
+              accountHolder: BUSINESS_CONFIG.bankTransferPlaceholders.accountName,
+              bankName: BUSINESS_CONFIG.bankTransferPlaceholders.bankName,
+              accountNumber: BUSINESS_CONFIG.bankTransferPlaceholders.accountNumber,
+              ifscCode: BUSINESS_CONFIG.bankTransferPlaceholders.ifscCode,
+              swiftCode: BUSINESS_CONFIG.bankTransferPlaceholders.swiftCode,
+              paymentReference: orderNumber,
+              expectedCurrency: providerCurrency,
+              expectedAmountFormatted: formatCurrencyMinorUnits(providerAmountSubunits, providerCurrency),
+            },
+          });
         }
 
-        return jsonResponse({
-          mode: 'live',
-          provider: 'cashfree',
-          orderNumber,
-          gatewayOrderId: orderNumber,
-          paymentSessionId: cfData.payment_session_id,
-          amountSubunits: providerAmountSubunits,
-          currency: 'INR',
-          verifiedPricing: verifiedPricingPayload,
-        });
+        return jsonError(
+          'Online payment gateway setup is pending.',
+          503,
+          'PAYMENT_SETUP_PENDING',
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Payment initialization failed.';
+        if (msg.includes('INSUFFICIENT_STOCK')) {
+          return jsonError(msg, 409, 'INSUFFICIENT_STOCK');
+        }
+        return jsonError(
+          'Unable to initialize payment order right now. Please try again.',
+          502,
+          'GATEWAY_NETWORK_ERROR',
+        );
       }
+    };
 
-      // 5. Domestic Bank Transfer / International SWIFT Wire Order (paymentStatus stays strictly 'pending')
-      if (targetProvider === 'bank_transfer') {
-        const refId = `bnk_ord_${randomHex(6)}`;
-        const saved = await savePendingPaymentSession(env, {
-          orderNumber,
-          provider: 'bank_transfer',
-          gatewayOrderId: refId,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          providerCurrency,
-          catalogCurrency: 'INR',
-          settlementCurrency: 'INR',
-          fxRate: fxQuote.rate,
-          fxRateSource: fxQuote.source,
-          fxRateTimestamp: fxQuote.timestamp,
-          method: 'bank_transfer',
-          createdAt: Date.now(),
-          guestAccessToken,
-          guestAccessTokenHash,
-          draftOrder: { ...draftOrder, gatewayOrderId: refId },
-        });
-        if (!saved) {
-          return jsonError('Unable to persist payment session. Please retry.', 503, 'SESSION_PERSIST_FAILED');
-        }
-
-        return jsonResponse({
-          mode: 'sandbox',
-          provider: 'bank_transfer',
-          orderNumber,
-          gatewayOrderId: refId,
-          amountSubunits: providerAmountSubunits,
-          currency: providerCurrency,
-          verifiedPricing: verifiedPricingPayload,
-          bankTransferInstructions: {
-            accountHolder: BUSINESS_CONFIG.bankTransferPlaceholders.accountName,
-            bankName: BUSINESS_CONFIG.bankTransferPlaceholders.bankName,
-            accountNumber: BUSINESS_CONFIG.bankTransferPlaceholders.accountNumber,
-            ifscCode: BUSINESS_CONFIG.bankTransferPlaceholders.ifscCode,
-            swiftCode: BUSINESS_CONFIG.bankTransferPlaceholders.swiftCode,
-            paymentReference: orderNumber,
-            expectedCurrency: providerCurrency,
-            expectedAmountFormatted: formatCurrencyMinorUnits(providerAmountSubunits, providerCurrency),
-          },
-        });
-      }
-
-      return jsonError(
-        'Online payment gateway setup is pending.',
-        503,
-        'PAYMENT_SETUP_PENDING',
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Payment initialization failed.';
-      if (msg.includes('INSUFFICIENT_STOCK')) {
-        return jsonError(msg, 409, 'INSUFFICIENT_STOCK');
-      }
-      return jsonError(
-        'Unable to initialize payment order right now. Please try again.',
-        502,
-        'GATEWAY_NETWORK_ERROR',
-      );
-    }
+    return idempotencyKey
+      ? withKeyLock(`pay_create:${idempotencyKey}`, runPaymentOrderCreation)
+      : runPaymentOrderCreation();
   }
 
   // 4. Verify Payment (Live Razorpay / Stripe / Cashfree or Pending Bank Transfer only)
@@ -8303,8 +8379,71 @@ export async function handlePaymentRoutes(
 
     const gatewayOrderId =
       typeof body.gatewayOrderId === 'string' ? body.gatewayOrderId.trim() : '';
-    const session = await getPendingPaymentSession(env, gatewayOrderId);
+    const session = gatewayOrderId ? await getPendingPaymentSession(env, gatewayOrderId) : null;
+
+    // Webhook-before-verify race recovery: if the webhook confirmed the payment and deleted
+    // the pending session before the browser callback arrived, verify cryptographic proof
+    // (or authenticated ownership) and return the already-confirmed order cleanly without
+    // mutating status or sending duplicate notifications.
     if (!session) {
+      if (gatewayOrderId) {
+        const existingLookup = await findOrderForWebhook(env, gatewayOrderId);
+        const existingOrder = existingLookup?.persistedInDb ? existingLookup.order : null;
+        if (
+          existingOrder &&
+          PAID_OR_REFUNDED_ORDER_STATUSES.has(String(existingOrder.paymentStatus || ''))
+        ) {
+          const provider = String(existingOrder.paymentProvider || '').toLowerCase();
+          if (provider === 'razorpay') {
+            const paymentId =
+              typeof body.razorpay_payment_id === 'string' ? body.razorpay_payment_id.trim() : '';
+            const orderId =
+              typeof body.razorpay_order_id === 'string' ? body.razorpay_order_id.trim() : '';
+            const signature =
+              typeof body.razorpay_signature === 'string' ? body.razorpay_signature.trim() : '';
+            const secret = env.RAZORPAY_KEY_SECRET?.trim() || '';
+            const existingPayId =
+              typeof existingOrder.gatewayPaymentId === 'string'
+                ? existingOrder.gatewayPaymentId.trim()
+                : '';
+            if (
+              secret &&
+              paymentId &&
+              orderId === gatewayOrderId &&
+              signature &&
+              (!existingPayId || existingPayId === paymentId)
+            ) {
+              const expectedSig = await hmacSha256Hex(secret, `${orderId}|${paymentId}`);
+              if (timingSafeEqualString(expectedSig, signature)) {
+                return jsonResponse({
+                  verified: true,
+                  alreadyVerified: true,
+                  transactionRef: paymentId,
+                  notificationSent: false,
+                  order: stripSensitiveOrderFields(existingOrder),
+                });
+              }
+            }
+          } else if (provider === 'paypal' || provider === 'stripe' || provider === 'cashfree') {
+            const verifiedCustomer = await verifySupabaseCustomerJwt(request, env);
+            const ownerMatches =
+              Boolean(verifiedCustomer?.id) &&
+              typeof existingOrder.userId === 'string' &&
+              existingOrder.userId === verifiedCustomer?.id;
+            if (ownerMatches) {
+              return jsonResponse({
+                verified: true,
+                alreadyVerified: true,
+                transactionRef:
+                  String(existingOrder.gatewayPaymentId || existingOrder.transactionRef || gatewayOrderId),
+                notificationSent: false,
+                order: stripSensitiveOrderFields(existingOrder),
+              });
+            }
+          }
+        }
+      }
+
       return jsonError(
         'Payment session not found or expired. Please retry checkout.',
         400,
@@ -8312,13 +8451,34 @@ export async function handlePaymentRoutes(
       );
     }
 
+    const commitStockWithAudit = async (orderNumber: string, providerName: string, gwOrderId: string) => {
+      const commitRes = await commitStockReservationForPayment(env, gwOrderId);
+      if (!commitRes.ok) {
+        console.error(
+          `[payments:verify] Stock commit failed after ${providerName} capture for ${orderNumber}:`,
+          commitRes.error || 'unknown error',
+        );
+        await recordAuditLog(env, {
+          actorRole: 'system',
+          action: 'stock_commit_attention_required',
+          entityType: 'inventory',
+          entityId: orderNumber,
+          changes: {
+            provider: providerName,
+            gatewayOrderId: gwOrderId,
+            error: commitRes.error || 'commit_failed',
+          },
+        });
+      }
+    };
+
     const customerObj = (session.draftOrder.customer || {}) as Record<string, unknown>;
     const customerEmail = String(customerObj.email || '');
     const customerName = String(customerObj.fullName || 'Customer');
     const trackingUrl = buildPublicTrackingUrl(env, session.orderNumber);
     const verifiedTotalINR = Number(session.draftOrder.totalINR) || 0;
 
-    // Razorpay HMAC-SHA256 Verification
+    // Razorpay HMAC-SHA256 + Server API Verification
     if (session.provider === 'razorpay') {
       const paymentId =
         typeof body.razorpay_payment_id === 'string' ? body.razorpay_payment_id.trim() : '';
@@ -8326,6 +8486,7 @@ export async function handlePaymentRoutes(
         typeof body.razorpay_order_id === 'string' ? body.razorpay_order_id.trim() : '';
       const signature =
         typeof body.razorpay_signature === 'string' ? body.razorpay_signature.trim() : '';
+      const keyId = env.RAZORPAY_KEY_ID?.trim() || '';
       const secret = env.RAZORPAY_KEY_SECRET?.trim() || '';
 
       if (!paymentId || !orderId || !signature || orderId !== session.gatewayOrderId) {
@@ -8357,20 +8518,152 @@ export async function handlePaymentRoutes(
         );
       }
 
-      const finalizedOrder = {
-        ...session.draftOrder,
-        status: 'confirmed_live',
-        paymentStatus: 'paid',
-        fulfillmentStatus: 'confirmed',
-        gatewayOrderId: orderId,
-        gatewayPaymentId: paymentId,
-        transactionRef: paymentId,
-        paymentLabel: `${String(session.draftOrder.paymentLabel)} · Razorpay (${paymentId})`,
-        updatedAt: new Date().toISOString(),
-      };
+      // Verify captured payment status, order_id, amount, and currency directly against Razorpay API
+      const expectedCurrency = String(session.providerCurrency || session.currency || 'INR').toUpperCase();
+      if (keyId && secret) {
+        const auth = btoa(`${keyId}:${secret}`);
+        let rzpPayRes: Response;
+        try {
+          rzpPayRes = await fetch(
+            `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
+            { headers: { Authorization: `Basic ${auth}` } },
+          );
+        } catch {
+          return jsonError(
+            'Unable to confirm Razorpay payment status right now. Please retry verification.',
+            502,
+            'RAZORPAY_VERIFY_UNAVAILABLE',
+          );
+        }
+
+        if (!rzpPayRes.ok) {
+          return jsonError(
+            'Could not verify Razorpay payment record with gateway. Please retry verification.',
+            502,
+            'RAZORPAY_VERIFY_FAILED',
+          );
+        }
+
+        const rzpPay = (await rzpPayRes.json().catch(() => ({}))) as {
+          id?: string;
+          order_id?: string;
+          status?: string;
+          amount?: number;
+          currency?: string;
+        };
+
+        if (rzpPay.order_id && rzpPay.order_id !== orderId) {
+          return jsonError(
+            'Razorpay payment does not belong to this order.',
+            400,
+            'ORDER_MISMATCH',
+          );
+        }
+        if (typeof rzpPay.amount === 'number' && rzpPay.amount !== session.amountSubunits) {
+          return jsonError(
+            'Verified Razorpay payment amount does not match order total.',
+            400,
+            'AMOUNT_MISMATCH',
+          );
+        }
+        if (rzpPay.currency && rzpPay.currency.toUpperCase() !== expectedCurrency) {
+          return jsonError(
+            'Verified Razorpay payment currency does not match order currency.',
+            400,
+            'CURRENCY_MISMATCH',
+          );
+        }
+
+        let paymentStatusFromGateway = String(rzpPay.status || '').toLowerCase();
+        if (paymentStatusFromGateway === 'authorized') {
+          try {
+            const capRes = await fetch(
+              `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/capture`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Basic ${auth}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  amount: session.amountSubunits,
+                  currency: expectedCurrency,
+                }),
+              },
+            );
+            if (capRes.ok) {
+              const capData = (await capRes.json().catch(() => ({}))) as { status?: string };
+              paymentStatusFromGateway = String(capData.status || 'captured').toLowerCase();
+            } else {
+              return jsonError(
+                'Razorpay payment is authorized but capture is still pending. Please wait a moment and retry verification.',
+                409,
+                'PAYMENT_PENDING_CAPTURE',
+              );
+            }
+          } catch {
+            return jsonError(
+              'Razorpay payment capture confirmation failed temporarily. Please retry verification.',
+              502,
+              'RAZORPAY_CAPTURE_UNAVAILABLE',
+            );
+          }
+        }
+
+        if (paymentStatusFromGateway !== 'captured' && paymentStatusFromGateway !== 'refunded') {
+          await upsertPaymentLedger(env, {
+            orderId: typeof session.draftOrder.id === 'string' ? session.draftOrder.id : null,
+            orderNumber: session.orderNumber,
+            provider: 'razorpay',
+            gatewayOrderId: orderId,
+            gatewayPaymentId: paymentId,
+            amountSubunits: session.amountSubunits,
+            currency: expectedCurrency,
+            status: 'failed',
+            failureCode: 'RAZORPAY_NOT_CAPTURED',
+            failureReason: `Razorpay payment status is "${paymentStatusFromGateway || 'unknown'}"`,
+          });
+          return jsonError(
+            `Razorpay payment is not captured (status: ${paymentStatusFromGateway || 'unverified'}).`,
+            400,
+            'RAZORPAY_NOT_CAPTURED',
+          );
+        }
+      }
 
       try {
         const existingInDb = await findOrderByNumber(env, session.orderNumber);
+        if (
+          existingInDb &&
+          PAID_OR_REFUNDED_ORDER_STATUSES.has(String(existingInDb.paymentStatus || ''))
+        ) {
+          await commitStockWithAudit(session.orderNumber, 'razorpay', gatewayOrderId);
+          await deletePendingPaymentSession(env, gatewayOrderId);
+          return jsonResponse({
+            verified: true,
+            alreadyVerified: true,
+            transactionRef: paymentId,
+            guestAccessToken: session.guestAccessToken,
+            notificationSent: false,
+            order: {
+              ...stripSensitiveOrderFields(existingInDb),
+              guestAccessToken: session.guestAccessToken,
+            },
+          });
+        }
+
+        const finalizedOrder = {
+          ...session.draftOrder,
+          status: 'confirmed_live',
+          paymentStatus: 'paid',
+          fulfillmentStatus: 'confirmed',
+          gatewayOrderId: orderId,
+          gatewayPaymentId: paymentId,
+          transactionRef: paymentId,
+          paymentLabel: `${String(session.draftOrder.paymentLabel)} · Razorpay (${paymentId})`,
+          updatedAt: new Date().toISOString(),
+        };
+
         const persisted = await ensureOrderPersistedForPayment(
           env,
           existingInDb ? { ...existingInDb, ...finalizedOrder } : finalizedOrder,
@@ -8384,15 +8677,15 @@ export async function handlePaymentRoutes(
           gatewayOrderId: orderId,
           gatewayPaymentId: paymentId,
           amountSubunits: session.amountSubunits,
-          currency: session.currency,
+          currency: expectedCurrency,
           status: 'captured',
-          rawMeta: { verifiedVia: 'client_verify_hmac' },
+          rawMeta: { verifiedVia: 'client_verify_hmac_and_api' },
         });
         if (!ledger.ok) {
           throw new Error(ledger.error || 'Failed to record payment ledger entry');
         }
 
-        await commitStockReservationForPayment(env, gatewayOrderId);
+        await commitStockWithAudit(session.orderNumber, 'razorpay', gatewayOrderId);
         await deletePendingPaymentSession(env, gatewayOrderId);
 
         await recordOrderEvent(env, {
@@ -8454,6 +8747,28 @@ export async function handlePaymentRoutes(
 
     // PayPal Server-Side Order Capture & Verification
     if (session.provider === 'paypal') {
+      const existingPreCheck = await findOrderByNumber(env, session.orderNumber);
+      if (
+        existingPreCheck &&
+        PAID_OR_REFUNDED_ORDER_STATUSES.has(String(existingPreCheck.paymentStatus || ''))
+      ) {
+        await commitStockWithAudit(session.orderNumber, 'paypal', session.gatewayOrderId);
+        await deletePendingPaymentSession(env, session.gatewayOrderId);
+        return jsonResponse({
+          verified: true,
+          alreadyVerified: true,
+          transactionRef: String(
+            existingPreCheck.gatewayPaymentId || existingPreCheck.transactionRef || session.gatewayOrderId,
+          ),
+          guestAccessToken: session.guestAccessToken,
+          notificationSent: false,
+          order: {
+            ...stripSensitiveOrderFields(existingPreCheck),
+            guestAccessToken: session.guestAccessToken,
+          },
+        });
+      }
+
       const idempotencyKey =
         request.headers.get('idempotency-key')?.trim() || `mkt-pp-cap-${session.gatewayOrderId}`;
       const capture = await capturePayPalOrder({
@@ -8503,21 +8818,40 @@ export async function handlePaymentRoutes(
         }
       }
 
-      const finalizedOrder = {
-        ...session.draftOrder,
-        status: 'confirmed_live',
-        paymentStatus: 'paid',
-        fulfillmentStatus: 'confirmed',
-        paymentProvider: 'paypal',
-        gatewayOrderId: session.gatewayOrderId,
-        gatewayPaymentId: capture.captureId,
-        transactionRef: capture.captureId,
-        paymentLabel: `${String(session.draftOrder.paymentLabel)} · PayPal (${capture.captureId})`,
-        updatedAt: new Date().toISOString(),
-      };
-
       try {
         const existingInDb = await findOrderByNumber(env, session.orderNumber);
+        if (
+          existingInDb &&
+          PAID_OR_REFUNDED_ORDER_STATUSES.has(String(existingInDb.paymentStatus || ''))
+        ) {
+          await commitStockWithAudit(session.orderNumber, 'paypal', session.gatewayOrderId);
+          await deletePendingPaymentSession(env, session.gatewayOrderId);
+          return jsonResponse({
+            verified: true,
+            alreadyVerified: true,
+            transactionRef: capture.captureId,
+            guestAccessToken: session.guestAccessToken,
+            notificationSent: false,
+            order: {
+              ...stripSensitiveOrderFields(existingInDb),
+              guestAccessToken: session.guestAccessToken,
+            },
+          });
+        }
+
+        const finalizedOrder = {
+          ...session.draftOrder,
+          status: 'confirmed_live',
+          paymentStatus: 'paid',
+          fulfillmentStatus: 'confirmed',
+          paymentProvider: 'paypal',
+          gatewayOrderId: session.gatewayOrderId,
+          gatewayPaymentId: capture.captureId,
+          transactionRef: capture.captureId,
+          paymentLabel: `${String(session.draftOrder.paymentLabel)} · PayPal (${capture.captureId})`,
+          updatedAt: new Date().toISOString(),
+        };
+
         const persisted = await ensureOrderPersistedForPayment(
           env,
           existingInDb ? { ...existingInDb, ...finalizedOrder } : finalizedOrder,
@@ -8539,7 +8873,7 @@ export async function handlePaymentRoutes(
           throw new Error(ledger.error || 'Failed to record PayPal payment ledger entry');
         }
 
-        await commitStockReservationForPayment(env, session.gatewayOrderId);
+        await commitStockWithAudit(session.orderNumber, 'paypal', session.gatewayOrderId);
         await deletePendingPaymentSession(env, session.gatewayOrderId);
 
         await recordOrderEvent(env, {
@@ -8643,6 +8977,26 @@ export async function handlePaymentRoutes(
           return jsonError('Verified Stripe currency does not match order currency.', 400, 'CURRENCY_MISMATCH');
         }
 
+        const existingInDb = await findOrderByNumber(env, session.orderNumber);
+        if (
+          existingInDb &&
+          PAID_OR_REFUNDED_ORDER_STATUSES.has(String(existingInDb.paymentStatus || ''))
+        ) {
+          await commitStockWithAudit(session.orderNumber, 'stripe', gatewayOrderId);
+          await deletePendingPaymentSession(env, gatewayOrderId);
+          return jsonResponse({
+            verified: true,
+            alreadyVerified: true,
+            transactionRef: intent.id || gatewayOrderId,
+            guestAccessToken: session.guestAccessToken,
+            notificationSent: false,
+            order: {
+              ...stripSensitiveOrderFields(existingInDb),
+              guestAccessToken: session.guestAccessToken,
+            },
+          });
+        }
+
         const finalizedOrder = {
           ...session.draftOrder,
           status: 'confirmed_live',
@@ -8653,13 +9007,12 @@ export async function handlePaymentRoutes(
           paymentLabel: `${String(session.draftOrder.paymentLabel)} · Stripe (${intent.id})`,
           updatedAt: new Date().toISOString(),
         };
-        const existingInDb = await findOrderByNumber(env, session.orderNumber);
         const persisted = await ensureOrderPersistedForPayment(
           env,
           existingInDb ? { ...existingInDb, ...finalizedOrder } : finalizedOrder,
           Boolean(existingInDb),
         );
-        await upsertPaymentLedger(env, {
+        const ledger = await upsertPaymentLedger(env, {
           orderId: persisted.orderId,
           orderNumber: session.orderNumber,
           provider: 'stripe',
@@ -8670,7 +9023,10 @@ export async function handlePaymentRoutes(
           status: 'captured',
           rawMeta: { verifiedVia: 'stripe_api' },
         });
-        await commitStockReservationForPayment(env, gatewayOrderId);
+        if (!ledger.ok) {
+          throw new Error(ledger.error || 'Failed to record Stripe payment ledger entry');
+        }
+        await commitStockWithAudit(session.orderNumber, 'stripe', gatewayOrderId);
         await deletePendingPaymentSession(env, gatewayOrderId);
         await recordOrderEvent(env, {
           orderNumber: session.orderNumber,
@@ -8712,8 +9068,12 @@ export async function handlePaymentRoutes(
             guestAccessToken: session.guestAccessToken,
           },
         });
-      } catch {
-        return jsonError('Could not verify Stripe payment status.', 502, 'STRIPE_VERIFY_ERROR');
+      } catch (err) {
+        return jsonError(
+          err instanceof Error ? err.message : 'Could not verify Stripe payment status.',
+          502,
+          'STRIPE_VERIFY_ERROR',
+        );
       }
     }
 
@@ -8746,7 +9106,50 @@ export async function handlePaymentRoutes(
             'CASHFREE_NOT_PAID',
           );
         }
+
+        const expectedCurrency = String(session.providerCurrency || session.currency || 'INR').toUpperCase();
+        if (cfData.order_currency && cfData.order_currency.toUpperCase() !== expectedCurrency) {
+          return jsonError(
+            'Verified Cashfree currency does not match order currency.',
+            400,
+            'CURRENCY_MISMATCH',
+          );
+        }
+        if (typeof cfData.order_amount === 'number' && Number.isFinite(cfData.order_amount)) {
+          const cfSubunits = majorToMinorUnits(
+            cfData.order_amount,
+            isSupportedCurrency(expectedCurrency) ? expectedCurrency : 'INR',
+          );
+          if (cfSubunits !== session.amountSubunits) {
+            return jsonError(
+              'Verified Cashfree amount does not match order total.',
+              400,
+              'AMOUNT_MISMATCH',
+            );
+          }
+        }
+
         const txRef = cfData.cf_order_id || session.gatewayOrderId;
+        const existingInDb = await findOrderByNumber(env, session.orderNumber);
+        if (
+          existingInDb &&
+          PAID_OR_REFUNDED_ORDER_STATUSES.has(String(existingInDb.paymentStatus || ''))
+        ) {
+          await commitStockWithAudit(session.orderNumber, 'cashfree', gatewayOrderId);
+          await deletePendingPaymentSession(env, gatewayOrderId);
+          return jsonResponse({
+            verified: true,
+            alreadyVerified: true,
+            transactionRef: txRef,
+            guestAccessToken: session.guestAccessToken,
+            notificationSent: false,
+            order: {
+              ...stripSensitiveOrderFields(existingInDb),
+              guestAccessToken: session.guestAccessToken,
+            },
+          });
+        }
+
         const finalizedOrder = {
           ...session.draftOrder,
           status: 'confirmed_live',
@@ -8757,24 +9160,26 @@ export async function handlePaymentRoutes(
           paymentLabel: `${String(session.draftOrder.paymentLabel)} · Cashfree (${txRef})`,
           updatedAt: new Date().toISOString(),
         };
-        const existingInDb = await findOrderByNumber(env, session.orderNumber);
         const persisted = await ensureOrderPersistedForPayment(
           env,
           existingInDb ? { ...existingInDb, ...finalizedOrder } : finalizedOrder,
           Boolean(existingInDb),
         );
-        await upsertPaymentLedger(env, {
+        const ledger = await upsertPaymentLedger(env, {
           orderId: persisted.orderId,
           orderNumber: session.orderNumber,
           provider: 'cashfree',
           gatewayOrderId: session.gatewayOrderId,
           gatewayPaymentId: txRef,
           amountSubunits: session.amountSubunits,
-          currency: session.currency,
+          currency: expectedCurrency,
           status: 'captured',
           rawMeta: { verifiedVia: 'cashfree_api' },
         });
-        await commitStockReservationForPayment(env, gatewayOrderId);
+        if (!ledger.ok) {
+          throw new Error(ledger.error || 'Failed to record Cashfree payment ledger entry');
+        }
+        await commitStockWithAudit(session.orderNumber, 'cashfree', gatewayOrderId);
         await deletePendingPaymentSession(env, gatewayOrderId);
         await recordOrderEvent(env, {
           orderNumber: session.orderNumber,
@@ -8816,8 +9221,12 @@ export async function handlePaymentRoutes(
             guestAccessToken: session.guestAccessToken,
           },
         });
-      } catch {
-        return jsonError('Could not verify Cashfree order status.', 502, 'CASHFREE_VERIFY_ERROR');
+      } catch (err) {
+        return jsonError(
+          err instanceof Error ? err.message : 'Could not verify Cashfree order status.',
+          502,
+          'CASHFREE_VERIFY_ERROR',
+        );
       }
     }
 
@@ -8847,7 +9256,7 @@ export async function handlePaymentRoutes(
           false,
           'deduct',
         );
-        await upsertPaymentLedger(env, {
+        const ledger = await upsertPaymentLedger(env, {
           orderId: persisted.orderId,
           orderNumber: session.orderNumber,
           provider: 'bank_transfer',
@@ -8858,6 +9267,9 @@ export async function handlePaymentRoutes(
           status: 'pending',
           rawMeta: { wireRef },
         });
+        if (!ledger.ok) {
+          throw new Error(ledger.error || 'Failed to record bank transfer payment ledger entry');
+        }
         await deletePendingPaymentSession(env, gatewayOrderId);
 
         const emailResult = customerEmail

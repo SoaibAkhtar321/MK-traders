@@ -7,6 +7,7 @@ import {
   parseContentRangeTotal,
   parseJsonBody,
   parsePaginationParams,
+  safeDecodeURIComponent,
 } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
@@ -64,12 +65,12 @@ function mapSupabaseReview(row: Record<string, unknown>): LocalReviewRecord {
 async function findVerifiedOrderForProduct(
   env: Env,
   userId: string,
-  userEmail: string,
+  _userEmail: string,
   productId: string,
 ): Promise<string | null> {
-  const emailNorm = userEmail.trim().toLowerCase();
+  if (!userId) return null;
 
-  const matchesOrder = (order: Record<string, unknown>): boolean => {
+  const matchesOrder = (order: Record<string, unknown>, rowUserId?: string | null): boolean => {
     const payStatus = String(order.paymentStatus || '').toLowerCase();
     const fulStatus = String(order.fulfillmentStatus || '').toLowerCase();
     if (fulStatus === 'cancelled' || payStatus === 'refunded' || payStatus === 'failed') {
@@ -82,13 +83,8 @@ async function findVerifiedOrderForProduct(
       fulStatus === 'shipped';
     if (!isEligible) return false;
 
-    const ownerMatch =
-      String(order.userId || '') === userId ||
-      (emailNorm &&
-        String((order.customer as Record<string, unknown> | undefined)?.email || '')
-          .trim()
-          .toLowerCase() === emailNorm);
-    if (!ownerMatch) return false;
+    const resolvedOwnerId = String(rowUserId || order.userId || '').trim();
+    if (!resolvedOwnerId || resolvedOwnerId !== userId) return false;
 
     const items = Array.isArray(order.items) ? (order.items as Array<Record<string, unknown>>) : [];
     return items.some((it) => String(it.productId || '') === productId);
@@ -97,16 +93,17 @@ async function findVerifiedOrderForProduct(
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(
       env,
-      `orders?select=order_number,payload&order=created_at.desc&limit=100`,
+      `orders?user_id=eq.${encodeURIComponent(userId)}&select=order_number,user_id,payload&order=created_at.desc&limit=100`,
       { method: 'GET' },
     );
     if (res && res.ok) {
       const rows = (await res.json()) as Array<{
         order_number?: string;
+        user_id?: string | null;
         payload?: Record<string, unknown>;
       }>;
       for (const row of rows) {
-        if (row.payload && matchesOrder(row.payload)) {
+        if (row.payload && matchesOrder(row.payload, row.user_id)) {
           return String(row.payload.orderNumber || row.order_number || '');
         }
       }
@@ -204,19 +201,32 @@ export async function handleStorefrontRoutes(
     const guard = await requireCustomer(request, env);
     if (!guard.authorized) return guard.response;
 
-    const productId = decodeURIComponent(pathname.replace('/api/customer/wishlist/', '')).trim();
+    const rateLimited = await enforceRateLimit(request, env, {
+      scope: 'customer_wishlist_write',
+      limit: 30,
+      windowSeconds: 300,
+      identifier: guard.user.id,
+      identifierLimit: 30,
+    });
+    if (rateLimited) return rateLimited;
+
+    const decodedProductId = safeDecodeURIComponent(pathname.replace('/api/customer/wishlist/', ''));
+    const productId = decodedProductId ? decodedProductId.trim() : '';
     if (!productId) {
       return jsonError('Product ID is required.', 400, 'INVALID_PRODUCT_ID');
     }
 
     if (isSupabaseConfigured(env)) {
-      await supabaseAdminFetch(
+      const delRes = await supabaseAdminFetch(
         env,
         `customer_wishlists?user_id=eq.${encodeURIComponent(
           guard.user.id,
         )}&product_id=eq.${encodeURIComponent(productId)}`,
         { method: 'DELETE' },
       );
+      if (!delRes || !delRes.ok) {
+        return jsonError('Could not remove item from wishlist.', 502, 'WISHLIST_DELETE_FAILED');
+      }
       return jsonResponse({ ok: true, productId });
     }
 
@@ -233,7 +243,11 @@ export async function handleStorefrontRoutes(
     const prodGuard = assertProductionPersistence(env);
     if (prodGuard) return prodGuard;
 
-    const productId = decodeURIComponent(restockMatch[1]).trim();
+    const decodedProductId = safeDecodeURIComponent(restockMatch[1]);
+    const productId = decodedProductId ? decodedProductId.trim() : '';
+    if (!productId) {
+      return jsonError('Invalid product ID.', 400, 'INVALID_PRODUCT_ID');
+    }
     const parsed = await parseJsonBody<{
       email?: string;
       phone?: string;
@@ -297,7 +311,11 @@ export async function handleStorefrontRoutes(
   // =========================================================================
   const reviewsMatch = pathname.match(/^\/api\/products\/([^/]+)\/reviews$/);
   if (reviewsMatch && request.method === 'GET') {
-    const productId = decodeURIComponent(reviewsMatch[1]).trim();
+    const decodedProductId = safeDecodeURIComponent(reviewsMatch[1]);
+    const productId = decodedProductId ? decodedProductId.trim() : '';
+    if (!productId) {
+      return jsonError('Invalid product ID.', 400, 'INVALID_PRODUCT_ID');
+    }
     let approved: LocalReviewRecord[] = [];
 
     if (isSupabaseConfigured(env)) {
@@ -357,7 +375,11 @@ export async function handleStorefrontRoutes(
     });
     if (rateLimited) return rateLimited;
 
-    const productId = decodeURIComponent(reviewsMatch[1]).trim();
+    const decodedProductId = safeDecodeURIComponent(reviewsMatch[1]);
+    const productId = decodedProductId ? decodedProductId.trim() : '';
+    if (!productId) {
+      return jsonError('Invalid product ID.', 400, 'INVALID_PRODUCT_ID');
+    }
     const parsed = await parseJsonBody<{
       rating?: number;
       title?: string;
@@ -511,7 +533,11 @@ export async function handleStorefrontRoutes(
     const guard = await requireAdmin(request, env, 'products:write');
     if (!guard.authorized) return guard.response;
 
-    const reviewId = decodeURIComponent(adminReviewMatch[1]).trim();
+    const decodedReviewId = safeDecodeURIComponent(adminReviewMatch[1]);
+    const reviewId = decodedReviewId ? decodedReviewId.trim() : '';
+    if (!reviewId) {
+      return jsonError('Invalid review ID.', 400, 'INVALID_REVIEW_ID');
+    }
     const parsed = await parseJsonBody<{ status?: string; moderationNote?: string }>(request, 8192);
     if (!parsed.ok) return parsed.response;
 

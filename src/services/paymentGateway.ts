@@ -90,6 +90,7 @@ export interface CreatePaymentOrderResponse {
 
 export interface VerifyPaymentResponse {
   verified: boolean;
+  alreadyVerified?: boolean;
   transactionRef?: string;
   guestAccessToken?: string;
   notificationSent?: boolean;
@@ -370,11 +371,15 @@ export async function createGuestOrder(
 export async function createPaymentOrder(
   payload: CreatePaymentOrderPayload,
   accessToken?: string | null,
+  idempotencyKey?: string | null,
 ): Promise<{ ok: true; data: CreatePaymentOrderResponse } | { ok: false; error: string }> {
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (accessToken) {
       headers.Authorization = `Bearer ${accessToken}`;
+    }
+    if (idempotencyKey && idempotencyKey.trim()) {
+      headers['Idempotency-Key'] = idempotencyKey.trim();
     }
     const res = await fetch('/api/payments/create-order', {
       method: 'POST',
@@ -391,17 +396,24 @@ export async function createPaymentOrder(
   }
 }
 
-export async function verifyPaymentOrder(payload: {
-  gatewayOrderId: string;
-  wireReference?: string;
-  razorpay_payment_id?: string;
-  razorpay_order_id?: string;
-  razorpay_signature?: string;
-}): Promise<VerifyPaymentResponse> {
+export async function verifyPaymentOrder(
+  payload: {
+    gatewayOrderId: string;
+    wireReference?: string;
+    razorpay_payment_id?: string;
+    razorpay_order_id?: string;
+    razorpay_signature?: string;
+  },
+  accessToken?: string | null,
+): Promise<VerifyPaymentResponse> {
   try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
     const res = await fetch('/api/payments/verify', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
     const data = await res.json();
