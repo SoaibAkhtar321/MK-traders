@@ -1056,7 +1056,7 @@ describe('International SWIFT / Bank Transfer proof upload, admin verification &
           const patch = JSON.parse(String(init.body || '{}'));
           if (patch.payment_status) savedOrderRow.payment_status = patch.payment_status;
           if (patch.payload) savedOrderRow.payload = patch.payload;
-          return new Response(null, { status: 204 });
+          return new Response(JSON.stringify([{ id: 'ord-patched' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
         return new Response(JSON.stringify([savedOrderRow]), {
           status: 200,

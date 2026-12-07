@@ -429,7 +429,7 @@ describe('Web Push notifications hardening & lifecycle tests', () => {
         return new Response(JSON.stringify([]), { status: 200 });
       }
       if (url.includes('/rest/v1/orders?order_number=eq.')) {
-        if (method === 'PATCH') return new Response(null, { status: 204 });
+        if (method === 'PATCH') return new Response(JSON.stringify([{ id: 'ord-patched' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
         const key = url.includes('MKT-BULK-REG') ? 'MKT-BULK-REG' : 'MKT-BULK-GUEST';
         return new Response(JSON.stringify([ordersDb[key]]), { status: 200 });
       }
@@ -522,7 +522,7 @@ describe('Web Push notifications hardening & lifecycle tests', () => {
         );
       }
       if (url.includes('/rest/v1/orders?order_number=eq.MKT-WU-1')) {
-        if (method === 'PATCH') return new Response(null, { status: 204 });
+        if (method === 'PATCH') return new Response(JSON.stringify([{ id: 'ord-patched' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
         return new Response(
           JSON.stringify([
             {

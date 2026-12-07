@@ -118,7 +118,7 @@ function createSupabaseAdminMock(options: {
         if (typeof patch.return_restock_processed === 'boolean') {
           options.storedOrder.returnRestockProcessed = patch.return_restock_processed;
         }
-        return new Response(null, { status: 204 });
+        return new Response(JSON.stringify([{ id: 'ord-patched' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       if (options.storedOrder) {
         const o = options.storedOrder;

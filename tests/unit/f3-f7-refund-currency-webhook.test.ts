@@ -248,7 +248,7 @@ function createSupabaseBackendMock(options: {
           if (typeof patch.refunded_inr === 'number') m.refundedINR = patch.refunded_inr;
           if (patch.gateway_payment_id) m.gatewayPaymentId = String(patch.gateway_payment_id);
         }
-        return new Response(null, { status: 204 });
+        return new Response(JSON.stringify([{ id: 'ord-patched' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       return new Response(
         JSON.stringify(

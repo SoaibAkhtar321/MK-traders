@@ -21,6 +21,7 @@ import {
 } from '../lib/crypto';
 import { assertProductionPersistence, isProductionEnv, validateWorkerEnv } from '../lib/env';
 import { resolveServerFxRateTable } from '../lib/fxRates';
+import { attachBaseline } from '../lib/orderConcurrency';
 import {
   buildPaginationMeta,
   isValidEmail,
@@ -80,6 +81,7 @@ import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
 import { isEmailConfigured, sendOrderNotification } from './notifications';
 import { dispatchAdminAlertPush, dispatchCustomerOrderPush } from './push';
 import {
+  ORDER_STALE_WRITE_CODE,
   createAuthoritativeOrder,
   findOrderByNumber,
   stripSensitiveOrderFields,
@@ -633,7 +635,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         env,
         `orders?payment_status=eq.pending&payment_provider=in.(razorpay,paypal,stripe,cashfree)&created_at=lt.${encodeURIComponent(
           cutoffIso,
-        )}&select=id,order_number,payment_provider,gateway_order_id,total_inr,currency,payment_currency,provider_currency,provider_amount_subunits,payload,created_at&limit=50`,
+        )}&select=id,order_number,payment_provider,gateway_order_id,total_inr,currency,payment_currency,provider_currency,provider_amount_subunits,payment_status,fulfillment_status,refunded_inr,updated_at,payload,created_at&limit=50`,
         { method: 'GET' },
       );
       if (res && res.ok) {
@@ -647,14 +649,21 @@ export async function reconcilePendingPayments(env: Env): Promise<{
           payment_currency?: string | null;
           provider_currency?: string | null;
           provider_amount_subunits?: number | null;
+          payment_status?: string | null;
+          fulfillment_status?: string | null;
+          refunded_inr?: number | null;
+          updated_at?: string | null;
           payload: Record<string, unknown>;
           created_at: string;
         }>;
         for (const r of rows) {
           if (r.payload && typeof r.payload === 'object') {
-            staleOrders.push({
+            staleOrders.push(attachBaseline({
               ...r.payload,
               id: r.id,
+              paymentStatus: r.payment_status ?? r.payload.paymentStatus,
+              fulfillmentStatus: r.fulfillment_status ?? r.payload.fulfillmentStatus,
+              refundedINR: Number(r.refunded_inr ?? r.payload.refundedINR ?? 0),
               orderNumber: r.payload.orderNumber || r.order_number,
               paymentProvider: r.payload.paymentProvider || r.payment_provider,
               gatewayOrderId: r.gateway_order_id || r.payload.gatewayOrderId,
@@ -667,7 +676,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
                   ? r.provider_amount_subunits
                   : r.payload.providerAmountSubunits,
               createdAt: r.payload.createdAt || r.created_at,
-            });
+            }, r.updated_at));
           }
         }
       }
@@ -1567,7 +1576,7 @@ async function findOrderForWebhook(
     if (gatewayOrderId) {
       const byGateway = await supabaseAdminFetch(
         env,
-        `orders?gateway_order_id=eq.${encodeURIComponent(gatewayOrderId)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,currency,payment_currency,presentment_currency,presentment_amount_subunits,provider_currency,provider_amount_subunits,settlement_currency,settlement_amount_subunits,gateway_order_id,gateway_payment_id,payload&limit=1`,
+        `orders?gateway_order_id=eq.${encodeURIComponent(gatewayOrderId)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,currency,payment_currency,presentment_currency,presentment_amount_subunits,provider_currency,provider_amount_subunits,settlement_currency,settlement_amount_subunits,gateway_order_id,gateway_payment_id,updated_at,payload&limit=1`,
         { method: 'GET' },
       );
       if (byGateway && byGateway.ok) {
@@ -1576,7 +1585,7 @@ async function findOrderForWebhook(
         if (r?.payload) {
           const payloadObj = r.payload as Record<string, unknown>;
           return {
-            order: {
+            order: attachBaseline({
               ...payloadObj,
               id: r.id,
               orderNumber: r.order_number,
@@ -1606,7 +1615,7 @@ async function findOrderForWebhook(
                   : payloadObj.settlementAmountSubunits,
               gatewayOrderId: r.gateway_order_id,
               gatewayPaymentId: r.gateway_payment_id,
-            },
+            }, r.updated_at),
             persistedInDb: true,
           };
         }
@@ -1616,7 +1625,7 @@ async function findOrderForWebhook(
     if (gatewayPaymentId) {
       const byPayment = await supabaseAdminFetch(
         env,
-        `orders?gateway_payment_id=eq.${encodeURIComponent(gatewayPaymentId)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,currency,payment_currency,presentment_currency,presentment_amount_subunits,provider_currency,provider_amount_subunits,settlement_currency,settlement_amount_subunits,gateway_order_id,gateway_payment_id,payload&limit=1`,
+        `orders?gateway_payment_id=eq.${encodeURIComponent(gatewayPaymentId)}&select=id,order_number,user_id,payment_method,payment_provider,payment_status,fulfillment_status,refunded_inr,total_inr,currency,payment_currency,presentment_currency,presentment_amount_subunits,provider_currency,provider_amount_subunits,settlement_currency,settlement_amount_subunits,gateway_order_id,gateway_payment_id,updated_at,payload&limit=1`,
         { method: 'GET' },
       );
       if (byPayment && byPayment.ok) {
@@ -1625,7 +1634,7 @@ async function findOrderForWebhook(
         if (r?.payload) {
           const payloadObj = r.payload as Record<string, unknown>;
           return {
-            order: {
+            order: attachBaseline({
               ...payloadObj,
               id: r.id,
               orderNumber: r.order_number,
@@ -1655,7 +1664,7 @@ async function findOrderForWebhook(
                   : payloadObj.settlementAmountSubunits,
               gatewayOrderId: r.gateway_order_id,
               gatewayPaymentId: r.gateway_payment_id,
-            },
+            }, r.updated_at),
             persistedInDb: true,
           };
         }
@@ -1699,7 +1708,9 @@ async function ensureOrderPersistedForPayment(
   if (alreadyPersisted) {
     const upd = await updateAuthoritativeOrder(env, order);
     if (!upd.ok) {
-      throw new Error(upd.error || `Failed to update order ${orderNumber}`);
+      throw Object.assign(new Error(upd.error || `Failed to update order ${orderNumber}`), {
+        ...(upd.stale ? { code: ORDER_STALE_WRITE_CODE, statusCode: 409 } : {}),
+      });
     }
     return {
       orderId: typeof order.id === 'string' ? order.id : null,
@@ -1743,7 +1754,9 @@ async function ensureOrderPersistedForPayment(
     const merged = { ...(created.order || {}), ...order, id: created.orderId || order.id };
     const upd = await updateAuthoritativeOrder(env, merged);
     if (!upd.ok) {
-      throw new Error(upd.error || `Failed to update existing order ${orderNumber}`);
+      throw Object.assign(new Error(upd.error || `Failed to update existing order ${orderNumber}`), {
+        ...(upd.stale ? { code: ORDER_STALE_WRITE_CODE, statusCode: 409 } : {}),
+      });
     }
     return { orderId: created.orderId || null, order: merged };
   }

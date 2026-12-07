@@ -556,7 +556,7 @@ describe('payment refunds, two-phase webhook retries, out-of-order events, and l
           const patch = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
           if (patch.payment_status) storedOrder.paymentStatus = patch.payment_status;
           if (typeof patch.refunded_inr === 'number') storedOrder.refundedINR = patch.refunded_inr;
-          return new Response(null, { status: 204 });
+          return new Response(JSON.stringify([{ id: 'ord-patched' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
         return new Response(
           JSON.stringify([

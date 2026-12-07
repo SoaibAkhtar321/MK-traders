@@ -635,7 +635,7 @@ describe('N2 — Positive-subunit refunds & non-fabricated INR conversion across
             paymentStatus: patch.payment_status ?? dbOrders[0].paymentStatus,
             refundedINR: patch.refunded_inr ?? dbOrders[0].refundedINR,
           });
-          return new Response(null, { status: 204 });
+          return new Response(JSON.stringify([{ id: 'ord-patched' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
         const ord = dbOrders[0];
         return new Response(

@@ -4,7 +4,12 @@ import { recordAuditLog, recordOrderEvent } from '../lib/state';
 import type { Env, FulfillmentStatusValue } from '../types';
 import { requireAdmin } from './auth';
 import { sendOrderNotification } from './notifications';
-import { findOrderByNumber, stripSensitiveOrderFields, updateAuthoritativeOrder } from './orders';
+import {
+  ORDER_STALE_WRITE_CODE,
+  findOrderByNumber,
+  stripSensitiveOrderFields,
+  updateAuthoritativeOrder,
+} from './orders';
 import { dispatchCustomerOrderPush } from './push';
 
 /**
@@ -140,8 +145,8 @@ export async function handleShippingRoutes(
     if (!persisted.ok) {
       return jsonError(
         persisted.error || 'Failed to persist shipment update.',
-        503,
-        'SHIPMENT_PERSISTENCE_FAILED',
+        persisted.stale ? 409 : 503,
+        persisted.stale ? ORDER_STALE_WRITE_CODE : 'SHIPMENT_PERSISTENCE_FAILED',
       );
     }
 

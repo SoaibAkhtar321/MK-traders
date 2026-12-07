@@ -24,6 +24,14 @@ import {
   parseJsonBody,
   parsePaginationParams,
 } from '../lib/http';
+import {
+  attachBaseline,
+  guardUnversionedPaymentStatus,
+  mergeOntoFresh,
+  nextUpdatedAtIso,
+  readBaseline,
+  type OrderBaseline,
+} from '../lib/orderConcurrency';
 import { refundPayPalCapture } from '../lib/paymentProviders';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
@@ -1226,66 +1234,170 @@ export async function createAuthoritativeOrder(
  * Authoritative PATCH update of an existing order in `public.orders`.
  * Writes ONLY real columns (never nonexistent `status` column!) and checks `res.ok`.
  */
+export const ORDER_STALE_WRITE_CODE = 'ORDER_STALE_WRITE';
+export const ORDER_STALE_WRITE_MESSAGE =
+  'This order was changed by another operation. Reload the order and try again.';
+
+export type AuthoritativeOrderUpdateResult = {
+  ok: boolean;
+  error?: string;
+  /** true when the write was rejected because the row changed since the snapshot was loaded. */
+  stale?: boolean;
+  code?: string;
+};
+
+const MAX_ORDER_CAS_ATTEMPTS = 3;
+
+/** Atomic compare-and-set filter: the row must still match the version the snapshot was loaded from. */
+function buildOrderCasFilter(baseline: OrderBaseline): string {
+  const parts: string[] = [];
+  if (baseline.updatedAt) parts.push(`updated_at=eq.${encodeURIComponent(baseline.updatedAt)}`);
+  // Belt and braces for any writer that does not bump updated_at: the money-bearing columns must also match.
+  try {
+    const pay = baseline.fields.paymentStatus ? JSON.parse(baseline.fields.paymentStatus) : null;
+    if (typeof pay === 'string' && pay) parts.push(`payment_status=eq.${encodeURIComponent(pay)}`);
+    const refunded = baseline.fields.refundedINR ? JSON.parse(baseline.fields.refundedINR) : null;
+    if (typeof refunded === 'number' && Number.isFinite(refunded)) {
+      parts.push(`refunded_inr=eq.${refunded}`);
+    }
+  } catch {
+    /* an unparsable baseline simply contributes no extra conditions */
+  }
+  return parts.length ? `&${parts.join('&')}` : '';
+}
+
+function buildOrderPatchBody(order: Record<string, unknown>, updatedAtIso: string): string {
+  const verifiedByUuid =
+    typeof order.paymentVerifiedBy === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(order.paymentVerifiedBy)
+      ? order.paymentVerifiedBy
+      : null;
+  // A5 / I1: refunded_inr is deliberately NOT written here. It is owned by the refund RPCs
+  // (reserve/finalize_order_refund_atomic, record_webhook_refund_atomic); a Worker snapshot must never replace it.
+  return JSON.stringify({
+    fulfillment_status: String(order.fulfillmentStatus || 'pending'),
+    payment_status: String(order.paymentStatus || 'pending'),
+    payment_provider: order.paymentProvider ? String(order.paymentProvider) : null,
+    gateway_order_id: order.gatewayOrderId ? String(order.gatewayOrderId) : null,
+    gateway_payment_id: order.gatewayPaymentId ? String(order.gatewayPaymentId) : null,
+    transaction_ref: order.transactionRef ? String(order.transactionRef) : null,
+    courier_name: order.courierName ? String(order.courierName) : null,
+    tracking_number: order.trackingNumber ? String(order.trackingNumber) : null,
+    fulfillment_notes: order.fulfillmentNotes ? String(order.fulfillmentNotes) : null,
+    dispute_status: order.disputeStatus ? String(order.disputeStatus) : 'none',
+    payment_proof_key: order.paymentProofKey ? String(order.paymentProofKey) : null,
+    payment_proof_uploaded_at: order.paymentProofUploadedAt
+      ? String(order.paymentProofUploadedAt)
+      : null,
+    payment_verified_at: order.paymentVerifiedAt ? String(order.paymentVerifiedAt) : null,
+    ...(verifiedByUuid ? { payment_verified_by: verifiedByUuid } : {}),
+    payload: order,
+    updated_at: updatedAtIso,
+  });
+}
+
 export async function updateAuthoritativeOrder(
   env: Env,
   order: Record<string, unknown>,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<AuthoritativeOrderUpdateResult> {
   const orderNumber = String(order.orderNumber || '').trim();
   if (!orderNumber) return { ok: false, error: 'Missing orderNumber' };
 
   const nowIso = String(order.updatedAt || new Date().toISOString());
 
   if (isSupabaseConfigured(env)) {
-    const verifiedByUuid =
-      typeof order.paymentVerifiedBy === 'string' &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-        order.paymentVerifiedBy,
-      )
-        ? order.paymentVerifiedBy
-        : null;
-    const res = await supabaseAdminFetch(
-      env,
-      `orders?order_number=eq.${encodeURIComponent(orderNumber)}`,
-      {
-        method: 'PATCH',
-        headers: { Prefer: 'return=minimal' },
-        body: JSON.stringify({
-          fulfillment_status: String(order.fulfillmentStatus || 'pending'),
-          payment_status: String(order.paymentStatus || 'pending'),
-          payment_provider: order.paymentProvider ? String(order.paymentProvider) : null,
-          gateway_order_id: order.gatewayOrderId ? String(order.gatewayOrderId) : null,
-          gateway_payment_id: order.gatewayPaymentId ? String(order.gatewayPaymentId) : null,
-          transaction_ref: order.transactionRef ? String(order.transactionRef) : null,
-          courier_name: order.courierName ? String(order.courierName) : null,
-          tracking_number: order.trackingNumber ? String(order.trackingNumber) : null,
-          fulfillment_notes: order.fulfillmentNotes ? String(order.fulfillmentNotes) : null,
-          refunded_inr: Number(Math.max(0, Number(order.refundedINR) || 0).toFixed(2)),
-          dispute_status: order.disputeStatus ? String(order.disputeStatus) : 'none',
-          payment_proof_key: order.paymentProofKey ? String(order.paymentProofKey) : null,
-          payment_proof_uploaded_at: order.paymentProofUploadedAt
-            ? String(order.paymentProofUploadedAt)
-            : null,
-          payment_verified_at: order.paymentVerifiedAt
-            ? String(order.paymentVerifiedAt)
-            : null,
-          ...(verifiedByUuid ? { payment_verified_by: verifiedByUuid } : {}),
-          payload: order,
-          updated_at: nowIso,
-        }),
-      },
-    );
+    let snapshot: Record<string, unknown> = order;
+    let baseline = readBaseline(order);
 
-    if (!res || !res.ok) {
-      const inspected = await inspectSupabaseError(
-        'update_order',
-        res,
-        'Failed to update order record.',
+    if (!baseline) {
+      // Unversioned snapshot: we cannot know what it was loaded from. Re-read now, never write a
+      // refund-owned value, and never regress a paid/refunded state to a negative one.
+      const fresh = await findOrderByNumber(env, orderNumber);
+      if (!fresh) return { ok: false, code: 'ORDER_NOT_FOUND', error: 'Order record not found.' };
+      baseline = readBaseline(fresh);
+      if (!baseline) return { ok: false, error: 'Failed to update order record.' };
+      snapshot = {
+        ...order,
+        paymentStatus: guardUnversionedPaymentStatus(fresh.paymentStatus, order.paymentStatus),
+        refundedINR: fresh.refundedINR,
+        ...(fresh.refundedSubunits !== undefined ? { refundedSubunits: fresh.refundedSubunits } : {}),
+      };
+      console.warn(
+        JSON.stringify({ event: 'order_update_unversioned_snapshot', orderNumber }),
       );
-      return { ok: false, error: inspected.safeMessage };
     }
 
-    upsertRuntimeOrder(order);
-    return { ok: true };
+    for (let attempt = 0; attempt < MAX_ORDER_CAS_ATTEMPTS; attempt += 1) {
+      const writeIso = nextUpdatedAtIso(nowIso, baseline.updatedAt);
+      const toWrite: Record<string, unknown> = { ...snapshot, updatedAt: writeIso };
+
+      const res = await supabaseAdminFetch(
+        env,
+        `orders?order_number=eq.${encodeURIComponent(orderNumber)}${buildOrderCasFilter(baseline)}&select=id`,
+        {
+          method: 'PATCH',
+          headers: { Prefer: 'return=representation' },
+          body: buildOrderPatchBody(toWrite, writeIso),
+        },
+      );
+
+      if (!res || !res.ok) {
+        const inspected = await inspectSupabaseError(
+          'update_order',
+          res,
+          'Failed to update order record.',
+        );
+        return { ok: false, error: inspected.safeMessage };
+      }
+
+      const rows: unknown = await res.json().catch(() => null);
+      if (!Array.isArray(rows)) {
+        // Fail closed: we cannot prove the compare-and-set matched.
+        return { ok: false, error: 'Failed to update order record.' };
+      }
+      if (rows.length > 0) {
+        upsertRuntimeOrder(toWrite);
+        return { ok: true };
+      }
+
+      // Zero rows: the row changed since this snapshot was loaded (or no longer exists).
+      const fresh = await findOrderByNumber(env, orderNumber);
+      if (!fresh) return { ok: false, code: 'ORDER_NOT_FOUND', error: 'Order record not found.' };
+      const decision = mergeOntoFresh(fresh, toWrite, baseline);
+      if (decision.kind === 'conflict') {
+        console.warn(
+          JSON.stringify({
+            event: 'order_update_stale_write_rejected',
+            orderNumber,
+            conflictingKeys: decision.conflictingKeys,
+          }),
+        );
+        return {
+          ok: false,
+          stale: true,
+          code: ORDER_STALE_WRITE_CODE,
+          error: ORDER_STALE_WRITE_MESSAGE,
+        };
+      }
+      if (decision.ignoredRefundKeys.length > 0) {
+        console.warn(
+          JSON.stringify({
+            event: 'order_update_refund_fields_not_written',
+            orderNumber,
+            keys: decision.ignoredRefundKeys,
+          }),
+        );
+      }
+      snapshot = decision.order;
+      baseline = readBaseline(fresh) ?? baseline;
+    }
+
+    return {
+      ok: false,
+      stale: true,
+      code: ORDER_STALE_WRITE_CODE,
+      error: ORDER_STALE_WRITE_MESSAGE,
+    };
   }
 
   if (isProductionEnv(env)) {
@@ -1570,7 +1682,8 @@ export async function findOrderByNumber(
       const payload = (row.payload && typeof row.payload === 'object'
         ? row.payload
         : {}) as Record<string, unknown>;
-      return {
+      // A5: record the row version this snapshot was built from (see worker/lib/orderConcurrency.ts).
+      return attachBaseline({
         ...payload,
         id: row.id,
         orderNumber: row.order_number || payload.orderNumber,
@@ -1615,7 +1728,7 @@ export async function findOrderByNumber(
         guestAccessTokenHash: row.guest_access_token_hash ?? payload.guestAccessTokenHash,
         createdAt: row.created_at || payload.createdAt,
         updatedAt: row.updated_at || payload.updatedAt,
-      };
+      }, row.updated_at);
     }
     return null;
   }
@@ -4649,8 +4762,8 @@ export async function handleOrderRoutes(
     if (!updatedRes.ok) {
       return jsonError(
         updatedRes.error || 'Failed to update order refund status.',
-        503,
-        'ORDER_UPDATE_FAILED',
+        updatedRes.stale ? 409 : 503,
+        updatedRes.code === ORDER_STALE_WRITE_CODE ? ORDER_STALE_WRITE_CODE : 'ORDER_UPDATE_FAILED',
       );
     }
 
@@ -4964,8 +5077,8 @@ export async function handleOrderRoutes(
     if (!saveRes.ok) {
       return jsonError(
         saveRes.error || 'Failed to persist order update.',
-        503,
-        'ORDER_UPDATE_FAILED',
+        saveRes.stale ? 409 : 503,
+        saveRes.code === ORDER_STALE_WRITE_CODE ? ORDER_STALE_WRITE_CODE : 'ORDER_UPDATE_FAILED',
       );
     }
 
@@ -5434,7 +5547,11 @@ export async function handleOrderRoutes(
     };
     const updRes = await updateAuthoritativeOrder(env, updatedOrder);
     if (!updRes.ok) {
-      return jsonError(updRes.error || 'Failed to record payment proof.', 503, 'ORDER_UPDATE_FAILED');
+      return jsonError(
+        updRes.error || 'Failed to record payment proof.',
+        updRes.stale ? 409 : 503,
+        updRes.code === ORDER_STALE_WRITE_CODE ? ORDER_STALE_WRITE_CODE : 'ORDER_UPDATE_FAILED',
+      );
     }
 
     await recordOrderEvent(env, {
@@ -5612,7 +5729,11 @@ export async function handleOrderRoutes(
 
     const updRes = await updateAuthoritativeOrder(env, updatedOrder);
     if (!updRes.ok) {
-      return jsonError(updRes.error || 'Failed to confirm bank transfer order.', 503, 'ORDER_UPDATE_FAILED');
+      return jsonError(
+        updRes.error || 'Failed to confirm bank transfer order.',
+        updRes.stale ? 409 : 503,
+        updRes.code === ORDER_STALE_WRITE_CODE ? ORDER_STALE_WRITE_CODE : 'ORDER_UPDATE_FAILED',
+      );
     }
 
     await upsertPaymentLedger(env, {
