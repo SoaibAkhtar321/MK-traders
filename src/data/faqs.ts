@@ -18,11 +18,11 @@ export const FAQ_GROUPS: FaqGroup[] = [
       },
       {
         q: 'What core product divisions does MK Traders supply?',
-        a: 'MK Traders focuses exclusively on four Indian trading divisions: Premium Rice (Basmati and non-Basmati varieties), Natural Honey, Indian Spices & Masala (whole and ground), and Handcrafted Solid Brass Utensils.',
+        a: 'MK Traders supplies six core Indian product divisions: Rice & Grains, Natural Honey, Spices & Masala (whole and ground), Clothing (cotton kurtas, casual shirts, and festive sets), Copper & Brass Utensils, and Gate Hardware & Fittings.',
       },
       {
         q: 'Are custom packaging and private-label formats available?',
-        a: 'Yes. Depending on order volume, we quote both bulk commodity packaging (such as 25 kg / 50 kg rice sacks, poly-lined spice bags, and honey drums) and retail-ready consumer packaging for distributor brands.',
+        a: 'Yes. Depending on order volume, we quote both bulk commodity packaging (such as 25 kg / 50 kg rice sacks, poly-lined spice bags, honey drums, and contractor hardware boxes) and retail-ready consumer packaging for distributor brands.',
       },
     ],
   },
@@ -35,20 +35,20 @@ export const FAQ_GROUPS: FaqGroup[] = [
       },
       {
         q: 'Can overseas buyers consolidate multiple categories in one enquiry?',
-        a: 'Yes. Importers can select "Multiple Categories" in the International Export Desk form to discuss consolidated multi-SKU shipments across rice, honey, spices, and solid brassware.',
+        a: 'Yes. Importers can select "Multiple Categories" in the International Export Desk form to discuss consolidated multi-SKU shipments across rice, honey, spices, apparel, copper & brassware, and hardware.',
       },
     ],
   },
   {
-    group: 'Product Handling & Demo Checkout',
+    group: 'Product Handling & Online Orders',
     items: [
       {
         q: 'Why does natural honey sometimes crystallize over time?',
         a: 'Natural crystallization is a normal physical characteristic of minimally processed honey, especially in cooler climates. Standing the sealed glass jar in warm water gently softens the honey without altering quality.',
       },
       {
-        q: 'Does the online checkout process live payments?',
-        a: 'No. The direct pack order bag and payment page operate as a sandbox demonstration showcasing domestic and international checkout flows without processing real payments. Production gateways can be integrated prior to live launch.',
+        q: 'How are retail and wholesale online orders verified and paid?',
+        a: 'Domestic orders support Cash on Delivery (where eligible) and verified online payments via UPI, cards, and net banking, while international orders support multi-currency checkout or export proforma invoicing with GST/IEC compliance.',
       },
     ],
   },

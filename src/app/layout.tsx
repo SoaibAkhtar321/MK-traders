@@ -45,23 +45,36 @@ export const metadata: Metadata = {
     title: 'MK Traders',
   },
   icons: {
-    icon: '/assets/images/mk_traders_emblem_1796147041374.jpg',
-    shortcut: '/assets/images/mk_traders_emblem_1796147041374.jpg',
-    apple: '/assets/images/mk_traders_emblem_1796147041374.jpg',
+    icon: [
+      { url: '/favicon.ico', sizes: 'any' },
+      { url: '/assets/icons/favicon-32x32.png', sizes: '32x32', type: 'image/png' },
+      { url: '/assets/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+    ],
+    shortcut: '/favicon.ico',
+    apple: '/assets/icons/apple-touch-icon.png',
   },
   openGraph: {
     type: 'website',
     siteName: 'MK Traders',
     locale: 'en_IN',
-    title: 'MK Traders',
+    title: 'MK Traders | Indian Multi-Category Retail, Wholesale & Export Marketplace',
     description:
-      'Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, and handcrafted brass utensils for retail, wholesale, and international buyers.',
+      'Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, clothing, copper & brass utensils, and gate hardware for retail, wholesale, and international buyers.',
+    images: [
+      {
+        url: '/assets/images/hero_mk_traders_export_1795808401964.jpg',
+        width: 1000,
+        height: 558,
+        alt: 'MK Traders Indian Retail, Wholesale and Export Marketplace',
+      },
+    ],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'MK Traders',
+    title: 'MK Traders | Indian Multi-Category Retail, Wholesale & Export Marketplace',
     description:
-      'Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, and handcrafted brass utensils for retail, wholesale, and international buyers.',
+      'Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, clothing, copper & brass utensils, and gate hardware for retail, wholesale, and international buyers.',
+    images: ['/assets/images/hero_mk_traders_export_1795808401964.jpg'],
   },
 };
 

@@ -311,8 +311,26 @@ export function AdminCustomersTab({ adminToken }: AdminCustomersTabProps) {
                       )}
                     </td>
                     <td className="py-3 px-3">
-                      <p className="text-[#141914]">{c.email}</p>
-                      <p className="text-[11px] text-[#2E352D] tabular-nums">{c.phone}</p>
+                      <p>
+                        <a
+                          href={`mailto:${c.email}`}
+                          className="text-[#173F32] hover:underline break-all"
+                        >
+                          {c.email}
+                        </a>
+                      </p>
+                      {c.phone && c.phone !== '—' ? (
+                        <p className="text-[11px] tabular-nums">
+                          <a
+                            href={`tel:${c.phone.replace(/[^+\d]/g, '')}`}
+                            className="text-[#2E352D] hover:text-[#173F32] hover:underline"
+                          >
+                            {c.phone}
+                          </a>
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-[#2E352D] tabular-nums">{c.phone}</p>
+                      )}
                     </td>
                     <td className="py-3 px-3 text-[#2E352D]">{c.location}</td>
                     <td className="py-3 px-3">

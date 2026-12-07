@@ -271,19 +271,19 @@ export function TrackOrderPage() {
                 This order has been cancelled. Contact MK Traders support if you need assistance.
               </div>
             ) : (
-              <div className="grid grid-cols-5 gap-1.5 sm:gap-2">
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                 {FULFILLMENT_STEPS.map((step, idx) => {
                   const activeIdx = getStepIndex(tracked.fulfillmentStatus);
                   const reached = idx <= activeIdx;
                   return (
-                    <div key={step.key} className="text-center">
+                    <div key={step.key} className="text-center min-w-0">
                       <div
-                        className={`h-2 rounded-full mb-2 ${
+                        className={`h-2 rounded-full mb-1.5 sm:mb-2 ${
                           reached ? 'bg-[#173F32]' : 'bg-[#E5DEC9]'
                         }`}
                       />
                       <p
-                        className={`text-[10.5px] sm:text-[11px] font-semibold ${
+                        className={`text-[10.5px] sm:text-[11px] font-semibold truncate ${
                           reached ? 'text-[#173F32]' : 'text-[#7A8077]'
                         }`}
                       >

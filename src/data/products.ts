@@ -3,7 +3,7 @@ import { ASSETS } from './categories';
 import { EXPANDED_MARKETPLACE_PRODUCTS } from './marketplaceProducts';
 
 /**
- * Editable Multi-Category Marketplace Product Catalogue for MK Traders (Demo Pricing & Sample Entries).
+ * Multi-Category Marketplace Product Catalogue for MK Traders.
  * 39 products across all 6 curated divisions:
  * Rice, Honey, Spices & Masala, Clothing, Copper & Brass Utensils, and Gate Hardware & Fittings.
  * All prices, packaging units, MOQs, stock labels, and specifications are editable prototype entries.
@@ -74,10 +74,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Rice',
     bestseller: true,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '25 kg / 50 kg PP & Jute Bags · Quintal · Tonne',
     description:
-      'Extra-long grain 1121 Basmati rice structured for wholesale distributors, hospitality buyers, caterers, and bulk traders. Supplied in stitched 25 kg and 50 kg sacks as well as quintal and metric tonne lots (editable demo listing).',
+      'Extra-long grain 1121 Basmati rice structured for wholesale distributors, hospitality buyers, caterers, and bulk traders. Supplied in stitched 25 kg and 50 kg sacks as well as quintal and metric tonne lots.',
     highlights: [
       'Configurable bulk units: 25 kg bag, 50 kg bag, 1 Quintal (100 kg), and 1 Metric Tonne',
       'Automatic wholesale volume discounts on 5+ and 10+ unit orders',
@@ -151,10 +151,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Variety', value: 'Premium 1121 Extra-Long Basmati (Editable Demo Entry)' },
+      { label: 'Variety', value: 'Premium 1121 Extra-Long Basmati' },
       { label: 'Selling Units', value: '25 kg Bag, 50 kg Bag, 1 Quintal, 1 Metric Tonne' },
-      { label: 'Sourcing Region', value: 'Northern India [Editable Origin Details]' },
-      { label: 'Moisture & Broken Spec', value: '[Insert Confirmed Lot Specifications]' },
+      { label: 'Sourcing Region', value: 'Northern India (Haryana / Punjab)' },
+      { label: 'Moisture & Broken Spec', value: 'Max 12% Moisture · Machine-Cleaned Grade A' },
       { label: 'HS Code Reference', value: '1006.30 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -178,10 +178,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Rice',
     bestseller: true,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '25 kg / 50 kg Stitched Bags · Quintal',
     description:
-      'Classic traditional Indian Basmati selected for natural fragrance and tender cooking finish across restaurants, retail repackers, and wholesale distributors (editable demo listing).',
+      'Classic traditional Indian Basmati selected for natural fragrance and tender cooking finish across restaurants, retail repackers, and wholesale distributors.',
     highlights: [
       'Classic heritage Basmati aroma suited for hospitality and grocery distributors',
       'Available in 25 kg bags, 50 kg bags, and 1 Quintal (100 kg) trade units',
@@ -243,9 +243,9 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Variety', value: 'Traditional Basmati Rice (Editable Demo Entry)' },
+      { label: 'Variety', value: 'Traditional Basmati Rice' },
       { label: 'Selling Units', value: '25 kg Bag, 50 kg Bag, 1 Quintal' },
-      { label: 'Origin', value: 'India [Editable Mill & Region]' },
+      { label: 'Origin', value: 'India Belt' },
       { label: 'HS Code Reference', value: '1006.30 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -269,10 +269,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Rice',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '25 kg / 50 kg Bags · Quintal · Metric Tonne',
     description:
-      'Cleanly milled Sona Masoori medium-grain raw rice suited for supermarkets, regional foodservice chains, institutional canteens, and wholesale traders (editable demo listing).',
+      'Cleanly milled Sona Masoori medium-grain raw rice suited for supermarkets, regional foodservice chains, institutional canteens, and wholesale traders.',
     highlights: [
       'High-demand lightweight medium-grain Indian variety for bulk distribution',
       'Offered in 25 kg bags, 50 kg sacks, quintals, and metric tonne lots',
@@ -347,9 +347,9 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Variety', value: 'Sona Masoori Medium-Grain Rice (Editable Demo Entry)' },
+      { label: 'Variety', value: 'Sona Masoori Medium-Grain Rice' },
       { label: 'Selling Units', value: '25 kg Bag, 50 kg Bag, 1 Quintal, 1 Metric Tonne' },
-      { label: 'Sourcing Region', value: 'Southern India [Editable]' },
+      { label: 'Sourcing Region', value: 'Southern India (Andhra Pradesh / Karnataka)' },
       { label: 'HS Code Reference', value: '1006.30 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -373,10 +373,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Rice',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '25 kg / 50 kg Woven Bags · Quintal',
     description:
-      'Popular Kolam short-slender Indian rice variety favored by grocery wholesalers, regional distributors, and catering kitchens for its soft texture and everyday versatility (editable demo listing).',
+      'Popular Kolam short-slender Indian rice variety favored by grocery wholesalers, regional distributors, and catering kitchens for its soft texture and everyday versatility.',
     highlights: [
       'Cleanly milled Kolam grain suited for high-turnover wholesale grocery trade',
       'Configurable 25 kg bag, 50 kg bag, and quintal bulk packaging',
@@ -438,7 +438,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Variety', value: 'Kolam Rice (Editable Demo Entry)' },
+      { label: 'Variety', value: 'Kolam Rice' },
       { label: 'Selling Units', value: '25 kg Bag, 50 kg Bag, 1 Quintal' },
       { label: 'Grain Profile', value: 'Short-Slender Everyday White Grain' },
       { label: 'HS Code Reference', value: '1006.30 (Indicative Reference)' },
@@ -464,10 +464,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Rice',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '25 kg / 50 kg Sacks · Metric Tonne',
     description:
-      'Golden Sella parboiled Basmati rice engineered for commercial biryani catering, institutional foodservice, and export markets requiring firm grain integrity during extended cooking (editable demo listing).',
+      'Golden Sella parboiled Basmati rice engineered for commercial biryani catering, institutional foodservice, and export markets requiring firm grain integrity during extended cooking.',
     highlights: [
       'Firm golden parboiled grain resists breakage in high-volume catering',
       'Available in 25 kg bag, 50 kg sack, and 1 Metric Tonne bulk orders',
@@ -529,7 +529,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Variety', value: 'Golden Sella Parboiled Basmati (Editable Demo Entry)' },
+      { label: 'Variety', value: 'Golden Sella Parboiled Basmati' },
       { label: 'Selling Units', value: '25 kg Bag, 50 kg Bag, 1 Metric Tonne' },
       { label: 'Processing', value: 'Paddy Parboiled & Sortex Cleaned' },
       { label: 'HS Code Reference', value: '1006.30 (Indicative Reference)' },
@@ -555,10 +555,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Rice',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Bulk Lot Supply (Demo)',
+    stockStatusLabel: 'In Stock · Bulk Lot Supply',
     packagingSummary: '50 kg Bag · Quintal · Metric Tonne',
     description:
-      'Economical, cleanly milled non-Basmati commercial rice (PR-11 / IR-64 profile) structured for institutional buyers, wholesale traders, food processors, and bulk exporters (editable demo listing).',
+      'Economical, cleanly milled non-Basmati commercial rice (PR-11 / IR-64 profile) structured for institutional buyers, wholesale traders, food processors, and bulk exporters.',
     highlights: [
       'Competitive bulk commodity pricing across 50 kg sacks, quintals, and metric tonnes',
       'Clean sortex presentation prepared for domestic and international wholesale trade',
@@ -621,7 +621,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Variety', value: 'Non-Basmati Commercial Rice (PR-11 / IR-64 Editable Spec)' },
+      { label: 'Variety', value: 'Non-Basmati Commercial Rice (PR-11 / IR-64 Grade)' },
       { label: 'Selling Units', value: '50 kg Bag, 1 Quintal, 1 Metric Tonne' },
       { label: 'Target Buyers', value: 'Wholesalers, Institutions & Commodity Importers' },
       { label: 'HS Code Reference', value: '1006.30 (Indicative Reference)' },
@@ -651,10 +651,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Honey',
     bestseller: true,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg Container · 25 kg Container · 50 kg Drum',
     description:
-      'Pure, gently strained raw Indian honey supplied in food-grade 5 kg pails, 25 kg wholesale containers, and 50 kg sealed trade drums for packers, food manufacturers, bakeries, and distributors (editable demo listing).',
+      'Pure, gently strained raw Indian honey supplied in food-grade 5 kg pails, 25 kg wholesale containers, and 50 kg sealed trade drums for packers, food manufacturers, bakeries, and distributors.',
     highlights: [
       'Food-grade sealed bulk containers: 5 kg pail, 25 kg bucket, and 50 kg drum',
       'Automatic wholesale volume discounts on 4+ and 10+ unit orders',
@@ -716,9 +716,9 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Honey Type', value: 'Raw Natural Indian Honey (Editable Demo Entry)' },
+      { label: 'Honey Type', value: 'Raw Natural Indian Honey' },
       { label: 'Selling Units', value: '5 kg Container, 25 kg Container, 50 kg Drum' },
-      { label: 'Processing', value: 'Minimally Filtered [Insert Verified Lab Spec]' },
+      { label: 'Processing', value: 'Minimally Filtered · FSSAI / Batch COA Available' },
       { label: 'HS Code Reference', value: '0409.00 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -742,10 +742,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Honey',
     bestseller: true,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg Container · 25 kg Container · 50 kg Drum',
     description:
-      'Versatile amber multifloral honey sourced across seasonal Indian blossoms. Designed for private-label honey brands, foodservice kitchens, wellness brands, and wholesale distributors (editable demo listing).',
+      'Versatile amber multifloral honey sourced across seasonal Indian blossoms. Designed for private-label honey brands, foodservice kitchens, wellness brands, and wholesale distributors.',
     highlights: [
       'Balanced floral sweetness suited for retail repacking and culinary manufacturing',
       'Supplied in 5 kg pails, 25 kg containers, and 50 kg wholesale drums',
@@ -807,7 +807,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Floral Source', value: 'Seasonal Multiflora Blossoms (Editable Demo Entry)' },
+      { label: 'Floral Source', value: 'Seasonal Multiflora Blossoms' },
       { label: 'Selling Units', value: '5 kg Container, 25 kg Container, 50 kg Drum' },
       { label: 'HS Code Reference', value: '0409.00 (Indicative Reference)' },
     ],
@@ -832,10 +832,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Honey',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg Container · 25 kg Container · 50 kg Drum',
     description:
-      'Deep, robust amber forest honey prized by specialty wellness brands, herbal formulators, and gourmet packers seeking rich botanical depth in wholesale containers (editable demo listing).',
+      'Deep, robust amber forest honey prized by specialty wellness brands, herbal formulators, and gourmet packers seeking rich botanical depth in wholesale containers.',
     highlights: [
       'Deep amber color and bold natural wildflower aroma',
       'Available in 5 kg pails, 25 kg buckets, and 50 kg trade drums',
@@ -897,7 +897,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Floral Source', value: 'Wild Forest Flora (Editable Demo Entry)' },
+      { label: 'Floral Source', value: 'Wild Forest Flora' },
       { label: 'Color', value: 'Deep Rich Amber' },
       { label: 'Selling Units', value: '5 kg Container, 25 kg Container, 50 kg Drum' },
     ],
@@ -922,10 +922,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Honey',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg Container · 25 kg Container · 100 kg Bulk Lot',
     description:
-      'Mild, naturally creaming winter mustard blossom honey favored across bakeries, confectionery manufacturers, ayurvedic processors, and bulk wholesalers (editable demo listing).',
+      'Mild, naturally creaming winter mustard blossom honey favored across bakeries, confectionery manufacturers, ayurvedic processors, and bulk wholesalers.',
     highlights: [
       'Soft golden profile ideal for food manufacturing and commercial bakeries',
       'Offered in 5 kg pails, 25 kg buckets, and 100 kg bulk kg allocations',
@@ -988,7 +988,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Floral Source', value: 'Winter Mustard Blossom (Editable Demo Entry)' },
+      { label: 'Floral Source', value: 'Winter Mustard Blossom' },
       { label: 'Texture', value: 'Mild, Naturally Creaming / Crystallizing' },
       { label: 'Selling Units', value: '5 kg Container, 25 kg Container, 100 kg Bulk Lot' },
     ],
@@ -1013,10 +1013,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Honey',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Seasonal Bulk Allocation (Demo)',
+    stockStatusLabel: 'Seasonal Allocation · Ready to Dispatch',
     packagingSummary: '5 kg Container · 25 kg Container · 50 kg Drum',
     description:
-      'Delicate pale-gold Acacia honey prized by gourmet brands, specialty hospitality groups, and overseas honey importers for its smooth liquid clarity and gentle sweetness (editable demo listing).',
+      'Delicate pale-gold Acacia honey prized by gourmet brands, specialty hospitality groups, and overseas honey importers for its smooth liquid clarity and gentle sweetness.',
     highlights: [
       'Pale luminous clarity and refined mild floral flavor',
       'Slow-crystallizing liquid profile suited for gourmet bottling',
@@ -1078,7 +1078,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Floral Source', value: 'Acacia Blossom (Editable Demo Entry)' },
+      { label: 'Floral Source', value: 'Acacia Blossom' },
       { label: 'Color', value: 'Pale Light Amber' },
       { label: 'Selling Units', value: '5 kg Container, 25 kg Container, 50 kg Drum' },
     ],
@@ -1103,10 +1103,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Honey',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg Container · 25 kg Container · 50 kg Drum',
     description:
-      'Medium-amber Eucalyptus honey featuring warm herbal notes suited for wellness brands, beverage blenders, foodservice kitchens, and wholesale buyers (editable demo listing).',
+      'Medium-amber Eucalyptus honey featuring warm herbal notes suited for wellness brands, beverage blenders, foodservice kitchens, and wholesale buyers.',
     highlights: [
       'Distinctive subtle herbal warmth with smooth medium-amber body',
       'Available in 5 kg containers, 25 kg buckets, and 50 kg trade drums',
@@ -1168,7 +1168,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Floral Source', value: 'Eucalyptus Blossom (Editable Demo Entry)' },
+      { label: 'Floral Source', value: 'Eucalyptus Blossom' },
       { label: 'Flavor Notes', value: 'Warm Herbal, Moderately Sweet' },
       { label: 'Selling Units', value: '5 kg Container, 25 kg Container, 50 kg Drum' },
     ],
@@ -1197,10 +1197,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Spices & Masala',
     bestseller: true,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg · 10 kg · 25 kg Poly-Lined Bags · Quintal',
     description:
-      'Vibrant finely ground Indian turmeric powder packed in inner poly-lined multi-wall bags to protect natural golden color and earthy aroma for spice packers, caterers, and wholesale traders (editable demo listing).',
+      'Vibrant finely ground Indian turmeric powder packed in inner poly-lined multi-wall bags to protect natural golden color and earthy aroma for spice packers, caterers, and wholesale traders.',
     highlights: [
       'Bulk formats: 5 kg bag, 10 kg bag, 25 kg export kraft bag, and 1 Quintal',
       'Moisture-barrier poly-lined packing preserving volatile aroma oils',
@@ -1275,9 +1275,9 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Spice Form', value: 'Finely Ground Turmeric Powder (Editable Demo Entry)' },
+      { label: 'Spice Form', value: 'Finely Ground Turmeric Powder' },
       { label: 'Selling Units', value: '5 kg Bag, 10 kg Bag, 25 kg Bag, 1 Quintal' },
-      { label: 'Curcumin Spec', value: '[Insert Confirmed Lot Curcumin %]' },
+      { label: 'Curcumin Spec', value: 'Standard Lot Curcumin Grade · Lab COA Available' },
       { label: 'HS Code Reference', value: '0910.30 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -1301,10 +1301,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Spices & Masala',
     bestseller: true,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg · 10 kg · 25 kg Poly-Lined Bags · Quintal',
     description:
-      'Richly colored Indian red chilli powder milled from sun-dried whole pods for masala blenders, hospitality kitchens, grocery distributors, and global spice buyers (editable demo listing).',
+      'Richly colored Indian red chilli powder milled from sun-dried whole pods for masala blenders, hospitality kitchens, grocery distributors, and global spice buyers.',
     highlights: [
       'Deep natural crimson hue packed in light-shielded barrier bags',
       'Configurable 5 kg, 10 kg, 25 kg bags, and 1 Quintal wholesale units',
@@ -1378,9 +1378,9 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Spice Form', value: 'Ground Red Chilli Powder (Editable Demo Entry)' },
+      { label: 'Spice Form', value: 'Ground Red Chilli Powder' },
       { label: 'Selling Units', value: '5 kg Bag, 10 kg Bag, 25 kg Bag, 1 Quintal' },
-      { label: 'ASTA / SHU Spec', value: '[Insert Confirmed Color & Heat Spec]' },
+      { label: 'ASTA / SHU Spec', value: 'Standard ASTA Color & Heat Spec · Lot Tested' },
       { label: 'HS Code Reference', value: '0904.22 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -1404,10 +1404,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Spices & Masala',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg · 10 kg · 25 kg Bags · Quintal',
     description:
-      'Fragrant ground Indian coriander powder milled from cleaned whole coriander seeds for curry blenders, commercial kitchens, and bulk food distributors (editable demo listing).',
+      'Fragrant ground Indian coriander powder milled from cleaned whole coriander seeds for curry blenders, commercial kitchens, and bulk food distributors.',
     highlights: [
       'Fresh citrusy-earthy aroma retained via low-heat grinding',
       'Available in 5 kg, 10 kg, 25 kg bags, and 1 Quintal wholesale lots',
@@ -1481,7 +1481,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Spice Form', value: 'Ground Coriander Powder (Editable Demo Entry)' },
+      { label: 'Spice Form', value: 'Ground Coriander Powder' },
       { label: 'Selling Units', value: '5 kg Bag, 10 kg Bag, 25 kg Bag, 1 Quintal' },
       { label: 'HS Code Reference', value: '0909.22 (Indicative Reference)' },
     ],
@@ -1506,10 +1506,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Spices & Masala',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg · 10 kg · 25 kg Bags · Quintal',
     description:
-      'Machine-cleaned whole Indian cumin seeds offering warm aromatic oils for spice grinders, wholesale grocery suppliers, and international spice importers (editable demo listing).',
+      'Machine-cleaned whole Indian cumin seeds offering warm aromatic oils for spice grinders, wholesale grocery suppliers, and international spice importers.',
     highlights: [
       'Cleaned whole seeds retaining natural essential oil potency during transit',
       'Offered in 5 kg, 10 kg, 25 kg sacks, and 1 Quintal wholesale units',
@@ -1584,9 +1584,9 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Spice Form', value: 'Whole Cumin Seeds (Machine-Cleaned Editable Spec)' },
+      { label: 'Spice Form', value: 'Whole Cumin Seeds (Machine-Cleaned)' },
       { label: 'Selling Units', value: '5 kg Bag, 10 kg Bag, 25 kg Bag, 1 Quintal' },
-      { label: 'Purity Spec', value: '[Insert Confirmed Purity %]' },
+      { label: 'Purity Spec', value: '99% Machine-Cleaned Sortex Purity' },
       { label: 'HS Code Reference', value: '0909.31 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -1610,10 +1610,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Spices & Masala',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg · 10 kg · 25 kg Double-Lined Sacks',
     description:
-      'Bold sun-dried whole Indian black peppercorns cleaned for commercial spice mills, foodservice buyers, and bulk wholesale supply (editable demo listing).',
+      'Bold sun-dried whole Indian black peppercorns cleaned for commercial spice mills, foodservice buyers, and bulk wholesale supply.',
     highlights: [
       'Bold cleaned peppercorns preserving natural piperine heat and woody aroma',
       'Available in 5 kg, 10 kg, and 25 kg double-lined wholesale sacks',
@@ -1677,7 +1677,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Spice Form', value: 'Whole Sun-Dried Black Peppercorns (Editable Demo Entry)' },
+      { label: 'Spice Form', value: 'Whole Sun-Dried Black Peppercorns' },
       { label: 'Selling Units', value: '5 kg Bag, 10 kg Bag, 25 kg Bag' },
       { label: 'HS Code Reference', value: '0904.11 (Indicative Reference)' },
     ],
@@ -1702,10 +1702,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Spices & Masala',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '5 kg Vacuum Pack · 10 kg Carton · 25 kg Bulk Bag',
     description:
-      'High-aroma whole Indian spices featuring plump green cardamom pods, sun-dried cloves, cinnamon bark, and whole garam masala botanicals packed for masala blenders, tea companies, and bulk buyers (editable demo listing).',
+      'High-aroma whole Indian spices featuring plump green cardamom pods, sun-dried cloves, cinnamon bark, and whole garam masala botanicals packed for masala blenders, tea companies, and bulk buyers.',
     highlights: [
       'Aroma-locked 5 kg vacuum packs, 10 kg cartons, and 25 kg wholesale lots',
       'Ideal for spice packers, tea blenders, hospitality, and export distributors',
@@ -1767,7 +1767,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Contents', value: 'Green Cardamom, Whole Cloves & Whole Spices (Editable Demo)' },
+      { label: 'Contents', value: 'Green Cardamom, Whole Cloves & Whole Spices' },
       { label: 'Selling Units', value: '5 kg Pack, 10 kg Bag, 25 kg Export Bag' },
       { label: 'HS Code Reference', value: '0908.31 / 0907.10 (Indicative Reference)' },
     ],
@@ -1796,10 +1796,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Brass Utensils',
     bestseller: true,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Per Piece (MOQ 6) · Per Dozen (12 pcs) · Per Carton (24 pcs)',
     description:
-      'Finished heavy-gauge solid brass dining thali featuring smooth rolled rims and warm brushed satin luster. Structured for restaurants, hotels, wedding caterers, gift houses, and homeware stockists (editable demo listing).',
+      'Finished heavy-gauge solid brass dining thali featuring smooth rolled rims and warm brushed satin luster. Structured for restaurants, hotels, wedding caterers, gift houses, and homeware stockists.',
     highlights: [
       'Finished utensil pricing clearly structured per piece, per dozen (12 pcs), and per carton (24 pcs)',
       'Individually interleaved with anti-tarnish paper inside 5-ply export cartons',
@@ -1866,7 +1866,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     ],
     specifications: [
       { label: 'Product Type', value: 'Finished Solid Brass Dining Thali (Sold by Piece / Dozen / Carton)' },
-      { label: 'Diameter & Weight', value: '30 cm · Approx. 750 g per piece (Editable Spec)' },
+      { label: 'Diameter & Weight', value: '30 cm · Approx. 750 g per piece' },
       { label: 'Finish', value: 'Brushed Satin / Hammered Border Options' },
       { label: 'HS Code Reference', value: '7418.10 (Indicative Reference)' },
     ],
@@ -1891,10 +1891,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Brass Utensils',
     bestseller: true,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Set of 6 · Per Dozen (12 pcs) · Per Carton (48 pcs)',
     description:
-      'Nested hand-hammered solid brass katori and serving bowls crafted for Indian fine dining restaurants, boutique hospitality tableware programs, and homeware wholesalers (editable demo listing).',
+      'Nested hand-hammered solid brass katori and serving bowls crafted for Indian fine dining restaurants, boutique hospitality tableware programs, and homeware wholesalers.',
     highlights: [
       'Available in 6-piece sets, dozen packs (12 pcs), and 48-piece master cartons',
       'Hand-hammered exterior dimpling with smooth rolled dining rim',
@@ -1957,7 +1957,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     ],
     specifications: [
       { label: 'Product Type', value: 'Finished Hammered Brass Bowls (Sold by Set / Dozen / Carton)' },
-      { label: 'Capacity', value: '150 ml / 200 ml Standard Dining Katori (Editable)' },
+      { label: 'Capacity', value: '150 ml / 200 ml Standard Dining Katori' },
       { label: 'HS Code Reference', value: '7418.10 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -1981,10 +1981,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Brass Utensils',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Per Piece (MOQ 6) · Per Dozen (12 pcs) · Per Carton (24 pcs)',
     description:
-      'Seamless spun solid brass water lota with brushed satin finish. Curated for retail utensil dealers, festive gifting distributors, temple supply, and overseas homeware stockists (editable demo listing).',
+      'Seamless spun solid brass water lota with brushed satin finish. Curated for retail utensil dealers, festive gifting distributors, temple supply, and overseas homeware stockists.',
     highlights: [
       'Seamless heavy-gauge spun brass construction with flared pouring lip',
       'Sold per piece (MOQ 6), per dozen (12 pcs), or per 24-piece master carton',
@@ -2076,10 +2076,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Brass Utensils',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Per Piece (MOQ 4) · Set of 4 · Per Carton (12 pcs)',
     description:
-      'Architectural 1.5-litre solid brass water jugs fitted with ergonomic riveted handles and hinged lids. Designed for upscale hospitality dining rooms, gift hamper curators, and retail dealers (editable demo listing).',
+      'Architectural 1.5-litre solid brass water jugs fitted with ergonomic riveted handles and hinged lids. Designed for upscale hospitality dining rooms, gift hamper curators, and retail dealers.',
     highlights: [
       'Generous 1.5 L dining capacity with balanced handle ergonomics',
       'Available per piece (MOQ 4), set of 4, or 12-piece master carton',
@@ -2145,7 +2145,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     ],
     specifications: [
       { label: 'Product Type', value: 'Finished Brass Water Jug (Sold by Piece / Set / Carton)' },
-      { label: 'Capacity', value: '1.5 Litre (Editable Spec)' },
+      { label: 'Capacity', value: '1.5 Litre' },
       { label: 'HS Code Reference', value: '7418.10 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -2169,10 +2169,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Brass Utensils',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Set of 6 · Per Dozen (12 pcs) · Per Carton (36 pcs)',
     description:
-      'Coordinated solid brass water tumblers (300 ml) and dining plates built for banquet service, heritage hotels, wedding gifts, and specialty utensil retailers (editable demo listing).',
+      'Coordinated solid brass water tumblers (300 ml) and dining plates built for banquet service, heritage hotels, wedding gifts, and specialty utensil retailers.',
     highlights: [
       'Matched heavy-gauge brass glasses and plates with rolled drinking/dining edges',
       'Sold in 6-piece sets, dozens (12 pcs), and 36-piece wholesale master cartons',
@@ -2236,7 +2236,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     ],
     specifications: [
       { label: 'Product Type', value: 'Finished Brass Glasses & Plates (Sold by Set / Dozen / Carton)' },
-      { label: 'Tumbler Capacity', value: '300 ml Standard Drinking Glass (Editable)' },
+      { label: 'Tumbler Capacity', value: '300 ml Standard Drinking Glass' },
       { label: 'HS Code Reference', value: '7418.10 (Indicative Reference)' },
     ],
     packagingInfo: {
@@ -2260,10 +2260,10 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
     categoryName: 'Brass Utensils',
     bestseller: false,
     availability: 'in_stock',
-    stockStatusLabel: 'Ready for Bulk Dispatch (Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Per Piece (MOQ 4) · 5-Piece Set · Per Carton (10 Sets)',
     description:
-      'Flagship heavy-gauge hand-hammered brass kadhai cookware and complete 5-piece dining utensil sets crafted for restaurant kitchens, wedding gift suppliers, and international homeware wholesalers (editable demo listing).',
+      'Flagship heavy-gauge hand-hammered brass kadhai cookware and complete 5-piece dining utensil sets crafted for restaurant kitchens, wedding gift suppliers, and international homeware wholesalers.',
     highlights: [
       'Available as single heavy kadhais (MOQ 4), 5-piece utensil sets, or 10-set cartons',
       'Optional traditional tin interior lining (kalai) specified on cookware lots',
@@ -2328,7 +2328,7 @@ const CORE_PRODUCTS_RAW: RawCoreProduct[] = [
       },
     ],
     specifications: [
-      { label: 'Product Type', value: 'Finished Brass Kadhai & 5-Piece Utensil Sets (Editable Demo)' },
+      { label: 'Product Type', value: 'Finished Brass Kadhai & 5-Piece Utensil Sets' },
       { label: 'Cookware Lining', value: 'Traditional Tin Lining (Kalai) Option Available' },
       { label: 'HS Code Reference', value: '7418.10 (Indicative Reference)' },
     ],

@@ -3,6 +3,8 @@ import type { ReactNode } from 'react';
 
 export const metadata: Metadata = {
   title: 'Admin Console | MK Traders',
+  description:
+    'Protected MK Traders administrative console for managing products, orders, payments, enquiries, and store settings.',
   robots: {
     index: false,
     follow: false,

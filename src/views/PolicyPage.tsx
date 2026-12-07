@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { AlertCircle, MessageCircle, Phone } from 'lucide-react';
+import { AlertCircle, Mail, MessageCircle, Phone } from 'lucide-react';
 import { SeoHead } from '../components/SeoHead';
 import {
   BUSINESS_CONFIG,
@@ -311,6 +311,13 @@ export function PolicyPage({ type }: { type: PolicyType }) {
                 >
                   <Phone className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   <span>{businessSettings.phoneNumber}</span>
+                </a>
+                <a
+                  href={`mailto:${businessSettings.salesEmail}`}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white border border-[#CFC6B4] text-[#141914] font-semibold hover:border-[#173F32] hover:text-[#173F32] break-all"
+                >
+                  <Mail className="w-3.5 h-3.5 shrink-0 text-[#173F32]" aria-hidden="true" />
+                  <span>{businessSettings.salesEmail}</span>
                 </a>
                 <a
                   href={buildWhatsAppChatUrl(businessSettings.whatsappNumber)}

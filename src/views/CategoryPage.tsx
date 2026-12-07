@@ -199,6 +199,12 @@ export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
   if (!category) {
     return (
       <section className="max-w-3xl mx-auto px-4 py-20 text-center">
+        <SeoHead
+          title="Category Not Found | MK Traders"
+          description="The requested product category could not be found. Browse all active MK Traders categories."
+          path="/categories"
+          noIndex
+        />
         <h1 className="text-3xl font-bold text-[#141914] mb-3">Category Not Found</h1>
         <p className="text-sm text-[#2E352D] mb-6">
           The product category you requested could not be found. Browse all active marketplace categories below.

@@ -1044,8 +1044,22 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                         {order.customer.companyName && (
                           <p className="text-[#2E352D]">{order.customer.companyName}</p>
                         )}
-                        <p className="text-[#2E352D]">{order.customer.email}</p>
-                        <p className="text-[#2E352D]">{order.customer.phone}</p>
+                        <p className="min-w-0">
+                          <a
+                            href={`mailto:${order.customer.email}`}
+                            className="text-[#173F32] hover:underline break-all"
+                          >
+                            {order.customer.email}
+                          </a>
+                        </p>
+                        <p>
+                          <a
+                            href={`tel:${order.customer.phone.replace(/[^+\d]/g, '')}`}
+                            className="text-[#173F32] hover:underline tabular-nums"
+                          >
+                            {order.customer.phone}
+                          </a>
+                        </p>
                         {order.customer.gstOrTaxId && (
                           <p className="text-[#141914] font-medium">
                             GST/Tax ID: {order.customer.gstOrTaxId}
@@ -2016,58 +2030,60 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                 </div>
               </div>
 
-              <table className="w-full text-left border-collapse border border-[#DFD7C8]">
-                <thead className="bg-[#FAF8F4] border-b border-[#DFD7C8]">
-                  <tr>
-                    <th className="py-2 px-3 font-bold">#</th>
-                    <th className="py-2 px-3 font-bold">Item &amp; Pack Size</th>
-                    <th className="py-2 px-3 font-bold">SKU</th>
-                    <th className="py-2 px-3 font-bold text-center">Qty</th>
-                    {printModal.docType === 'invoice' && (
-                      <>
-                        <th className="py-2 px-3 font-bold text-right">Unit Price</th>
-                        <th className="py-2 px-3 font-bold text-right">Amount</th>
-                      </>
-                    )}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#EFEAE0]">
-                  {printModal.order.items.map((item, i) => (
-                    <tr key={`${item.variantId}-${i}`}>
-                      <td className="py-2 px-3 tabular-nums">{i + 1}</td>
-                      <td className="py-2 px-3">
-                        <p className="font-semibold">{item.productName}</p>
-                        <p className="text-[11px] text-[#2E352D]">
-                          {item.variantLabel}
-                          {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
-                          {item.selectedColor ? ` · ${item.selectedColor}` : ''}
-                        </p>
-                        {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
-                          <p className="text-[10px] text-[#454D43] mt-0.5">
-                            {formatAttributesSnapshotEntries(item.attributesSnapshot)
-                              .map((a) => `${a.label}: ${a.displayValue}`)
-                              .join(' · ')}
-                          </p>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 font-mono text-[11px]">{item.sku}</td>
-                      <td className="py-2 px-3 text-center font-bold tabular-nums">
-                        {item.quantity}
-                      </td>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse border border-[#DFD7C8]">
+                  <thead className="bg-[#FAF8F4] border-b border-[#DFD7C8]">
+                    <tr>
+                      <th className="py-2 px-3 font-bold">#</th>
+                      <th className="py-2 px-3 font-bold">Item &amp; Pack Size</th>
+                      <th className="py-2 px-3 font-bold">SKU</th>
+                      <th className="py-2 px-3 font-bold text-center">Qty</th>
                       {printModal.docType === 'invoice' && (
                         <>
-                          <td className="py-2 px-3 text-right tabular-nums">
-                            {formatPrice(item.unitPriceINR)}
-                          </td>
-                          <td className="py-2 px-3 text-right font-bold tabular-nums">
-                            {formatPrice(item.unitPriceINR * item.quantity)}
-                          </td>
+                          <th className="py-2 px-3 font-bold text-right">Unit Price</th>
+                          <th className="py-2 px-3 font-bold text-right">Amount</th>
                         </>
                       )}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-[#EFEAE0]">
+                    {printModal.order.items.map((item, i) => (
+                      <tr key={`${item.variantId}-${i}`}>
+                        <td className="py-2 px-3 tabular-nums">{i + 1}</td>
+                        <td className="py-2 px-3">
+                          <p className="font-semibold">{item.productName}</p>
+                          <p className="text-[11px] text-[#2E352D]">
+                            {item.variantLabel}
+                            {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
+                            {item.selectedColor ? ` · ${item.selectedColor}` : ''}
+                          </p>
+                          {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
+                            <p className="text-[10px] text-[#454D43] mt-0.5">
+                              {formatAttributesSnapshotEntries(item.attributesSnapshot)
+                                .map((a) => `${a.label}: ${a.displayValue}`)
+                                .join(' · ')}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-2 px-3 font-mono text-[11px]">{item.sku}</td>
+                        <td className="py-2 px-3 text-center font-bold tabular-nums">
+                          {item.quantity}
+                        </td>
+                        {printModal.docType === 'invoice' && (
+                          <>
+                            <td className="py-2 px-3 text-right tabular-nums">
+                              {formatPrice(item.unitPriceINR)}
+                            </td>
+                            <td className="py-2 px-3 text-right font-bold tabular-nums">
+                              {formatPrice(item.unitPriceINR * item.quantity)}
+                            </td>
+                          </>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
 
               {printModal.docType === 'invoice' ? (
                 <div className="flex justify-end">

@@ -17,7 +17,7 @@ const HARDWARE_TIERS: VolumeDiscountTier[] = [
 ];
 
 /**
- * Editable Demo Products for the expanded marketplace categories:
+ * Curated Marketplace Products across Clothing, Copper & Brass Utensils, and Gate Hardware:
  * - Clothing (6 items with sizes, colours, retail & wholesale packs)
  * - Pure Copper Utensils (3 items joined with solid Brass items under Copper & Brass Utensils)
  * - Gate Hardware & Metal Fittings (6 items covering kundi latches, metal angles, hinges, tower bolts)
@@ -37,7 +37,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: true,
     isPopular: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Garment · Assorted 6-Pc & 12-Pc Bundles',
     sizes: ['S', 'M', 'L', 'XL', 'XXL'],
     colors: [
@@ -47,7 +47,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
       { name: 'Sage Olive', hex: '#6F826A' },
     ],
     description:
-      'Relaxed straight-cut Indian cotton kurta featuring a clean mandarin collar and breathable handloom-inspired weave suited for daily wear and festive gatherings (editable demo listing).',
+      'Relaxed straight-cut Indian cotton kurta featuring a clean mandarin collar and breathable handloom-inspired weave suited for daily wear and festive gatherings.',
     highlights: [
       'Soft breathable cotton fabric tailored for comfortable all-day Indian wear',
       'Available across sizes S, M, L, XL, and XXL in four earthy shades',
@@ -98,7 +98,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Clothing — Kurtas & Ethnic' },
-      { label: 'Fabric (Editable)', value: '100% Breathable Cotton Weave' },
+      { label: 'Fabric', value: '100% Breathable Cotton Weave' },
       { label: 'Sizes Available', value: 'S, M, L, XL, XXL' },
       { label: 'Care', value: 'Gentle machine or hand wash in cold water' },
     ],
@@ -126,7 +126,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: true,
     isNewArrival: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Shirt · Pack of 5 Wholesale Set',
     sizes: ['S', 'M', 'L', 'XL', 'XXL'],
     colors: [
@@ -135,7 +135,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
       { name: 'Indigo Stripe', hex: '#284066' },
     ],
     description:
-      'Clean-cut everyday cotton-linen shirt crafted for breathable comfort in warm weather, equally suited to office wear, travel, and weekend styling (editable demo entry).',
+      'Clean-cut everyday cotton-linen shirt crafted for breathable comfort in warm weather, equally suited to office wear, travel, and weekend styling.',
     highlights: [
       'Lightweight cotton-linen blend with soft natural drape',
       'Clean button placket and structured spread collar',
@@ -182,7 +182,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Clothing — Casual Shirts' },
-      { label: 'Fabric (Editable)', value: 'Cotton-Linen Blend' },
+      { label: 'Fabric', value: 'Cotton-Linen Blend' },
       { label: 'Fit', value: 'Regular Tailored Fit' },
       { label: 'Sizes Available', value: 'S, M, L, XL, XXL' },
     ],
@@ -211,7 +211,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     isNewArrival: true,
     isPopular: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Piece · Festive Pack of 6',
     sizes: ['S', 'M', 'L', 'XL', 'XXL'],
     colors: [
@@ -219,7 +219,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
       { name: 'Sandstone Beige', hex: '#DFD2BC' },
     ],
     description:
-      'Refined tonal-embroidered cotton kurta featuring traditional floral placket detailing in warm cream ivory, tailored for family celebrations and seasonal occasions (editable demo entry).',
+      'Refined tonal-embroidered cotton kurta featuring traditional floral placket detailing in warm cream ivory, tailored for family celebrations and seasonal occasions.',
     highlights: [
       'Delicate tonal embroidery along neckline and front placket',
       'Breathable cotton base comfortable for long festive wear',
@@ -292,7 +292,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: false,
     isNewArrival: false,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Piece · Pack of 6 Wholesale',
     sizes: ['S', 'M', 'L', 'XL', 'XXL'],
     colors: [
@@ -300,7 +300,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
       { name: 'Charcoal Slate', hex: '#3B403D' },
     ],
     description:
-      'Crisp yarn-dyed indigo striped shirt crafted in breathable mid-weight cotton with cuffed full sleeves and single chest pocket (editable demo entry).',
+      'Crisp yarn-dyed indigo striped shirt crafted in breathable mid-weight cotton with cuffed full sleeves and single chest pocket.',
     highlights: [
       'Yarn-dyed stripe pattern for crisp lasting colour',
       'Breathable everyday cotton suited for year-round wear',
@@ -373,14 +373,14 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: false,
     isNewArrival: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Stole · Pack of 5 · Pack of 12',
     colors: [
       { name: 'Ochre & Indigo', hex: '#9C6828' },
       { name: 'Terracotta Sand', hex: '#A95C42' },
     ],
     description:
-      'Lightweight textured cotton ethnic stole woven in warm ochre, indigo, and earthy rust motifs with traditional hand-knotted fringe tassels (editable demo entry).',
+      'Lightweight textured cotton ethnic stole woven in warm ochre, indigo, and earthy rust motifs with traditional hand-knotted fringe tassels.',
     highlights: [
       'Versatile generous length suited to kurtas, ethnic sets, and casual layering',
       'Soft textured cotton weave with knotted tassel borders',
@@ -427,7 +427,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Clothing — Stoles & Sets' },
-      { label: 'Material (Editable)', value: 'Woven Cotton Textile' },
+      { label: 'Material', value: 'Woven Cotton Textile' },
       { label: 'Finish', value: 'Hand-knotted Tassel Ends' },
     ],
     packagingInfo: {
@@ -454,7 +454,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: true,
     isPopular: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Set of 3 Kurtas · Bulk Pack of 12',
     sizes: ['S', 'M', 'L', 'XL', 'XXL'],
     colors: [
@@ -462,7 +462,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
       { name: 'Navy / Ivory / Sand', hex: '#213555' },
     ],
     description:
-      'Curated 3-piece everyday handloom cotton kurta bundle pairing three complementary earthy tones at a transparent multi-piece value rate (editable demo listing).',
+      'Curated 3-piece everyday handloom cotton kurta bundle pairing three complementary earthy tones at a transparent multi-piece value rate.',
     highlights: [
       'Three breathable cotton kurtas in coordinated earthy colours',
       'Saves over single-piece purchasing for households and gifting',
@@ -541,10 +541,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     isNewArrival: true,
     isPopular: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: '3-Pc Boxed Set · Wholesale Carton (6 Sets)',
     description:
-      'Hand-hammered pure copper water pitcher paired with two matching copper tumblers—crafted for daily dining tables, festive gifting, and hospitality service (editable demo entry).',
+      'Hand-hammered pure copper water pitcher paired with two matching copper tumblers—crafted for daily dining tables, festive gifting, and hospitality service.',
     highlights: [
       'Includes 1 hammered copper water jug with lid + 2 matching tumblers',
       'Hand-planished dimpled surface with warm rose-copper finish',
@@ -590,7 +590,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Copper & Brass Utensils — Copper Utensils' },
-      { label: 'Material (Editable)', value: 'Pure Hand-Hammered Copper' },
+      { label: 'Material', value: 'Pure Hand-Hammered Copper' },
       { label: 'Set Contents', value: '1 Lidded Water Jug + 2 Tumblers' },
       { label: 'Care', value: 'Clean periodically with lemon and salt or copper polish' },
     ],
@@ -619,10 +619,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     isNewArrival: true,
     isPopular: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Bottle · Box of 6 · Wholesale Dozen (12)',
     description:
-      'Everyday 1-litre hammered pure copper water bottle with silicone-gasket screw cap and carry loop—ideal for personal hydration, corporate gifting, and retail stockists (editable demo entry).',
+      'Everyday 1-litre hammered pure copper water bottle with silicone-gasket screw cap and carry loop—ideal for personal hydration, corporate gifting, and retail stockists.',
     highlights: [
       '1-litre seamless body with traditional hammered exterior texture',
       'Silicone-sealed threaded copper lid for leak-resistant travel',
@@ -696,10 +696,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: false,
     isNewArrival: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Set of 4 Glasses · Wholesale Carton (24 pcs)',
     description:
-      'Set of four hand-hammered pure copper drinking tumblers with smooth rolled rims—designed for everyday water service, dining tables, and gifting (editable demo listing).',
+      'Set of four hand-hammered pure copper drinking tumblers with smooth rolled rims—designed for everyday water service, dining tables, and gifting.',
     highlights: [
       'Four matching 300 ml hammered copper tumblers with rolled drinking edge',
       'Complements copper water pitchers and solid brass dining thalis',
@@ -777,10 +777,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     isPopular: true,
     isNewArrival: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Piece · Pack of 5 · Trade Box (20 pcs)',
     description:
-      'Heavy-gauge forged iron gate kundi slide latch with integrated padlock loop and reinforced mounting plate—engineered for main gates, courtyard doors, and steel frames (editable demo entry).',
+      'Heavy-gauge forged iron gate kundi slide latch with integrated padlock loop and reinforced mounting plate—engineered for main gates, courtyard doors, and steel frames.',
     highlights: [
       'Solid forged steel slide bar with padlock-compatible staple eye',
       'Protective matte-black anti-rust finish for outdoor exposure',
@@ -828,7 +828,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Gate Hardware — Gate Kundi & Latches' },
-      { label: 'Material (Editable)', value: 'Heavy-Gauge Forged Mild Steel' },
+      { label: 'Material', value: 'Heavy-Gauge Forged Mild Steel' },
       { label: 'Finish', value: 'Matte Black Protective Coat' },
       { label: 'Mounting', value: 'Pre-drilled Screw / Weldable Base' },
     ],
@@ -856,10 +856,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: true,
     isPopular: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Pack of 4 Brackets · Contractor Box (40 pcs)',
     description:
-      'Precision-bent heavy-gauge galvanized steel L-angle brackets with countersunk mounting holes for gate frames, heavy shelving, timber joinery, and metal fabrication (editable demo listing).',
+      'Precision-bent heavy-gauge galvanized steel L-angle brackets with countersunk mounting holes for gate frames, heavy shelving, timber joinery, and metal fabrication.',
     highlights: [
       'Zinc-galvanized steel construction for outdoor rust resistance',
       'Clean 90-degree structural bend with 6 pre-drilled bolt holes',
@@ -905,8 +905,8 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Gate Hardware — Metal Angles & Brackets' },
-      { label: 'Material (Editable)', value: 'Hot-Dip Galvanized Mild Steel' },
-      { label: 'Thickness', value: '4 mm Heavy Gauge (Editable)' },
+      { label: 'Material', value: 'Hot-Dip Galvanized Mild Steel' },
+      { label: 'Thickness', value: '4 mm Heavy Gauge' },
       { label: 'Mounting Holes', value: '6 Pre-Drilled Bolt Holes' },
     ],
     packagingInfo: {
@@ -933,10 +933,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: true,
     isNewArrival: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Pair (2 Hinges) · Contractor Box (12 Pairs)',
     description:
-      'Heavy-duty mild steel welded-knuckle gate butt hinges built to bear high-weight iron gates, courtyard doors, and industrial shutters with smooth barrel rotation (editable demo entry).',
+      'Heavy-duty mild steel welded-knuckle gate butt hinges built to bear high-weight iron gates, courtyard doors, and industrial shutters with smooth barrel rotation.',
     highlights: [
       'Reinforced welded hinge knuckle with solid steel center pin',
       'Pre-drilled leaves suitable for bolting or direct frame welding',
@@ -983,7 +983,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Gate Hardware — Hinges & Bolts' },
-      { label: 'Material (Editable)', value: 'Heavy Mild Steel with Solid Pin' },
+      { label: 'Material', value: 'Heavy Mild Steel with Solid Pin' },
       { label: 'Application', value: 'Main Gates, Steel Doors & Heavy Timber Frames' },
     ],
     packagingInfo: {
@@ -1010,10 +1010,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: false,
     isNewArrival: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Bolt · Trade Box (20 pcs)',
     description:
-      'Solid-rod heavy iron tower bolt with ergonomic knurled throw knob and thickened base plate designed for wooden doors, double gates, and warehouse shutters (editable demo entry).',
+      'Solid-rod heavy iron tower bolt with ergonomic knurled throw knob and thickened base plate designed for wooden doors, double gates, and warehouse shutters.',
     highlights: [
       'Solid cylindrical bolt rod with smooth guide collars',
       '6-point mounting plate for firm anchoring on wood or steel',
@@ -1059,7 +1059,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Gate Hardware — Hinges & Bolts' },
-      { label: 'Length', value: '8 Inch / 200 mm (Editable)' },
+      { label: 'Length', value: '8 Inch / 200 mm' },
       { label: 'Finish', value: 'Matte Protective Powder Coat' },
     ],
     packagingInfo: {
@@ -1086,10 +1086,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: false,
     isPopular: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Pair (2 Hinges) · Builder Box (15 Pairs)',
     description:
-      'Brushed stainless steel butt hinges featuring smooth 5-knuckle articulation and flush countersunk screw holes for residential entrance doors and interior timber frames (editable demo entry).',
+      'Brushed stainless steel butt hinges featuring smooth 5-knuckle articulation and flush countersunk screw holes for residential entrance doors and interior timber frames.',
     highlights: [
       'Corrosion-resistant brushed satin stainless steel finish',
       'Precision 5-knuckle bearing action for quiet door swing',
@@ -1135,8 +1135,8 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Gate Hardware — Hinges & Bolts' },
-      { label: 'Material (Editable)', value: 'Brushed Stainless Steel' },
-      { label: 'Dimensions', value: '4 Inch × 3 Inch (Editable)' },
+      { label: 'Material', value: 'Brushed Stainless Steel' },
+      { label: 'Dimensions', value: '4 Inch × 3 Inch' },
     ],
     packagingInfo: {
       retail: 'Boxed pair with matching screws.',
@@ -1162,10 +1162,10 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     bestseller: false,
     isNewArrival: true,
     availability: 'in_stock',
-    stockStatusLabel: 'In Stock (Editable Demo)',
+    stockStatusLabel: 'In Stock · Ready to Dispatch',
     packagingSummary: 'Single Latch Set · Trade Box (12 Sets)',
     description:
-      'Heavy-gauge forged steel swivel gate latch complete with matching staple keeper—built for solid wood doors, farmhouse gates, and secure perimeter entries (editable demo listing).',
+      'Heavy-gauge forged steel swivel gate latch complete with matching staple keeper—built for solid wood doors, farmhouse gates, and secure perimeter entries.',
     highlights: [
       'Thick forged backplate and pivoting latch arm with keeper bracket',
       'High-strength mechanical catch for heavy wooden or steel gates',
@@ -1212,7 +1212,7 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
     ],
     specifications: [
       { label: 'Category', value: 'Gate Hardware — Gate Kundi & Latches' },
-      { label: 'Material (Editable)', value: 'Heavy Forged Iron / Steel' },
+      { label: 'Material', value: 'Heavy Forged Iron / Steel' },
       { label: 'Includes', value: 'Latch Plate + Matching Keeper Staple' },
     ],
     packagingInfo: {

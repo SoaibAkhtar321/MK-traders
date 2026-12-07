@@ -1880,7 +1880,7 @@ export async function handleAdminRoutes(
         }
       }
 
-      const upsertRes = await supabaseAdminFetch(env, 'user_roles', {
+      const upsertRes = await supabaseAdminFetch(env, 'user_roles?on_conflict=user_id,role', {
         method: 'POST',
         headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
         body: JSON.stringify({

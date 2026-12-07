@@ -35,6 +35,9 @@ const CONFLICT_CODES = new Set([
   'DUPLICATE_GATEWAY_REFUND_ID',
   'GATEWAY_REFUND_FAILED_IN_LEDGER',
   'GATEWAY_REFUND_ID_MISMATCH',
+  'GATEWAY_REFUND_LEDGER_CONFLICT',
+  'GATEWAY_REFUND_AMOUNT_MISMATCH',
+  'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION',
   'NOT_HELD',
   'TERMINAL_STATE_CONFLICT',
 ]);
@@ -93,6 +96,12 @@ function describeResolutionCode(
       return 'Gateway refund ID is recorded as failed in the provider ledger; reservation remains held.';
     case 'GATEWAY_REFUND_ID_MISMATCH':
       return 'Supplied gateway refund ID does not match the gateway refund ID already attached to this reservation.';
+    case 'GATEWAY_REFUND_LEDGER_CONFLICT':
+      return 'Provider refund ledger records a conflicting outcome for this gateway refund ID; reservation remains held.';
+    case 'GATEWAY_REFUND_AMOUNT_MISMATCH':
+      return 'Provider refund ledger amount or currency disagrees with this reservation; reservation remains held.';
+    case 'HELD_RESERVATION_REQUIRES_ADMIN_RESOLUTION':
+      return 'Reservation is held for admin review and cannot be finalized outside held-reservation authorization.';
     case 'TERMINAL_STATE_CONFLICT':
       return 'Refund is already in a conflicting terminal state.';
     default:

@@ -112,6 +112,7 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
   const [shareCopied, setShareCopied] = useState(false);
   const [pinInput, setPinInput] = useState(deliveryPincode);
   const [pinChecked, setPinChecked] = useState(Boolean(deliveryPincode));
+  const [pinError, setPinError] = useState('');
 
   // Back-in-stock notification state
   const [restockEmail, setRestockEmail] = useState('');
@@ -216,6 +217,12 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
   if (!product) {
     return (
       <section className="max-w-3xl mx-auto px-4 py-20 text-center">
+        <SeoHead
+          title="Product Not Found | MK Traders"
+          description="This product listing could not be located. Browse our active marketplace catalog."
+          path="/shop"
+          noIndex
+        />
         <h1 className="text-3xl font-bold text-[#1F241E] mb-3">Product Not Found</h1>
         <p className="text-sm text-[#262D25] mb-6">
           This product listing could not be located. Browse our active marketplace catalog below.
@@ -399,8 +406,14 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
 
   const handleCheckPincode = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pinInput.trim()) return;
-    setDeliveryPincode(pinInput.trim());
+    const cleaned = pinInput.trim();
+    if (!cleaned || cleaned.length < 3) {
+      setPinChecked(false);
+      setPinError('Enter a valid PIN code or city (min 3 characters).');
+      return;
+    }
+    setPinError('');
+    setDeliveryPincode(cleaned);
     setPinChecked(true);
   };
 
@@ -1129,8 +1142,10 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                       onChange={(e) => {
                         setPinInput(e.target.value);
                         setPinChecked(false);
+                        if (pinError) setPinError('');
                       }}
                       placeholder="Enter delivery PIN code / city"
+                      aria-label="Enter delivery PIN code or city"
                       className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-[#F8F6F1] border border-[#E2DCCE] text-xs focus:bg-white focus:border-[#173F32] focus:outline-none"
                     />
                     <button
@@ -1140,6 +1155,11 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                       Check
                     </button>
                   </form>
+                  {pinError && (
+                    <p className="text-xs text-[#8F2420] font-medium" role="alert">
+                      {pinError}
+                    </p>
+                  )}
                   {pinChecked && pinInput.trim() && (
                     <p className="text-xs text-[#173F32]">
                       Domestic parcel &amp; bulk dispatch available for{' '}
@@ -1204,15 +1224,15 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
 
                   {activeTab === 'specifications' && (
                     <div className="space-y-3">
-                      <div className="rounded-xl border border-[#EFEAE0] overflow-hidden">
+                      <div className="rounded-xl border border-[#EFEAE0] overflow-x-auto">
                         <table className="w-full text-left border-collapse">
                           <tbody className="divide-y divide-[#EFEAE0] text-xs sm:text-sm">
                             {categoryAttributeEntries.map((attr) => (
                               <tr key={`attr-${attr.key}`}>
-                                <th className="py-2.5 px-4 font-semibold text-[#173F32] bg-[#F5F8F6] w-2/5">
+                                <th className="py-2.5 px-3 sm:px-4 font-semibold text-[#173F32] bg-[#F5F8F6] w-2/5 break-words">
                                   {attr.label}
                                 </th>
-                                <td className="py-2.5 px-4 text-[#1F241E] font-medium">
+                                <td className="py-2.5 px-3 sm:px-4 text-[#1F241E] font-medium break-words">
                                   {attr.displayValue}
                                 </td>
                               </tr>

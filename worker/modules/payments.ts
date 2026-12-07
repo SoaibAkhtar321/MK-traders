@@ -93,6 +93,7 @@ import {
   createAuthoritativeOrder,
   findOrderByNumber,
   stripSensitiveOrderFields,
+  syncOrderSnapshotAfterRefund,
   updateAuthoritativeOrder,
   validateAndPriceOrderItems,
   validateCustomerAddress,
@@ -2023,14 +2024,18 @@ export async function reconcilePendingPayments(env: Env): Promise<{
     );
 
     if (resolvedStatus === 'processed') {
-      const isFull = nextPaymentStatus === 'refunded';
-      await updateAuthoritativeOrder(env, {
-        ...match,
+      const syncResult = await syncOrderSnapshotAfterRefund(env, ref.orderNumber, match, {
         paymentStatus: nextPaymentStatus,
         refundedINR: cumulativeINR,
         refundedSubunits: cumulativeSubunits,
         updatedAt: new Date().toISOString(),
       });
+      const isFull =
+        nextPaymentStatus === 'refunded' || syncResult.order.paymentStatus === 'refunded';
+      const ledgerRefundedSubunits = Math.max(
+        cumulativeSubunits,
+        Number(syncResult.order.refundedSubunits || 0),
+      );
       await upsertPaymentLedger(env, {
         orderId: typeof match.id === 'string' ? match.id : null,
         orderNumber: ref.orderNumber,
@@ -2040,7 +2045,7 @@ export async function reconcilePendingPayments(env: Env): Promise<{
         amountSubunits: expectedSubunits,
         currency: expectedCurrency,
         status: isFull ? 'fully_refunded' : 'partially_refunded',
-        refundedAmountSubunits: cumulativeSubunits,
+        refundedAmountSubunits: ledgerRefundedSubunits,
         refundStatus: isFull ? 'fully_refunded' : 'partially_refunded',
         rawMeta: { reconciledRefundId: ref.id, gatewayRefundId: resolvedGatewayRefundId },
       });

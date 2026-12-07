@@ -825,10 +825,12 @@ export function PaymentPage() {
             <div className="lg:col-span-7 bg-white border border-[#DED6C6] rounded-xl overflow-hidden">
               <div
                 className={`grid border-b border-[#DED6C6] ${
-                  availableTabs.length <= 2
-                    ? 'grid-cols-2'
+                  availableTabs.length === 1
+                    ? 'grid-cols-1'
+                    : availableTabs.length === 2
+                    ? 'grid-cols-1 sm:grid-cols-2'
                     : availableTabs.length === 3
-                    ? 'grid-cols-3'
+                    ? 'grid-cols-1 sm:grid-cols-3'
                     : 'grid-cols-2 sm:grid-cols-4'
                 }`}
               >
@@ -911,7 +913,7 @@ export function PaymentPage() {
                       </Link>
                       {!isIndia && (
                         <Link
-                          href="/contact?type=international"
+                          href="/contact?tab=international"
                           className="px-4 py-2.5 rounded-lg border border-[#173F32] text-[#173F32] text-xs font-semibold hover:bg-white"
                         >
                           Contact Export Desk
@@ -993,7 +995,14 @@ export function PaymentPage() {
                   <div className="p-5 rounded-xl bg-[#FAF4E8] border border-[#E5D4B3] space-y-3 text-xs text-[#4A5248]">
                     <p className="text-sm font-bold text-[#141914]">Direct Bank Transfer Not Configured</p>
                     <p>
-                      Direct NEFT / RTGS / SWIFT details have not been published yet. Return to checkout or contact MK Traders on {businessSettings.phoneNumber} for proforma invoice banking instructions.
+                      Direct NEFT / RTGS / SWIFT details have not been published yet. Return to checkout or contact MK Traders on{' '}
+                      <a
+                        href={`tel:${businessSettings.phoneNumber.replace(/[^+\d]/g, '')}`}
+                        className="font-semibold text-[#173F32] underline"
+                      >
+                        {businessSettings.phoneNumber}
+                      </a>{' '}
+                      for proforma invoice banking instructions.
                     </p>
                   </div>
                 ) : selectedMethod === 'paypal' ? (

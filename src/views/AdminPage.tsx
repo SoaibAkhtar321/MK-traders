@@ -1677,11 +1677,16 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                               type="button"
                               onClick={async () => {
                                 try {
+                                  if (!navigator.clipboard?.writeText) {
+                                    showToast('Clipboard access unavailable — copy the setup key manually.');
+                                    return;
+                                  }
                                   await navigator.clipboard.writeText(mfaEnrollment.secret);
                                   setMfaCopiedSecret(true);
+                                  showToast('Authenticator setup key copied.');
                                   setTimeout(() => setMfaCopiedSecret(false), 2000);
                                 } catch {
-                                  // ignore clipboard failure
+                                  showToast('Could not copy automatically — please copy the setup key manually.');
                                 }
                               }}
                               className="inline-flex items-center gap-1 px-2 py-1 rounded border border-[#173F32]/30 text-[11px] font-semibold text-[#173F32] hover:bg-[#E7F0EA] shrink-0 cursor-pointer"
@@ -1861,9 +1866,9 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                 <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#F0D89B]">
                   MK Traders Store Management
                 </p>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#173F32] border border-[#C4A46A]/45 text-[10.5px] font-bold text-[#F0D89B]">
-                  <ShieldCheck className="w-3 h-3" />
-                  <span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#173F32] border border-[#C4A46A]/45 text-[10.5px] font-bold text-[#F0D89B] max-w-full min-w-0">
+                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                  <span className="break-all">
                     {adminActor?.role === 'admin' ? 'Admin' : 'Super Admin'}
                     {adminActor?.email ? ` · ${adminActor.email}` : ''}
                   </span>

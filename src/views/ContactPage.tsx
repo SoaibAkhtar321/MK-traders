@@ -38,7 +38,7 @@ export function ContactPage() {
   const { accessToken } = useAuth();
   const searchParams = useSearchParams();
   const setSearchParams = useSearchParamUpdater();
-  const tabParam = searchParams?.get('tab');
+  const tabParam = searchParams?.get('tab') || searchParams?.get('type');
   const initialTab: EnquiryTab =
     tabParam === 'general' || tabParam === 'international' ? tabParam : 'wholesale';
 
@@ -255,7 +255,7 @@ export function ContactPage() {
                       : receipt.type === 'wholesale'
                       ? 'wholesale bulk enquiry'
                       : 'message'}{' '}
-                    has been captured successfully. Connect your production backend or CRM to receive live instant alerts at the MK Traders desk.
+                    has been received by the MK Traders trade desk. Quote reference alerts and follow-ups will be sent to your submitted email and phone number.
                   </p>
                   <div className="pt-4 flex flex-wrap justify-center gap-3">
                     <TactileButton
@@ -512,7 +512,7 @@ export function ContactPage() {
             </div>
           </div>
 
-          {/* Direct Contact Placeholders Sidebar */}
+          {/* Direct Contact Sidebar */}
           <aside className="lg:col-span-4 space-y-6">
             <div className="bg-[#102B24] text-[#F6F1E7] border border-[#C4A46A]/30 p-7 space-y-5">
               <div>
@@ -525,13 +525,21 @@ export function ContactPage() {
               <div className="space-y-4 text-sm">
                 <div className="flex items-start gap-3">
                   <Mail className="w-4 h-4 text-[#F0D89B] shrink-0 mt-1" />
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-xs text-[#EAF1EC]">Domestic Wholesale &amp; Sales</p>
-                    <p className="font-medium text-white">{businessSettings.salesEmail}</p>
+                    <a
+                      href={`mailto:${businessSettings.salesEmail}`}
+                      className="font-medium text-white hover:text-[#F0D89B] transition-colors break-all inline-block"
+                    >
+                      {businessSettings.salesEmail}
+                    </a>
                     <p className="text-xs text-[#EAF1EC] mt-2">International Export Desk</p>
-                    <p className="font-medium text-white">
+                    <a
+                      href={`mailto:${businessSettings.exportEmail}`}
+                      className="font-medium text-white hover:text-[#F0D89B] transition-colors break-all inline-block"
+                    >
                       {businessSettings.exportEmail}
-                    </p>
+                    </a>
                   </div>
                 </div>
 
@@ -553,9 +561,12 @@ export function ContactPage() {
                   <div className="space-y-2">
                     <div>
                       <p className="text-xs text-[#EAF1EC]">WhatsApp Business Desk</p>
-                      <p className="font-medium text-white">
+                      <a
+                        href={buildTelHref(businessSettings.whatsappNumber)}
+                        className="font-medium text-white hover:text-[#F0D89B] transition-colors"
+                      >
                         {businessSettings.whatsappNumber}
-                      </p>
+                      </a>
                     </div>
                     <a
                       href={buildWhatsAppChatUrl(businessSettings.whatsappNumber)}

@@ -174,9 +174,12 @@ export async function handleStorefrontRoutes(
     }
 
     if (isSupabaseConfigured(env)) {
-      const res = await supabaseAdminFetch(env, 'customer_wishlists', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' },
+      const res = await supabaseAdminFetch(
+        env,
+        'customer_wishlists?on_conflict=user_id,product_id',
+        {
+          method: 'POST',
+          headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' },
         body: JSON.stringify({
           user_id: guard.user.id,
           product_id: productId,
@@ -273,9 +276,12 @@ export async function handleStorefrontRoutes(
     if (rateLimited) return rateLimited;
 
     if (isSupabaseConfigured(env)) {
-      const res = await supabaseAdminFetch(env, 'back_in_stock_subscriptions', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      const res = await supabaseAdminFetch(
+        env,
+        'back_in_stock_subscriptions?on_conflict=product_id,email',
+        {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
         body: JSON.stringify({
           product_id: productId,
           variant_id: variantId,
@@ -419,9 +425,12 @@ export async function handleStorefrontRoutes(
     }
 
     if (isSupabaseConfigured(env)) {
-      const res = await supabaseAdminFetch(env, 'product_reviews', {
-        method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+      const res = await supabaseAdminFetch(
+        env,
+        'product_reviews?on_conflict=product_id,user_id',
+        {
+          method: 'POST',
+          headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
         body: JSON.stringify({
           product_id: productId,
           user_id: guard.user.id,

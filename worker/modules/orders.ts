@@ -1419,6 +1419,75 @@ export async function updateAuthoritativeOrder(
   return { ok: true };
 }
 
+function getRefundPaymentStatusRank(status: unknown): number {
+  const normalized = String(status || '').trim().toLowerCase();
+  if (normalized === 'refunded') return 3;
+  if (normalized === 'partially_refunded') return 2;
+  if (normalized === 'paid' || normalized === 'sandbox_paid') return 1;
+  return 0;
+}
+
+/**
+ * Sync non-column payload fields (refundedSubunits, returnRestockProcessed, returnCondition) after a
+ * refund RPC has already committed `payment_status` and `refunded_inr` in PostgreSQL.
+ * Reloading the authoritative row post-RPC prevents concurrent partial refunds from racing on a
+ * stale pre-RPC `paymentStatus` baseline and triggering a false 409 ORDER_STALE_WRITE.
+ */
+export async function syncOrderSnapshotAfterRefund(
+  env: Env,
+  orderNumber: string,
+  fallbackOrder: Record<string, unknown>,
+  params: {
+    paymentStatus: PaymentStatusValue;
+    refundedINR: number;
+    refundedSubunits: number;
+    updatedAt: string;
+    returnRestockProcessed?: boolean;
+    returnCondition?: 'restockable' | 'damaged';
+  },
+): Promise<{
+  res: AuthoritativeOrderUpdateResult;
+  order: Record<string, unknown>;
+}> {
+  let baseOrder = fallbackOrder;
+  if (isSupabaseConfigured(env)) {
+    const freshAfterRpc = await findOrderByNumber(env, orderNumber);
+    if (freshAfterRpc) {
+      baseOrder = freshAfterRpc;
+    }
+  }
+
+  const resolvedPaymentStatus =
+    getRefundPaymentStatusRank(baseOrder.paymentStatus) >=
+    getRefundPaymentStatusRank(params.paymentStatus)
+      ? (String(baseOrder.paymentStatus) as PaymentStatusValue)
+      : params.paymentStatus;
+
+  const nextRefundedINR = Math.max(
+    Number(baseOrder.refundedINR || 0),
+    Number(params.refundedINR || 0),
+  );
+  const nextRefundedSubunits = Math.max(
+    Number(baseOrder.refundedSubunits || 0),
+    Number(params.refundedSubunits || 0),
+  );
+
+  const syncedOrder: Record<string, unknown> = {
+    ...baseOrder,
+    paymentStatus: resolvedPaymentStatus,
+    refundedINR: nextRefundedINR,
+    refundedSubunits: nextRefundedSubunits,
+    updatedAt: params.updatedAt,
+    ...(params.returnRestockProcessed !== undefined
+      ? { returnRestockProcessed: params.returnRestockProcessed }
+      : {}),
+    ...(params.returnCondition !== undefined ? { returnCondition: params.returnCondition } : {}),
+  };
+
+  const res = await updateAuthoritativeOrder(env, syncedOrder);
+  return { res, order: syncedOrder };
+}
+
 export async function applyOrderStockDelta(
   env: Env,
   rawItems: unknown,
@@ -5063,47 +5132,10 @@ export async function handleOrderRoutes(
       );
     }
 
-    // Sync payload snapshot in orders table with processed totals
-    const isFullRefund = nextPaymentStatus === 'refunded';
-    const updatedOrder: Record<string, unknown> = {
-      ...existing,
-      paymentStatus: nextPaymentStatus,
-      refundedINR: cumulativeRefundedINR,
-      refundedSubunits: cumulativeRefundedSubunits,
-      updatedAt: finalizedAt,
-    };
-    const updatedRes = await updateAuthoritativeOrder(env, updatedOrder);
-    if (!updatedRes.ok) {
-      return jsonError(
-        updatedRes.error || 'Failed to update order refund status.',
-        updatedRes.stale ? 409 : 503,
-        updatedRes.code === ORDER_STALE_WRITE_CODE ? ORDER_STALE_WRITE_CODE : 'ORDER_UPDATE_FAILED',
-      );
-    }
-
-    // Update payment ledger with currency-consistent partial / full refund state
-    await upsertPaymentLedger(env, {
-      orderId: typeof existing.id === 'string' ? existing.id : null,
-      orderNumber,
-      provider,
-      gatewayOrderId,
-      gatewayPaymentId: gatewayPaymentId || null,
-      amountSubunits: orderTotalSubunits,
-      currency: orderCurrency,
-      status: isFullRefund ? 'fully_refunded' : 'partially_refunded',
-      refundedAmountSubunits: cumulativeRefundedSubunits,
-      refundStatus: isFullRefund ? 'fully_refunded' : 'partially_refunded',
-      rawMeta: {
-        lastRefundId: gatewayRefundId,
-        lastRefundAmountINR: requestedAmountINR,
-        lastRefundSubunits: refundSubunits,
-        refundCurrency: orderCurrency,
-        reason,
-      },
-    });
-
     // CRITICAL: NEVER blindly restock inventory inside /refund — route explicit approval through idempotent return inspection!
     let restocked = false;
+    let returnRestockProcessedUpdate: boolean | undefined;
+    let returnConditionUpdate: 'restockable' | 'damaged' | undefined;
     if (
       parsed.data.returnApproved === true &&
       validateOrderEligibleForReturn(existing).ok &&
@@ -5122,11 +5154,61 @@ export async function handleOrderRoutes(
       });
       if (returnRes.ok) {
         restocked = returnRes.restocked;
-        updatedOrder.returnRestockProcessed = returnRes.fullyProcessed;
-        updatedOrder.returnCondition = cond;
-        await updateAuthoritativeOrder(env, updatedOrder);
+        returnRestockProcessedUpdate = returnRes.fullyProcessed;
+        returnConditionUpdate = cond;
       }
     }
+
+    // Sync payload snapshot in orders table against fresh post-RPC DB state (single CAS write)
+    const isFullRefund = nextPaymentStatus === 'refunded';
+    const syncResult = await syncOrderSnapshotAfterRefund(env, orderNumber, existing, {
+      paymentStatus: nextPaymentStatus,
+      refundedINR: cumulativeRefundedINR,
+      refundedSubunits: cumulativeRefundedSubunits,
+      updatedAt: finalizedAt,
+      ...(returnRestockProcessedUpdate !== undefined
+        ? {
+            returnRestockProcessed: returnRestockProcessedUpdate,
+            returnCondition: returnConditionUpdate,
+          }
+        : {}),
+    });
+    if (!syncResult.res.ok) {
+      return jsonError(
+        syncResult.res.error || 'Failed to update order refund status.',
+        syncResult.res.stale ? 409 : 503,
+        syncResult.res.code === ORDER_STALE_WRITE_CODE
+          ? ORDER_STALE_WRITE_CODE
+          : 'ORDER_UPDATE_FAILED',
+      );
+    }
+    const updatedOrder = syncResult.order;
+    const ledgerIsFull = isFullRefund || updatedOrder.paymentStatus === 'refunded';
+    const ledgerRefundedSubunits = Math.max(
+      cumulativeRefundedSubunits,
+      Number(updatedOrder.refundedSubunits || 0),
+    );
+
+    // Update payment ledger with currency-consistent partial / full refund state
+    await upsertPaymentLedger(env, {
+      orderId: typeof existing.id === 'string' ? existing.id : null,
+      orderNumber,
+      provider,
+      gatewayOrderId,
+      gatewayPaymentId: gatewayPaymentId || null,
+      amountSubunits: orderTotalSubunits,
+      currency: orderCurrency,
+      status: ledgerIsFull ? 'fully_refunded' : 'partially_refunded',
+      refundedAmountSubunits: ledgerRefundedSubunits,
+      refundStatus: ledgerIsFull ? 'fully_refunded' : 'partially_refunded',
+      rawMeta: {
+        lastRefundId: gatewayRefundId,
+        lastRefundAmountINR: requestedAmountINR,
+        lastRefundSubunits: refundSubunits,
+        refundCurrency: orderCurrency,
+        reason,
+      },
+    });
 
     await recordOrderEvent(env, {
       orderNumber,
@@ -5373,6 +5455,25 @@ export async function handleOrderRoutes(
     if (typeof patch.paymentStatus === 'string') {
       if (!VALID_PAYMENT_STATUSES.has(patch.paymentStatus as PaymentStatusValue)) {
         return jsonError('Invalid payment status.', 400, 'INVALID_PAYMENT_STATUS');
+      }
+      const orderProvider = String(existing.paymentProvider || '').trim().toLowerCase();
+      const onlineGatewayProviders = new Set(['razorpay', 'stripe', 'paypal', 'cashfree']);
+      const protectedPaymentStates = new Set([
+        'paid',
+        'sandbox_paid',
+        'partially_refunded',
+        'refunded',
+      ]);
+      if (
+        patch.paymentStatus !== prevPayment &&
+        onlineGatewayProviders.has(orderProvider) &&
+        protectedPaymentStates.has(patch.paymentStatus)
+      ) {
+        return jsonError(
+          'Paid and refund states on online gateway orders cannot be manually overwritten via fulfillment. Use gateway payment verification, webhook reconciliation, or the Refunds workflow.',
+          409,
+          'MANUAL_PAYMENT_OVERRIDE_FORBIDDEN',
+        );
       }
       updated.paymentStatus = patch.paymentStatus;
     }

@@ -46,7 +46,7 @@ function formatStatusLabel(value?: string): string {
 export function OrderConfirmationPage() {
   const router = useRouter();
   const [handoffOrder, setHandoffOrder] = useState<DemoOrderRecord | null>(null);
-  const { lastOrder, businessSettings, updateOrderFulfillment } = useStore();
+  const { lastOrder, businessSettings, updateOrderFulfillment, showToast } = useStore();
   const { isAuthenticated, accessToken } = useAuth();
   const [copiedField, setCopiedField] = useState<'order' | 'token' | null>(null);
   const [proofFile, setProofFile] = useState<File | null>(null);
@@ -83,6 +83,12 @@ export function OrderConfirmationPage() {
   if (!order) {
     return (
       <section className="max-w-3xl mx-auto px-4 py-20 text-center">
+        <SeoHead
+          title="Order Confirmation | MK Traders"
+          description="Complete checkout or track an existing MK Traders order using your reference and private access code."
+          path="/order-confirmation"
+          noIndex
+        />
         <h1 className="font-serif text-3xl sm:text-4xl font-semibold text-[#252821] mb-3">
           No Recent Order Found
         </h1>
@@ -115,11 +121,16 @@ export function OrderConfirmationPage() {
 
   const handleCopy = async (field: 'order' | 'token', value: string) => {
     try {
+      if (!navigator.clipboard?.writeText) {
+        showToast('Clipboard access unavailable — please copy manually.');
+        return;
+      }
       await navigator.clipboard.writeText(value);
       setCopiedField(field);
+      showToast(field === 'order' ? 'Order reference copied.' : 'Private access code copied.');
       setTimeout(() => setCopiedField(null), 2200);
     } catch {
-      // Ignore clipboard failures
+      showToast('Could not copy automatically — please copy manually.');
     }
   };
 

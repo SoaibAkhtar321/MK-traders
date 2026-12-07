@@ -136,8 +136,20 @@ export function AdminEnquiriesTab({
                       {rec.payload.name}
                       {rec.payload.company ? ` · ${rec.payload.company}` : ''}
                     </p>
-                    <p className="text-xs text-[#2E352D]">
-                      {rec.payload.email} · {rec.payload.phone}
+                    <p className="text-xs text-[#2E352D] break-words">
+                      <a
+                        href={`mailto:${rec.payload.email}`}
+                        className="text-[#173F32] font-medium hover:underline break-all"
+                      >
+                        {rec.payload.email}
+                      </a>{' '}
+                      ·{' '}
+                      <a
+                        href={buildTelHref(rec.payload.phone)}
+                        className="text-[#173F32] font-medium hover:underline tabular-nums"
+                      >
+                        {rec.payload.phone}
+                      </a>
                       {rec.payload.country ? ` · ${rec.payload.country}` : ''}
                     </p>
                   </div>

@@ -758,9 +758,9 @@ export function CheckoutPage() {
                     </Link>
                   </div>
                 ) : (
-                  <div className="p-3.5 rounded-xl bg-[#EFF7F1] border border-[#C6E2CE] flex items-center gap-2 text-xs text-[#173F32]">
+                  <div className="p-3.5 rounded-xl bg-[#EFF7F1] border border-[#C6E2CE] flex items-center gap-2 text-xs text-[#173F32] min-w-0">
                     <UserCheck className="w-4 h-4 shrink-0" />
-                    <span>
+                    <span className="min-w-0 break-words">
                       Signed in as <strong>{profile?.fullName}</strong> ({profile?.email})
                     </span>
                   </div>
@@ -1509,7 +1509,13 @@ export function CheckoutPage() {
                           <p className="font-bold text-[#141914]">Checkout Payment Setup Pending</p>
                           <p>
                             Neither Cash on Delivery nor a live online payment gateway is available for this order total. Contact MK Traders directly on{' '}
-                            <strong>{businessSettings.phoneNumber}</strong> or via our wholesale desk to complete your order.
+                            <a
+                              href={`tel:${businessSettings.phoneNumber.replace(/[^+\d]/g, '')}`}
+                              className="font-bold text-[#173F32] underline"
+                            >
+                              {businessSettings.phoneNumber}
+                            </a>{' '}
+                            or via our wholesale desk to complete your order.
                           </p>
                         </div>
                       )}

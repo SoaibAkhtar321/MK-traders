@@ -47,7 +47,7 @@ export function AboutPage() {
               An Indian Trading House Focused on Quality Supply &amp; Long-Term Trade Trust.
             </h1>
             <p className="text-base text-[#F8F5EE] leading-relaxed">
-              MK Traders specializes in four high-demand Indian product lines—Premium Rice, Natural Honey, Indian Spices &amp; Masala, and Handcrafted Brass Utensils—structured to serve Indian wholesalers, retail stockists, bulk buyers, and international importers.
+              MK Traders supplies six core Indian product divisions—Rice &amp; Grains, Natural Honey, Spices &amp; Masala, Clothing, Copper &amp; Brass Utensils, and Gate Hardware &amp; Fittings—serving domestic retail customers, wholesalers, bulk buyers, and international importers.
             </p>
           </RevealBlock>
         </div>
@@ -59,13 +59,13 @@ export function AboutPage() {
           <RevealBlock className="lg:col-span-6 space-y-6">
             <p className="eyebrow-label text-[#6B4C1A]">Business Positioning</p>
             <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-[#252821] leading-tight">
-              Disciplined Product Selection Across Four Indian Divisions
+              Disciplined Sourcing Across Six Indian Supply Divisions
             </h2>
             <p className="text-sm sm:text-base text-[#262D25] leading-relaxed">
-              Reliable wholesale and export trading begins with clear specification alignment. By focusing exclusively on four established Indian categories, MK Traders prioritizes clean grading, protective barrier and export packaging, and straightforward buyer communication.
+              Reliable wholesale and export trading begins with clear specification alignment. Across our six established Indian product categories, MK Traders prioritizes consistent lot grading, moisture-safe and export-ready packaging, and straightforward buyer communication.
             </p>
             <p className="text-sm sm:text-base text-[#262D25] leading-relaxed">
-              [Editable Company Overview Placeholder: Insert verified details regarding MK Traders&apos; founding leadership, sourcing partners, warehouse hubs, and regional distribution network prior to production launch.]
+              Operating from our registered headquarters in Rampur, Uttar Pradesh, our team coordinates pan-India retail parcels, regional wholesale stock replenishment, and port-ready export consignments with GST-compliant documentation.
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-5 border-t border-[#DED6C6]">
@@ -171,33 +171,33 @@ export function AboutPage() {
             </div>
           </RevealBlock>
 
-          <RevealBlock delay={0.1} className="lg:col-span-7 bg-[#102B24] border border-[#C4A46A]/30">
-            <table className="w-full text-left border-collapse text-sm">
+          <RevealBlock delay={0.1} className="lg:col-span-7 bg-[#102B24] border border-[#C4A46A]/30 overflow-x-auto min-w-0">
+            <table className="w-full text-left border-collapse text-xs sm:text-sm">
               <tbody className="divide-y divide-[#F6F1E7]/12">
                 <tr>
-                  <th className="py-4 px-5 font-medium text-[#F0D89B] w-2/5">Legal Entity Name</th>
-                  <td className="py-4 px-5 text-[#F8F5EE]">{BUSINESS_CONFIG.legalNamePlaceholder}</td>
+                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] w-2/5 align-top">Legal Entity Name</th>
+                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] break-words">{BUSINESS_CONFIG.legalNamePlaceholder}</td>
                 </tr>
                 <tr>
-                  <th className="py-4 px-5 font-medium text-[#F0D89B]">Registered Office</th>
-                  <td className="py-4 px-5 text-[#F8F5EE]">{BUSINESS_CONFIG.addressPlaceholder}</td>
+                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">Registered Office</th>
+                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] break-words">{BUSINESS_CONFIG.addressPlaceholder}</td>
                 </tr>
                 <tr>
-                  <th className="py-4 px-5 font-medium text-[#F0D89B]">GSTIN</th>
-                  <td className="py-4 px-5 text-[#F8F5EE] font-mono">{BUSINESS_CONFIG.credentialsPlaceholders.gstin}</td>
+                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">GSTIN</th>
+                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] font-mono break-all">{BUSINESS_CONFIG.credentialsPlaceholders.gstin}</td>
                 </tr>
                 <tr>
-                  <th className="py-4 px-5 font-medium text-[#F0D89B]">Import Export Code (IEC)</th>
-                  <td className="py-4 px-5 text-[#F8F5EE] font-mono">{BUSINESS_CONFIG.credentialsPlaceholders.iec}</td>
+                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">Import Export Code (IEC)</th>
+                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] font-mono break-all">{BUSINESS_CONFIG.credentialsPlaceholders.iec}</td>
                 </tr>
                 <tr>
-                  <th className="py-4 px-5 font-medium text-[#F0D89B]">Udyam Registration (MSME)</th>
-                  <td className="py-4 px-5 text-[#F8F5EE] font-mono">{BUSINESS_CONFIG.credentialsPlaceholders.msme}</td>
+                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">Udyam Registration (MSME)</th>
+                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] font-mono break-all">{BUSINESS_CONFIG.credentialsPlaceholders.msme}</td>
                 </tr>
                 {!BUSINESS_CONFIG.credentialsPlaceholders.fssai.includes('[Insert') && (
                   <tr>
-                    <th className="py-4 px-5 font-medium text-[#F0D89B]">FSSAI Registration</th>
-                    <td className="py-4 px-5 text-[#F8F5EE] font-mono">{BUSINESS_CONFIG.credentialsPlaceholders.fssai}</td>
+                    <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">FSSAI Registration</th>
+                    <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] font-mono break-all">{BUSINESS_CONFIG.credentialsPlaceholders.fssai}</td>
                   </tr>
                 )}
               </tbody>

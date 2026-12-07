@@ -610,17 +610,17 @@ export function AccountPage() {
                           </span>
                           <span className="font-semibold text-[#141914]">{profile.fullName}</span>
                         </div>
-                        <div>
+                        <div className="min-w-0">
                           <span className="block text-[11px] uppercase tracking-[0.12em] text-[#6B4C1A] font-semibold">
                             Email Address
                           </span>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[#141914] inline-flex items-center gap-1">
-                              <Mail className="w-3.5 h-3.5 text-[#173F32]" />
-                              {profile.email}
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span className="text-[#141914] inline-flex items-center gap-1 min-w-0 break-all">
+                              <Mail className="w-3.5 h-3.5 text-[#173F32] shrink-0" />
+                              <span className="break-all">{profile.email}</span>
                             </span>
                             <span
-                              className={`text-[10.5px] font-bold px-2 py-0.5 rounded ${
+                              className={`text-[10.5px] font-bold px-2 py-0.5 rounded shrink-0 ${
                                 profile.emailVerified
                                   ? 'bg-[#EFF7F1] text-[#173F32] border border-[#C6E2CE]'
                                   : 'bg-[#FAF4E8] text-[#7A591C] border border-[#E6D4AA]'

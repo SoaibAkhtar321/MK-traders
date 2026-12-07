@@ -171,7 +171,7 @@ export const CATEGORIES: CategoryInfo[] = [
       'Extra-long aged Indian Basmati rice grains pouring from a stitched natural jute sack into a dark stoneware bowl',
     introHeading: 'Indian Rice for Households, Retailers & Bulk Buyers',
     introParagraph:
-      'Explore editable demo listings across Basmati and everyday non-Basmati rice varieties with clear per-pack pricing and automatic multi-unit volume discounts.',
+      'Explore curated listings across Basmati and everyday non-Basmati rice varieties with clear per-pack pricing and automatic multi-unit volume discounts.',
     sourcingFocus: [
       'Multiple grain grades including 1121 Basmati, Traditional Basmati, Sona Masoori, Kolam, and Parboiled varieties',
       'Flexible pack sizes spanning household sacks to 25 kg, 50 kg, and quintal wholesale units',

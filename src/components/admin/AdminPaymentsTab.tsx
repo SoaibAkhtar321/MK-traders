@@ -167,12 +167,19 @@ export function AdminPaymentsTab({
     showToast(`Preferred payment provider set to ${preferredProvider.toUpperCase()}.`);
   };
 
-  const handleCopy = (label: string, text: string) => {
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(text).catch(() => {});
+  const handleCopy = async (label: string, text: string) => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        showToast('Clipboard access unavailable — please copy manually.');
+        return;
+      }
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(label);
+      showToast('Copied URL to clipboard.');
+      setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      showToast('Could not copy automatically — please copy manually.');
     }
-    setCopiedKey(label);
-    setTimeout(() => setCopiedKey(null), 1800);
   };
 
   const handleRunReconcile = async () => {
@@ -1050,7 +1057,7 @@ export function AdminPaymentsTab({
                             [item.refundId]: e.target.value,
                           }))
                         }
-                        className="flex-1 min-w-[220px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] text-[#141914]"
+                        className="w-full sm:w-auto sm:flex-1 sm:min-w-[220px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] text-[#141914]"
                       />
                       <input
                         type="text"
@@ -1063,7 +1070,7 @@ export function AdminPaymentsTab({
                             [item.refundId]: e.target.value,
                           }))
                         }
-                        className="w-[240px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] font-mono text-[#141914]"
+                        className="w-full sm:w-[240px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] font-mono text-[#141914]"
                       />
                       <button
                         type="button"
@@ -1257,7 +1264,7 @@ export function AdminPaymentsTab({
                         onChange={(e) =>
                           setWebhookNotesByKey((prev) => ({ ...prev, [rowKey]: e.target.value }))
                         }
-                        className="flex-1 min-w-[220px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] text-[#141914]"
+                        className="w-full sm:w-auto sm:flex-1 sm:min-w-[220px] h-8 px-2.5 rounded-md bg-[#FAF8F4] border border-[#D4CBB9] text-[11.5px] text-[#141914]"
                       />
                       <button
                         type="button"

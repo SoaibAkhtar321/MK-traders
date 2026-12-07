@@ -322,7 +322,7 @@ async function upsertOutboxEntry(
       }
     }
 
-    const insertRes = await supabaseAdminFetch(env, 'email_outbox', {
+    const insertRes = await supabaseAdminFetch(env, 'email_outbox?on_conflict=event_key', {
       method: 'POST',
       headers: { Prefer: 'resolution=ignore-duplicates,return=representation' },
       body: JSON.stringify({

@@ -479,31 +479,33 @@ export function AdminAnalyticsTab({ adminToken, onJumpToInventory }: AdminAnalyt
               No product sales recorded in this date range.
             </div>
           ) : (
-            <table className="w-full text-left border-collapse text-xs">
-              <thead className="bg-[#FAF8F4] border-b border-[#EFEAE0] text-[#141914]">
-                <tr>
-                  <th className="py-2.5 px-4 font-bold">Product</th>
-                  <th className="py-2.5 px-3 font-bold text-center">Units</th>
-                  <th className="py-2.5 px-4 font-bold text-right">Revenue</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#EFEAE0]">
-                {data.topProducts.map((item, idx) => (
-                  <tr key={item.product_id || idx} className="hover:bg-[#FAF8F4]/60">
-                    <td className="py-2.5 px-4 font-semibold text-[#141914]">
-                      <span className="text-[#454D43] mr-2 tabular-nums">#{idx + 1}</span>
-                      {item.product_name}
-                    </td>
-                    <td className="py-2.5 px-3 text-center tabular-nums text-[#2E352D]">
-                      {item.units_sold}
-                    </td>
-                    <td className="py-2.5 px-4 text-right font-bold tabular-nums text-[#173F32]">
-                      {formatPrice(Number(item.revenue_inr) || 0)}
-                    </td>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-[#FAF8F4] border-b border-[#EFEAE0] text-[#141914]">
+                  <tr>
+                    <th className="py-2.5 px-4 font-bold">Product</th>
+                    <th className="py-2.5 px-3 font-bold text-center">Units</th>
+                    <th className="py-2.5 px-4 font-bold text-right">Revenue</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody className="divide-y divide-[#EFEAE0]">
+                  {data.topProducts.map((item, idx) => (
+                    <tr key={item.product_id || idx} className="hover:bg-[#FAF8F4]/60">
+                      <td className="py-2.5 px-4 font-semibold text-[#141914]">
+                        <span className="text-[#454D43] mr-2 tabular-nums">#{idx + 1}</span>
+                        {item.product_name}
+                      </td>
+                      <td className="py-2.5 px-3 text-center tabular-nums text-[#2E352D]">
+                        {item.units_sold}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-bold tabular-nums text-[#173F32]">
+                        {formatPrice(Number(item.revenue_inr) || 0)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
 
