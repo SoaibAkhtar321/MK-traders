@@ -2,7 +2,6 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { motion, useReducedMotion } from 'motion/react';
 import { Check, Heart, ShoppingCart, Zap } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
@@ -14,7 +13,6 @@ interface ProductCardProps {
 }
 
 export function ProductCard({ product }: ProductCardProps) {
-  const router = useRouter();
   const prefersReduced = useReducedMotion();
   const { addToCart, formatPrice, isProductLiked, toggleLikeProduct } = useStore();
   const [selectedVariantIdx, setSelectedVariantIdx] = useState(0);
@@ -54,11 +52,6 @@ export function ProductCard({ product }: ProductCardProps) {
     addToCart(product, activeVariant, activeVariant.minOrderQty, false);
     setAddedToCart(true);
     setTimeout(() => setAddedToCart(false), 1500);
-  };
-
-  const handleBuyNow = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.preventDefault();
-    router.push(buyNowDetailUrl);
   };
 
   const handleToggleLike = (e: React.MouseEvent<HTMLButtonElement>) => {
@@ -204,14 +197,14 @@ export function ProductCard({ product }: ProductCardProps) {
             </Link>
           ) : canBuyNow ? (
             <>
-              <button
-                type="button"
-                onClick={handleBuyNow}
-                className="flex-1 min-w-0 h-8.5 px-1.5 rounded-md bg-[#173F32] text-white active:bg-[#102B24] text-[11px] font-semibold transition-colors inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+              <Link
+                href={buyNowDetailUrl}
+                scroll={true}
+                className="flex-1 min-w-0 h-8.5 px-1.5 rounded-md bg-[#173F32] text-white active:bg-[#102B24] text-[11px] font-semibold transition-colors inline-flex items-center justify-center gap-1 whitespace-nowrap"
               >
                 <Zap className="w-3 h-3 text-[#F0D89B] shrink-0 hidden min-[350px]:inline-block" />
                 <span className="truncate">Buy Now</span>
-              </button>
+              </Link>
               <button
                 type="button"
                 onClick={handleAddToCart}
@@ -283,14 +276,14 @@ export function ProductCard({ product }: ProductCardProps) {
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={handleBuyNow}
-                className="h-9 px-2 rounded-lg bg-[#173F32] text-white hover:bg-[#102B24] text-[11.5px] font-semibold transition-colors inline-flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer"
+              <Link
+                href={buyNowDetailUrl}
+                scroll={true}
+                className="h-9 px-2 rounded-lg bg-[#173F32] text-white hover:bg-[#102B24] text-[11.5px] font-semibold transition-colors inline-flex items-center justify-center gap-1 whitespace-nowrap"
               >
                 <Zap className="w-3.5 h-3.5 text-[#F0D89B] shrink-0" />
                 <span>Buy Now</span>
-              </button>
+              </Link>
             </>
           ) : (
             <>

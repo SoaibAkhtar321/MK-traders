@@ -1,6 +1,6 @@
 'use client';
 
-import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
@@ -39,6 +39,8 @@ import { EASE_EDITORIAL } from './MotionPrimitives';
 import { PolicyConsentGate } from './PolicyConsentGate';
 import { QuickQuoteModal } from './QuickQuoteModal';
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
 export function Layout({ children }: { children: React.ReactNode }) {
   const {
     products,
@@ -73,6 +75,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const [pincodeError, setPincodeError] = useState('');
 
   const pincodeRef = useRef<HTMLDivElement>(null);
+  const isPopStateNavRef = useRef(false);
+  const prevPathnameRef = useRef<string | null>(null);
   const pathname = usePathname() || '/';
   const prefersReduced = useReducedMotion();
 
@@ -84,6 +88,32 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const handleCloseMobileSearch = useCallback(() => {
     setMobileSearchOpen(false);
   }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      isPopStateNavRef.current = true;
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    const previousPath = prevPathnameRef.current;
+    prevPathnameRef.current = pathname;
+
+    if (previousPath === null || previousPath === pathname) return;
+
+    if (isPopStateNavRef.current) {
+      isPopStateNavRef.current = false;
+      return;
+    }
+
+    if (typeof window !== 'undefined' && !window.location.hash) {
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
+  }, [pathname]);
 
   useEffect(() => {
     setActiveHoverCat(null);
@@ -479,7 +509,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 min-w-0">{children}</main>
+      <main className="flex-1 min-w-0 min-h-[75vh]">{children}</main>
 
       {/* ====================================================================
           COMPREHENSIVE MARKETPLACE FOOTER (Extra bottom padding clears fixed mobile nav)

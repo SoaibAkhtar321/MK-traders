@@ -76,7 +76,6 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
   const searchParams = useSearchParams();
   const setSearchParams = useSearchParamUpdater();
   const router = useRouter();
-  const buySectionRef = useRef<HTMLDivElement | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const {
@@ -180,15 +179,6 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
       active = false;
     };
   }, [product?.id]);
-
-  useEffect(() => {
-    if (isBuyFocus && buySectionRef.current && window.innerWidth < 1024) {
-      const timer = setTimeout(() => {
-        buySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 220);
-      return () => clearTimeout(timer);
-    }
-  }, [isBuyFocus, product?.id]);
 
   useEffect(() => {
     setPinInput(deliveryPincode);
@@ -843,7 +833,6 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
 
               {/* Card 2: Product Options, Quantity & Direct Buy / Cart Controls */}
               <div
-                ref={buySectionRef}
                 className={`bg-white rounded-2xl border p-5 sm:p-6 space-y-5 transition-colors ${
                   isBuyFocus ? 'border-[#C4A46A] ring-2 ring-[#C4A46A]/25' : 'border-[#E6E0D4]'
                 }`}

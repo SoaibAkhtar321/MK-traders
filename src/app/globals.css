@@ -32,7 +32,6 @@
     font-family: var(--font-sans);
     background-color: var(--color-ivory);
     color: var(--color-charcoal);
-    scroll-behavior: smooth;
     overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
@@ -222,9 +221,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
   .mk-marquee-track {
     animation: none !important;
     transform: none !important;

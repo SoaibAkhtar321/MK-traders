@@ -76,7 +76,11 @@ export default async function Page({
   return (
     <>
       <JsonLd data={jsonLdItems} />
-      <Suspense fallback={null}>
+      <Suspense
+        fallback={
+          <div className="min-h-[85vh] bg-[#F8F6F1]" aria-busy="true" aria-label="Loading product" />
+        }
+      >
         <ProductDetailPage slug={product.slug} />
       </Suspense>
     </>
