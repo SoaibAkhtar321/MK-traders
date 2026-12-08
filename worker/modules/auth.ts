@@ -424,7 +424,7 @@ export async function handleAuthRoutes(
     const supaCfg = getSupabaseAuthConfig(env);
     if (!supaCfg) {
       return jsonError(
-        'Administrator authentication requires Supabase to be configured.',
+        'Administrator sign-in is currently unavailable. Please try again later.',
         503,
         'AUTH_CONFIG_PENDING',
       );
@@ -502,7 +502,7 @@ export async function handleAuthRoutes(
           return buildRateLimitedResponse(retryAfter, isLocked);
         }
         return jsonError(
-          'Your account does not have administrator access. Contact a super administrator.',
+          'You need an authorized administrator account to access this area.',
           403,
           'ADMIN_ACCESS_REQUIRED',
         );

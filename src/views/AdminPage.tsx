@@ -503,7 +503,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       })
       .catch(() => {
         if (!active) return;
-        setAuthError('Could not connect to the admin backend server.');
+        setAuthError('Unable to reach the admin sign-in service right now. Please try again in a moment.');
       })
       .finally(() => {
         if (active) setAuthStatusLoading(false);
@@ -1492,18 +1492,18 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
             <div className="bg-[#7A1E1E] text-white px-6 py-6 border-b border-red-300/30">
               <div className="inline-flex items-center gap-2 text-red-100 text-xs font-bold uppercase tracking-wider mb-1.5">
                 <Shield className="w-4 h-4" />
-                <span>Access Denied · 403 Forbidden</span>
+                <span>Access Restricted</span>
               </div>
               <h1 className="font-serif text-2xl font-semibold text-white">
                 Administrator Access Required
               </h1>
               <p className="text-xs text-red-100/95 mt-1 leading-relaxed">
-                Signed in as <strong className="text-white">{unauthorizedCustomerEmail}</strong> (Customer role). Customer accounts do not grant access to store administration.
+                You are currently signed in as <strong className="text-white">{unauthorizedCustomerEmail}</strong>. You need an authorized administrator account to view this page.
               </p>
             </div>
             <div className="p-6 space-y-4">
               <p className="text-xs text-[#2E352D] leading-relaxed">
-                Admin privileges are verified exclusively by the backend server from the database role table (<code className="font-mono text-[11px]">public.user_roles</code>) and cannot be enabled from customer registration.
+                This area is reserved for authorized MK Traders store administrators. If you manage this store, sign out and sign in with your administrator account.
               </p>
               <div className="flex flex-col gap-2.5">
                 <Link
@@ -1531,7 +1531,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                 </Link>
                 <span className="text-[#4A5248] inline-flex items-center gap-1">
                   <ShieldCheck className="w-3.5 h-3.5 text-[#173F32]" />
-                  <span>Supabase RBAC</span>
+                  <span>Protected Area</span>
                 </span>
               </div>
             </div>
@@ -1555,21 +1555,21 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
           <div className="bg-[#102B24] text-white px-6 py-6 border-b border-[#C4A46A]/35">
             <div className="inline-flex items-center gap-2 text-[#F0D89B] text-xs font-bold uppercase tracking-wider mb-1.5">
               <Lock className="w-4 h-4" />
-              <span>MK Traders Admin Control Center</span>
+              <span>MK Traders Store Admin</span>
             </div>
             <h1 className="font-serif text-2xl font-semibold text-white">
               {authStatusLoading || verifyingSupabaseAdmin
-                ? 'Verifying Admin Session...'
+                ? 'Checking Admin Access...'
                 : mfaChallengeActive
                 ? 'Two-Factor Verification'
                 : 'Administrator Sign In'}
             </h1>
             <p className="text-xs text-[#E8F0EA] mt-1 leading-relaxed">
               {authStatusLoading || verifyingSupabaseAdmin
-                ? 'Checking role authorization with the backend security service.'
+                ? 'Please wait while we verify your administrator account.'
                 : mfaChallengeActive
-                ? 'Enter the 6-digit TOTP code from your authenticator app to elevate this administrator session to AAL2.'
-                : 'Sign in with a verified Supabase account assigned admin or super_admin in public.user_roles.'}
+                ? 'Enter the 6-digit code from your authenticator app to continue.'
+                : 'You need an authorized administrator account to access the store management panel.'}
             </p>
           </div>
 
@@ -1580,13 +1580,10 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                 className="p-3.5 rounded-lg bg-[#FBF5E8] border border-[#E5D2A8] text-xs text-[#594318] leading-relaxed"
               >
                 <strong className="font-semibold block mb-0.5">
-                  Supabase Auth Required for Admin Access
+                  Admin Sign-In Temporarily Unavailable
                 </strong>
-                Configure <code className="font-mono text-[11px]">SUPABASE_URL</code>,{' '}
-                <code className="font-mono text-[11px]">SUPABASE_ANON_KEY</code>,{' '}
-                <code className="font-mono text-[11px]">SUPABASE_SERVICE_ROLE_KEY</code>, and assign
-                your first administrator via{' '}
-                <code className="font-mono text-[11px]">bootstrap_first_super_admin(email)</code>.
+                Administrator access is currently being set up for this store. Only authorized store
+                administrators can sign in once setup is complete.
               </div>
             )}
 
@@ -1636,9 +1633,8 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                 {mfaFactors.length === 0 && !mfaEnrollment ? (
                   <div className="space-y-3">
                     <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 leading-relaxed">
-                      Production admin access requires two-factor authentication (AAL2). Set up an
-                      authenticator app (Google Authenticator, 1Password, or Authy) below to
-                      activate your administrator session.
+                      Admin access requires two-factor verification. Set up an authenticator app
+                      (such as Google Authenticator, 1Password, or Authy) below to continue.
                     </div>
                     <button
                       type="button"
@@ -1794,7 +1790,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                   disabled={authSubmitting || verifyingSupabaseAdmin || !canUseSupabaseAdminLogin}
                   className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-60"
                 >
-                  {authSubmitting ? 'Verifying Role...' : 'Sign In as Administrator'}
+                  {authSubmitting ? 'Signing In...' : 'Sign In as Administrator'}
                 </button>
               </form>
             )}
@@ -1805,7 +1801,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
               </Link>
               <span className="text-[#2E352D] inline-flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5 text-[#173F32]" />
-                <span>{mfaEnforced ? 'RBAC + MFA (AAL2)' : 'Server RBAC Verified'}</span>
+                <span>{mfaEnforced ? 'Two-Factor Protected' : 'Authorized Staff Only'}</span>
               </span>
             </div>
           </div>

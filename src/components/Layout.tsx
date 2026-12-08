@@ -674,9 +674,25 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="pt-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-[#EAF1EC]">
-            <p>
-              © {new Date().getFullYear()} {businessSettings.brandName}. All rights reserved.
-            </p>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <p>
+                © {new Date().getFullYear()} {businessSettings.brandName}. All rights reserved.
+              </p>
+              <span aria-hidden="true" className="hidden sm:inline text-[#F6F1E7]/35">
+                ·
+              </span>
+              <p className="text-[#DCE6DF]">
+                Powered by{' '}
+                <a
+                  href="https://spesio-technologies.vercel.app/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#F0D89B] hover:text-white underline-offset-4 hover:underline transition-colors"
+                >
+                  Spesio Technologies
+                </a>
+              </p>
+            </div>
             <div className="flex flex-wrap items-center gap-5">
               <Link href="/cart" className="hover:text-white transition-colors">
                 Cart ({cartCount})
