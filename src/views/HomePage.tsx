@@ -119,34 +119,88 @@ export function HomePage() {
         <HomepageFilterableCatalog />
       </div>
 
-      {/* Brand Information & Trust Details (Visible on Mobile, Tablet & Desktop) */}
+      {/* About MK Traders Showcase (Uploaded Storefront & Shop Photography — Visible on Mobile, Tablet & Desktop) */}
       <section
         aria-label="About MK Traders Marketplace"
-        className="bg-white border-t border-[#E6DFD2] py-6 sm:py-8"
+        className="bg-white border-t border-[#E6DFD2] py-10 sm:py-14"
       >
-        <div className="mk-container space-y-5">
-          <div className="flex flex-col md:flex-row md:items-end justify-between gap-3">
-            <div className="max-w-3xl space-y-1">
-              <p className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#6B4C1A]">
-                MK Traders Marketplace
-              </p>
-              <h2 className="mk-section-title font-bold text-[#141914]">
-                Curated Multi-Category Retail &amp; Bulk Supply
-              </h2>
-              <p className="text-xs sm:text-[13px] text-[#2E352D] leading-relaxed">
-                Shop Rice &amp; Grains, Natural Honey, Spices &amp; Masala, Clothing, Copper &amp; Brass Utensils, and Gate Hardware &amp; Fittings in one store — with clear retail pack rates, automatic multi-unit tiers, and dedicated trade enquiry support.
-              </p>
+        <div className="mk-container space-y-8">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-center">
+            {/* Uploaded Storefront Image — Dominant Visual */}
+            <div className="lg:col-span-7">
+              <figure className="rounded-2xl overflow-hidden border border-[#DED6C6] bg-[#102B24] shadow-sm">
+                <img
+                  src="/assets/aistudio/MK_Traders_Storefront_Under_Blue_Skies_f1e58abb.png"
+                  alt="MK Traders storefront showing the official MK emblem signage and six core product categories"
+                  className="w-full h-auto block object-cover"
+                />
+                <figcaption className="px-4 py-2.5 text-[11.5px] text-[#EAF1EC] bg-[#102B24] flex flex-wrap items-center justify-between gap-2">
+                  <span>MK Traders Storefront · Village Lalpur Kalan, Rampur (U.P.)</span>
+                  <span className="text-[#F0D89B] font-medium">Retail · Wholesale · Export</span>
+                </figcaption>
+              </figure>
             </div>
-            <Link
-              href="/about"
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-[#F8F6F1] border border-[#DED7C8] hover:border-[#173F32] text-xs font-semibold text-[#173F32] transition-colors whitespace-nowrap shrink-0 self-start md:self-auto"
-            >
-              <span>About MK Traders</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </Link>
+
+            {/* Authentic Story + Uploaded Shop Preview + Direct Links to /about and /faq */}
+            <div className="lg:col-span-5 space-y-5">
+              <div className="space-y-2">
+                <p className="text-[11px] font-bold uppercase tracking-[0.14em] text-[#6B4C1A]">
+                  About MK Traders
+                </p>
+                <h2 className="font-serif text-2xl sm:text-3xl font-bold text-[#141914] leading-tight text-balance">
+                  A Real Indian Trading Shop for Retail Families &amp; Bulk Buyers
+                </h2>
+                <p className="text-xs sm:text-sm text-[#2E352D] leading-relaxed">
+                  Based in Rampur, Uttar Pradesh, MK Traders supplies Rice &amp; Grains, Natural
+                  Honey, Spices &amp; Masala, Clothing, Copper &amp; Brass Utensils, and Gate
+                  Hardware &amp; Fittings — backed by personal shop-floor accountability, transparent
+                  pack pricing, and registered GSTIN, IEC, and Udyam credentials.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-3.5 p-3 rounded-xl bg-[#F8F6F1] border border-[#E6DFD2]">
+                <img
+                  src="/assets/aistudio/shop_brassware_separate__1__e0809f6e.jpg"
+                  alt="Inside the MK Traders shop with brass and copper utensils stocked on shelves"
+                  className="w-20 h-20 sm:w-24 sm:h-24 rounded-lg object-cover shrink-0 border border-[#DED6C6]"
+                />
+                <div className="min-w-0 space-y-1">
+                  <p className="text-xs font-bold text-[#141914]">
+                    Inside Our Physical Trading Store
+                  </p>
+                  <p className="text-[11.5px] text-[#2E352D] leading-relaxed">
+                    See our shop photographs, business story, verified registrations, and direct
+                    trade desk on our About Us page.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <Link
+                  href="/about"
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                >
+                  <span>About MK Traders</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+                <Link
+                  href="/faq"
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#F8F6F1] border border-[#DED7C8] hover:border-[#173F32] text-xs font-semibold text-[#173F32] transition-colors whitespace-nowrap"
+                >
+                  <span>Read FAQs</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+                <Link
+                  href="/contact"
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-white border border-[#DED7C8] hover:border-[#173F32] text-xs font-semibold text-[#262D25] hover:text-[#173F32] transition-colors whitespace-nowrap"
+                >
+                  <span>Contact Us</span>
+                </Link>
+              </div>
+            </div>
           </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4 pt-2 border-t border-[#EFEAE0]">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-4 pt-6 border-t border-[#EFEAE0]">
             {[
               {
                 icon: ShieldCheck,

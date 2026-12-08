@@ -235,15 +235,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
             aria-label="Marketplace Categories"
             className="border-t border-[#EFEAE0] bg-white"
           >
-            <div className="mk-container h-11 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-1 lg:gap-5 text-[13px] font-medium">
+            <div className="mk-container h-11 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 lg:gap-4 xl:gap-5 text-[12px] lg:text-[13px] font-medium">
                 {activeCategories.map((cat) => {
                   const isCatActive = pathname === `/category/${cat.slug}`;
                   const isHovered = activeHoverCat === cat.slug;
                   return (
                     <div
                       key={cat.slug}
-                      className="relative h-11 flex items-center"
+                      className="relative h-11 flex items-center shrink-0"
                       onMouseEnter={() => setActiveHoverCat(cat.slug)}
                       onMouseLeave={() => setActiveHoverCat(null)}
                     >
@@ -307,20 +307,30 @@ export function Layout({ children }: { children: React.ReactNode }) {
               </div>
 
               {/* Right Quick Links + Pincode */}
-              <div className="hidden lg:flex items-center gap-4 text-xs shrink-0">
+              <div className="flex items-center gap-3.5 lg:gap-4 text-xs shrink-0 pl-2 border-l border-[#EFEAE0]">
                 <Link
                   href="/about"
                   className={`font-semibold whitespace-nowrap transition-colors ${
                     pathname === '/about'
-                      ? 'text-[#173F32]'
+                      ? 'text-[#173F32] underline underline-offset-4'
                       : 'text-[#262D25] hover:text-[#173F32]'
                   }`}
                 >
                   About Us
                 </Link>
                 <Link
-                  href="/shop"
+                  href="/faq"
                   className={`font-semibold whitespace-nowrap transition-colors ${
+                    pathname === '/faq'
+                      ? 'text-[#173F32] underline underline-offset-4'
+                      : 'text-[#262D25] hover:text-[#173F32]'
+                  }`}
+                >
+                  FAQs
+                </Link>
+                <Link
+                  href="/shop"
+                  className={`hidden xl:inline font-semibold whitespace-nowrap transition-colors ${
                     pathname === '/shop'
                       ? 'text-[#173F32]'
                       : 'text-[#262D25] hover:text-[#173F32]'
@@ -330,7 +340,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </Link>
 
                 {/* Delivery Pincode Popover */}
-                <div ref={pincodeRef} className="relative">
+                <div ref={pincodeRef} className="relative hidden xl:block">
                   <button
                     type="button"
                     onClick={() => setPincodeOpen((prev) => !prev)}

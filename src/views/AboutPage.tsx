@@ -26,7 +26,7 @@ const STOREFRONT_HERO_IMAGE =
 const SHOP_INTERIOR_AUTHENTIC_IMAGE =
   '/assets/aistudio/shop_brassware_separate__1__e0809f6e.jpg';
 const SHOP_PEOPLE_TRUST_IMAGE =
-  '/assets/aistudio/Brassware_Shop_Keepers_on_a_Colorful_Rug_5c142bda.png';
+  '/assets/aistudio/file_000000005a70821186d75ce9120b30ab_c1dff3cc.png';
 
 const CORE_VALUES = [
   {
@@ -284,12 +284,12 @@ export function AboutPage() {
               <figure className="rounded-2xl overflow-hidden bg-[#FAF8F4] border border-[#E5DEC9] shadow-sm">
                 <img
                   src={SHOP_PEOPLE_TRUST_IMAGE}
-                  alt="MK Traders shopkeepers seated together inside the utensil store surrounded by traditional brassware, copper vessels, and cookware shelves"
+                  alt="MK Traders proprietor seated inside the trading shop in front of shelves stocked with rice, grains, pulses, flour sacks, and a digital weighing scale"
                   className="w-full h-auto block"
                 />
                 <figcaption className="px-4 py-3 text-xs text-[#4A554E] bg-[#FAF8F4] border-t border-[#EFEAE0]">
-                  At our shop floor — personal service, traditional hospitality, and curated
-                  utensil shelves serving local and outstation buyers.
+                  At our grain and trading counter — personal oversight, honest weighing, and
+                  direct accountability for every retail and wholesale order.
                 </figcaption>
               </figure>
             </div>
