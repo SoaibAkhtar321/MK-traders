@@ -225,6 +225,7 @@ describe('security, auth, catalog, and payment verification hardening', () => {
           currency: 'INR',
           shippingMethod: 'domestic_standard',
           paymentMethod: 'upi',
+          acceptedTerms: true,
         }),
       }),
       env,
@@ -252,6 +253,7 @@ describe('security, auth, catalog, and payment verification hardening', () => {
       currency: 'INR',
       shippingMethod: 'domestic_standard',
       paymentMethod: 'upi',
+      acceptedTerms: true,
     };
 
     const firstRes = await handlePaymentRoutes(
@@ -378,6 +380,7 @@ describe('security, auth, catalog, and payment verification hardening', () => {
           currency: 'INR',
           shippingMethod: 'domestic_standard',
           paymentMethod: 'upi',
+          acceptedTerms: true,
         }),
       }),
       env,
@@ -539,6 +542,7 @@ describe('security, auth, catalog, and payment verification hardening', () => {
           currency: 'INR',
           shippingMethod: 'domestic_standard',
           paymentMethod: 'upi',
+          acceptedTerms: true,
         }),
       }),
       env,

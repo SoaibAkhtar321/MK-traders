@@ -1089,6 +1089,13 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                           {restockSubmitting ? 'Saving...' : 'Notify Me'}
                         </button>
                       </form>
+                      <p className="text-[11px] text-[#4A5248] leading-relaxed">
+                        Your contact details will only be used to notify you when this product is restocked, in accordance with our{' '}
+                        <Link href="/privacy-policy" className="text-[#173F32] font-semibold underline underline-offset-2">
+                          Privacy Policy
+                        </Link>
+                        .
+                      </p>
                       {restockMessage && (
                         <p
                           className={`text-xs font-medium ${

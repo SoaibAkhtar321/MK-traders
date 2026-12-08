@@ -272,6 +272,9 @@ export interface CheckoutDraft {
   selectedPaymentMethod?: PaymentMethodId;
   orderNotes: string;
   isGuestOrder?: boolean;
+  acceptedTerms?: boolean;
+  marketingConsent?: boolean;
+  policyVersion?: string;
 }
 
 export type FulfillmentStatus =

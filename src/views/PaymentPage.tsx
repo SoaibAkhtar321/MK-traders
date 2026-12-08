@@ -30,6 +30,7 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeOrderConfirmationHandoff } from '../lib/handoff';
 import { formatCurrencyMinorUnits } from '../config/currency';
+import { LEGAL_POLICY_VERSION } from '../config/legal';
 import {
   DEFAULT_PAYMENT_CONFIG,
   createPaymentOrder,
@@ -505,6 +506,13 @@ export function PaymentPage() {
       paymentIdempotencyKeyRef.current = generatePaymentIdempotencyKey();
     }
 
+    if (!checkoutDraft?.acceptedTerms) {
+      setErrorBanner(
+        'Please return to Checkout and accept the Terms and Conditions and Privacy Policy before paying.',
+      );
+      return;
+    }
+
     const createRes = await createPaymentOrder(
       {
         items: activeItems,
@@ -523,6 +531,9 @@ export function PaymentPage() {
         isGuestOrder: !isAuthenticated,
         userId: profile?.id || null,
         turnstileToken: !isAuthenticated ? turnstileToken : undefined,
+        acceptedTerms: true,
+        marketingConsent: Boolean(checkoutDraft.marketingConsent),
+        policyVersion: checkoutDraft.policyVersion || LEGAL_POLICY_VERSION,
       },
       accessToken,
       paymentIdempotencyKeyRef.current,
@@ -1040,6 +1051,17 @@ export function PaymentPage() {
                         onToken={setTurnstileToken}
                       />
                     )}
+                    <p className="text-[11px] text-[#4A5248] leading-relaxed">
+                      By completing payment, you confirm your acceptance of MK Traders&apos;{' '}
+                      <Link href="/terms" className="text-[#173F32] font-semibold underline underline-offset-2">
+                        Terms &amp; Conditions
+                      </Link>{' '}
+                      and{' '}
+                      <Link href="/privacy-policy" className="text-[#173F32] font-semibold underline underline-offset-2">
+                        Privacy Policy
+                      </Link>
+                      . Payment credentials are handled exclusively by the active payment gateway — MK Traders never stores card numbers or UPI PINs.
+                    </p>
                     <TactileButton
                       type="button"
                       disabled={isProcessing}

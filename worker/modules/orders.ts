@@ -11,6 +11,7 @@ import {
   validatePostalCodeForCountry,
   type SupportedCurrencyCode,
 } from '../../src/config/currency';
+import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
 import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
 import type { Product, ProductVariant } from '../../src/types/store';
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
@@ -43,6 +44,7 @@ import {
   loadPersistedGatewayPrefs,
   quarantineWebhookProcessing,
   recordAuditLog,
+  recordCustomerConsent,
   recordOrderEvent,
   recordStockMovement,
   runtimeState,
@@ -2617,7 +2619,21 @@ export async function handleOrderRoutes(
       if (!turnstile.ok) return turnstile.response;
     }
 
-    // 2a. Server-side validation of customer & delivery address
+    // 2a. Server-side validation of legal terms acceptance & customer delivery address
+    const acceptedTerms = body.acceptedTerms === true;
+    const marketingConsent = body.marketingConsent === true;
+    const orderPolicyVersion =
+      typeof body.policyVersion === 'string' && body.policyVersion.trim()
+        ? body.policyVersion.trim().slice(0, 40)
+        : LEGAL_POLICY_VERSION;
+    if (!acceptedTerms) {
+      return jsonError(
+        'Please agree to the Terms and Conditions and Privacy Policy before placing your order.',
+        400,
+        'ORDER_TERMS_REQUIRED',
+      );
+    }
+
     const customerValidation = validateCustomerAddress(body.customer);
     if (!customerValidation.ok) {
       return jsonResponse(
@@ -2905,6 +2921,32 @@ export async function handleOrderRoutes(
     }
 
     const createdOrderNum = persisted.orderNumber || orderNumber;
+    await recordCustomerConsent(env, {
+      userId: verifiedUserId,
+      email: customer.email || null,
+      referenceId: createdOrderNum,
+      category: 'order_terms_acknowledgement',
+      status: 'granted',
+      policyVersion: orderPolicyVersion,
+      source: 'checkout',
+      metadata: {
+        paymentMethod: requestedMethod,
+        isGuestOrder: !verifiedUserId,
+      },
+    });
+    if (marketingConsent) {
+      await recordCustomerConsent(env, {
+        userId: verifiedUserId,
+        email: customer.email || null,
+        referenceId: createdOrderNum,
+        category: 'marketing_communications',
+        status: 'granted',
+        policyVersion: orderPolicyVersion,
+        source: 'checkout',
+        metadata: { isGuestOrder: !verifiedUserId },
+      });
+    }
+
     await dispatchCustomerOrderPush(env, {
       event: 'order_placed',
       userId: verifiedUserId,

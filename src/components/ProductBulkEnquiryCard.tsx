@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
 import {
   AlertCircle,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
   Send,
 } from 'lucide-react';
 import { buildTelHref, buildWhatsAppEnquiryUrl } from '../config/business';
+import { LEGAL_POLICY_VERSION } from '../config/legal';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { enquiryService, type TradeEnquiryReceipt } from '../services/storeServices';
@@ -43,6 +45,7 @@ export function ProductBulkEnquiryCard({
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<TradeEnquiryReceipt | null>(null);
+  const [marketingConsent, setMarketingConsent] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
@@ -135,6 +138,9 @@ export function ProductBulkEnquiryCard({
             packagingRequirement.trim() ? `, Packaging: ${packagingRequirement.trim()}` : ''
           }.`,
         turnstileToken,
+        marketingConsent,
+        policyVersion: LEGAL_POLICY_VERSION,
+        consentSource: 'product_enquiry',
       },
       accessToken,
     );
@@ -410,6 +416,33 @@ export function ProductBulkEnquiryCard({
               resetKey={turnstileResetKey}
               onToken={setTurnstileToken}
             />
+
+            <div className="space-y-2.5 pt-1">
+              <label className="flex items-start gap-2 text-[11px] text-[#3C463F] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={marketingConsent}
+                  onChange={(e) => setMarketingConsent(e.target.checked)}
+                  className="mt-0.5 rounded border-[#C4B89F] text-[#173F32] focus:ring-[#173F32]"
+                />
+                <span className="leading-relaxed">
+                  I would like to receive promotional updates and seasonal bulk offers from MK Traders.{' '}
+                  <span className="text-[#6B746D]">(Optional)</span>
+                </span>
+              </label>
+
+              <p className="text-[11px] text-[#4A5248] leading-relaxed">
+                By submitting this enquiry, you understand that we will use your details to respond
+                to your wholesale request in accordance with our{' '}
+                <Link
+                  href="/privacy-policy"
+                  className="text-[#173F32] font-semibold underline underline-offset-2"
+                >
+                  Privacy Policy
+                </Link>
+                .
+              </p>
+            </div>
 
             <button
               type="submit"

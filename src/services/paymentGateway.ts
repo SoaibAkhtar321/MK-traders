@@ -45,6 +45,9 @@ export interface CreatePaymentOrderPayload {
   isGuestOrder?: boolean;
   userId?: string | null;
   turnstileToken?: string | null;
+  acceptedTerms: boolean;
+  marketingConsent?: boolean;
+  policyVersion?: string;
 }
 
 export interface CreatePaymentOrderResponse {
@@ -154,6 +157,9 @@ export interface CreateGuestOrderPayload {
   isGuestOrder?: boolean;
   userId?: string | null;
   turnstileToken?: string | null;
+  acceptedTerms: boolean;
+  marketingConsent?: boolean;
+  policyVersion?: string;
 }
 
 export interface CreateGuestOrderResponse {
@@ -1696,7 +1702,7 @@ export async function removeCustomerWishlistItem(
 
 export async function subscribeBackInStock(
   productId: string,
-  payload: { email: string; phone?: string; variantId?: string },
+  payload: { email: string; phone?: string; variantId?: string; policyVersion?: string },
 ): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
   try {
     const res = await fetch(`/api/products/${encodeURIComponent(productId)}/notify-restock`, {

@@ -1,3 +1,4 @@
+import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
 import { assertProductionPersistence } from '../lib/env';
 import {
   buildPaginationMeta,
@@ -13,11 +14,12 @@ import { enforceRateLimit } from '../lib/rateLimit';
 import {
   isSupabaseConfigured,
   recordAuditLog,
+  recordCustomerConsent,
   runtimeState,
   supabaseAdminFetch,
 } from '../lib/state';
 import type { Env } from '../types';
-import { requireAdmin, requireCustomer } from './auth';
+import { requireAdmin, requireCustomer, verifySupabaseCustomerJwt } from './auth';
 
 interface LocalReviewRecord {
   id: string;
@@ -255,12 +257,17 @@ export async function handleStorefrontRoutes(
       email?: string;
       phone?: string;
       variantId?: string;
+      policyVersion?: string;
     }>(request, 8192);
     if (!parsed.ok) return parsed.response;
 
     const email = (parsed.data.email || '').trim().toLowerCase();
     const phone = (parsed.data.phone || '').trim().slice(0, 32);
     const variantId = (parsed.data.variantId || '').trim().slice(0, 120) || null;
+    const policyVersion =
+      typeof parsed.data.policyVersion === 'string' && parsed.data.policyVersion.trim()
+        ? parsed.data.policyVersion.trim().slice(0, 40)
+        : LEGAL_POLICY_VERSION;
 
     if (!isValidEmail(email)) {
       return jsonError('Please enter a valid email address.', 400, 'INVALID_EMAIL');
@@ -275,6 +282,8 @@ export async function handleStorefrontRoutes(
     });
     if (rateLimited) return rateLimited;
 
+    const verifiedCustomer = await verifySupabaseCustomerJwt(request, env);
+
     if (isSupabaseConfigured(env)) {
       const res = await supabaseAdminFetch(
         env,
@@ -282,21 +291,37 @@ export async function handleStorefrontRoutes(
         {
           method: 'POST',
           headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify({
-          product_id: productId,
-          variant_id: variantId,
-          email,
-          phone: phone || null,
-          status: 'pending',
-        }),
-      });
+          body: JSON.stringify({
+            product_id: productId,
+            variant_id: variantId,
+            email,
+            phone: phone || null,
+            status: 'pending',
+          }),
+        },
+      );
       if (!res || !res.ok) {
         return jsonError('Could not save restock alert.', 500, 'RESTOCK_SAVE_FAILED');
       }
-      return jsonResponse({
-        ok: true,
-        message: 'We will notify you by email as soon as this item is restocked.',
-      }, 201);
+
+      await recordCustomerConsent(env, {
+        userId: verifiedCustomer ? verifiedCustomer.id : null,
+        email,
+        referenceId: productId,
+        category: 'enquiry_privacy_notice',
+        status: 'granted',
+        policyVersion,
+        source: 'restock_alert',
+        metadata: { productId, variantId },
+      });
+
+      return jsonResponse(
+        {
+          ok: true,
+          message: 'We will notify you by email as soon as this item is restocked.',
+        },
+        201,
+      );
     }
 
     localRestockSubs.set(`${productId}:${email}`, {
@@ -306,10 +331,25 @@ export async function handleStorefrontRoutes(
       phone: phone || undefined,
       createdAt: new Date().toISOString(),
     });
-    return jsonResponse({
-      ok: true,
-      message: 'We will notify you by email as soon as this item is restocked.',
-    }, 201);
+
+    await recordCustomerConsent(env, {
+      userId: verifiedCustomer ? verifiedCustomer.id : null,
+      email,
+      referenceId: productId,
+      category: 'enquiry_privacy_notice',
+      status: 'granted',
+      policyVersion,
+      source: 'restock_alert',
+      metadata: { productId, variantId },
+    });
+
+    return jsonResponse(
+      {
+        ok: true,
+        message: 'We will notify you by email as soon as this item is restocked.',
+      },
+      201,
+    );
   }
 
   // =========================================================================

@@ -973,6 +973,7 @@ describe('Web Push notifications hardening & lifecycle tests', () => {
         body: JSON.stringify({
           paymentMethod: 'cod',
           shippingMethod: 'domestic_standard',
+          acceptedTerms: true,
           customer: {
             fullName: 'Guest Shopper',
             email: 'guest.buyer@example.com',

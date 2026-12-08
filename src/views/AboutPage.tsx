@@ -1,208 +1,489 @@
 'use client';
 
+import React from 'react';
 import Link from 'next/link';
-import { ArrowRight } from 'lucide-react';
 import {
-  RevealBlock,
-  RevealImageMask,
-  StaggerContainer,
-  StaggerItem,
-  TactileButton,
-} from '../components/MotionPrimitives';
-import { ResilientImage } from '../components/ResilientImage';
+  ArrowRight,
+  Clock,
+  Handshake,
+  Layers,
+  Mail,
+  MapPin,
+  MessageCircle,
+  PackageCheck,
+  Phone,
+  ShieldCheck,
+  Users,
+} from 'lucide-react';
+import { BrandLogo } from '../components/BrandLogo';
 import { SeoHead } from '../components/SeoHead';
-import { BUSINESS_CONFIG } from '../config/business';
+import { BUSINESS_CONFIG, buildTelHref, buildWhatsAppChatUrl } from '../config/business';
 import { useStore } from '../context/StoreContext';
-import { ASSETS, CATEGORIES } from '../data/categories';
+import { CATEGORIES } from '../data/categories';
+
+const STOREFRONT_HERO_IMAGE =
+  '/assets/aistudio/MK_Traders_Storefront_Under_Blue_Skies_f1e58abb.png';
+const SHOP_INTERIOR_AUTHENTIC_IMAGE =
+  '/assets/aistudio/shop_brassware_separate__1__e0809f6e.jpg';
+const SHOP_PEOPLE_TRUST_IMAGE =
+  '/assets/aistudio/Brassware_Shop_Keepers_on_a_Colorful_Rug_5c142bda.png';
+
+const CORE_VALUES = [
+  {
+    icon: ShieldCheck,
+    title: 'Quality First',
+    description:
+      'Every batch of grain, spice, honey, textile, copper-brass ware, and gate hardware is checked at our store before retail or bulk dispatch.',
+  },
+  {
+    icon: Handshake,
+    title: 'Honest Dealings & Trust',
+    description:
+      'Transparent pricing, clear product details, and straightforward commitments — whether a family buys a single pack or a merchant places a bulk order.',
+  },
+  {
+    icon: Users,
+    title: 'Customer Relationships',
+    description:
+      'We serve customers directly with personal accountability rather than anonymous call centres, building repeat relationships across households and traders.',
+  },
+  {
+    icon: Layers,
+    title: 'Multi-Category Variety',
+    description:
+      'Six practical everyday and trade categories under one trusted roof: rice & grains, honey, spices, clothing, copper & brass utensils, and gate hardware.',
+  },
+  {
+    icon: PackageCheck,
+    title: 'Reliable Retail & Bulk Service',
+    description:
+      'Consistent grading, careful packing, and responsive support across domestic Indian orders, wholesale trade enquiries, and international export quotations.',
+  },
+];
 
 export function AboutPage() {
-  const { openQuoteModal } = useStore();
+  const { openQuoteModal, businessSettings } = useStore();
+
+  const telHref = buildTelHref(businessSettings.phoneNumber);
+  const whatsappHref = buildWhatsAppChatUrl(
+    businessSettings.whatsappNumber,
+    'Hello MK Traders, I would like to learn more about your products and retail/bulk ordering options.',
+  );
 
   return (
     <>
       <SeoHead
-        title="About MK Traders – Indian Wholesale & International Trading House"
-        description="Learn about MK Traders, an Indian B2B trading supplier dealing in graded Basmati rice, natural honey, Indian spices and masala, and handcrafted solid brass utensils."
+        title="About MK Traders | Quality Products & Trusted Indian Trading Business"
+        description="Learn about MK Traders in Rampur, Uttar Pradesh — our genuine multi-category Indian trading shop supplying rice & grains, honey, spices, clothing, copper & brass utensils, and gate hardware."
         path="/about"
         breadcrumbs={[
           { name: 'Home', path: '/' },
-          { name: 'About Us', path: '/about' },
+          { name: 'About MK Traders', path: '/about' },
         ]}
       />
 
-      {/* Dark Evergreen Editorial Hero */}
+      {/* SECTION 1 — HERO (STOREFRONT VISUAL ANCHOR + BRAND LOCKUP) */}
       <section className="bg-[#102B24] text-[#F6F1E7] border-b border-[#C4A46A]/25">
-        <div className="mk-container py-16 lg:py-22">
-          <nav aria-label="Breadcrumb" className="text-xs text-[#EAF1EC] mb-5 flex items-center gap-2">
-            <Link href="/" className="hover:text-[#F0D89B]">Home</Link>
-            <span aria-hidden="true">/</span>
-            <span className="text-[#F6F1E7]">About MK Traders</span>
-          </nav>
-
-          <RevealBlock className="max-w-3xl">
-            <p className="eyebrow-label text-[#F0D89B] mb-3">
-              About {BUSINESS_CONFIG.brandName}
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-10 pb-12 sm:pt-14 sm:pb-16">
+          <div className="max-w-3xl">
+            <div className="mb-5">
+              <BrandLogo tone="dark" size="md" showTagline />
+            </div>
+            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#E6C78B] mb-2.5">
+              About MK Traders · Rampur, Uttar Pradesh
             </p>
-            <h1 className="font-serif text-4xl sm:text-5xl lg:text-[3.4rem] font-semibold text-white leading-[1.08] mb-5">
-              An Indian Trading House Focused on Quality Supply &amp; Long-Term Trade Trust.
+            <h1 className="font-serif text-3xl sm:text-5xl font-bold text-white leading-[1.12] tracking-[-0.015em] text-balance">
+              MK Traders — Quality Products. Trusted Partner.
             </h1>
-            <p className="text-base text-[#F8F5EE] leading-relaxed">
-              MK Traders supplies six core Indian product divisions—Rice &amp; Grains, Natural Honey, Spices &amp; Masala, Clothing, Copper &amp; Brass Utensils, and Gate Hardware &amp; Fittings—serving domestic retail customers, wholesalers, bulk buyers, and international importers.
+            <p className="mt-4 text-sm sm:text-base text-[#E6EFEA] leading-relaxed max-w-2xl">
+              {BUSINESS_CONFIG.legalNamePlaceholder} is a real, multi-category Indian trading
+              business based in Village Lalpur Kalan, Rampur, Uttar Pradesh. We supply everyday
+              essentials and trade goods — from rice, honey, and spices to clothing, traditional
+              copper &amp; brass utensils, and gate hardware — serving both retail families and
+              wholesale buyers across India and international trade destinations.
             </p>
-          </RevealBlock>
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              <Link
+                href="/shop"
+                className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-xl bg-[#C4A46A] hover:bg-[#D5B579] text-[#102B24] text-sm font-bold transition-colors whitespace-nowrap"
+              >
+                <span>Explore All Products</span>
+                <ArrowRight className="w-4 h-4 shrink-0" />
+              </Link>
+              <button
+                type="button"
+                onClick={() => openQuoteModal({ defaultType: 'wholesale' })}
+                className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-xl border border-[#C4A46A]/50 bg-[#173F32]/70 hover:bg-[#173F32] text-[#F6F1E7] text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <span>Request Bulk / Trade Quote</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Primary Storefront Showcase — Natural Aspect Ratio, Dominant Hero Visual */}
+          <figure className="mt-8 sm:mt-10">
+            <div className="rounded-2xl overflow-hidden border border-[#C4A46A]/35 bg-[#0C211B] shadow-2xl">
+              <img
+                src={STOREFRONT_HERO_IMAGE}
+                alt="MK Traders storefront visual featuring the forest-green and gold signboard, official MK emblem, six product categories, and blue-shuttered trading bays"
+                className="w-full h-auto block object-cover"
+              />
+            </div>
+            <figcaption className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#C7D7CE]">
+              <span>
+                MK Traders storefront visual concept showcasing our shop facade, official emblem
+                signage, and six core trading categories.
+              </span>
+              <span className="text-[#E6C78B] font-medium">
+                Lalpur Kalan, Tehsil Tanda, Rampur (U.P.)
+              </span>
+            </figcaption>
+          </figure>
         </div>
       </section>
 
-      {/* Business Positioning & Sourcing Capabilities */}
-      <section className="py-16 lg:py-24 bg-[#F6F1E7] border-b border-[#DED6C6]">
-        <div className="mk-container grid grid-cols-1 lg:grid-cols-12 gap-12 items-center">
-          <RevealBlock className="lg:col-span-6 space-y-6">
-            <p className="eyebrow-label text-[#6B4C1A]">Business Positioning</p>
-            <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-[#252821] leading-tight">
-              Disciplined Sourcing Across Six Indian Supply Divisions
-            </h2>
-            <p className="text-sm sm:text-base text-[#262D25] leading-relaxed">
-              Reliable wholesale and export trading begins with clear specification alignment. Across our six established Indian product categories, MK Traders prioritizes consistent lot grading, moisture-safe and export-ready packaging, and straightforward buyer communication.
-            </p>
-            <p className="text-sm sm:text-base text-[#262D25] leading-relaxed">
-              Operating from our registered headquarters in Rampur, Uttar Pradesh, our team coordinates pan-India retail parcels, regional wholesale stock replenishment, and port-ready export consignments with GST-compliant documentation.
-            </p>
+      {/* SECTION 2 — OUR BUSINESS & PEOPLE (GENUINE SHOP PHOTOGRAPH) */}
+      <section className="py-12 sm:py-16 bg-[#F8F6F1] border-b border-[#E5DEC9]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
+            <div className="lg:col-span-5">
+              <figure className="rounded-2xl overflow-hidden bg-white border border-[#E5DEC9] shadow-sm">
+                <img
+                  src={SHOP_INTERIOR_AUTHENTIC_IMAGE}
+                  alt="Inside the MK Traders shop with two shopkeepers seated on a traditional rug in front of shelves stocked with brass and copper vessels"
+                  className="w-full h-auto block"
+                />
+                <figcaption className="px-4 py-3 text-xs text-[#4A554E] bg-[#FAF8F4] border-t border-[#EFEAE0]">
+                  Inside our physical shop in Rampur — authentic brass and copper utensils stocked
+                  on our trading shelves alongside everyday customer service.
+                </figcaption>
+              </figure>
+            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-5 border-t border-[#DED6C6]">
+            <div className="lg:col-span-7 space-y-5">
               <div>
-                <h3 className="font-serif text-xl font-semibold text-[#173F32] mb-1.5">
-                  Domestic Trade Network
-                </h3>
-                <p className="text-sm text-[#262D25] leading-relaxed">
-                  Fulfilling retail stores, regional wholesalers, hospitality groups, and institutional buyers across India.
+                <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#8A6D3B] mb-2">
+                  Our Business &amp; Roots
                 </p>
+                <h2 className="font-serif text-2xl sm:text-4xl font-bold text-[#141914] leading-tight text-balance">
+                  A Real Indian Trading Shop Serving Retail Families &amp; Wholesale Buyers
+                </h2>
               </div>
-              <div>
-                <h3 className="font-serif text-xl font-semibold text-[#173F32] mb-1.5">
-                  International Export Desk
-                </h3>
-                <p className="text-sm text-[#262D25] leading-relaxed">
-                  Preparing buyer-aligned export packing, container/LCL quotations, and documentation review for overseas importers.
-                </p>
+
+              <p className="text-sm sm:text-base text-[#2E3832] leading-relaxed">
+                MK Traders is built around practical, everyday trade — not a faceless catalogue.
+                From our shop in Rampur, Uttar Pradesh, we work directly with customers who walk in
+                for household groceries, festive brass and copperware, or gate fittings, as well as
+                traders and business buyers ordering in bulk sacks, cartons, and mixed wholesale
+                lots.
+              </p>
+
+              <p className="text-sm sm:text-base text-[#2E3832] leading-relaxed">
+                Online shopping with MK Traders brings the same honest shop-floor approach to buyers
+                across India and abroad. Every product listing on our website reflects real
+                merchandise categories we actively handle — backed by transparent unit sizes, clear
+                policies, and a direct team you can call or message whenever you have a question.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+                <div className="p-4 rounded-xl bg-white border border-[#E5DEC9]">
+                  <p className="text-xs font-bold uppercase tracking-wider text-[#173F32]">
+                    Retail Households
+                  </p>
+                  <p className="text-xs sm:text-sm text-[#4A554E] mt-1.5 leading-relaxed">
+                    Clean retail pack sizes for rice, honey, spices, everyday garments, traditional
+                    utensils, and home hardware with clear pricing.
+                  </p>
+                </div>
+                <div className="p-4 rounded-xl bg-white border border-[#E5DEC9]">
+                  <p className="text-xs font-bold uppercase tracking-wider text-[#173F32]">
+                    Wholesale &amp; Export Trade
+                  </p>
+                  <p className="text-xs sm:text-sm text-[#4A554E] mt-1.5 leading-relaxed">
+                    Dedicated bulk quotation desk for shopkeepers, distributors, caterers, and
+                    international buyers requiring proforma invoices and custom packing.
+                  </p>
+                </div>
               </div>
             </div>
-          </RevealBlock>
-
-          <div className="lg:col-span-6">
-            <RevealImageMask className="border border-[#DED6C6]">
-              <div className="aspect-[4/3]">
-                <ResilientImage
-                  src={ASSETS.hero}
-                  alt="MK Traders portfolio of aged Indian Basmati rice in a hammered brass bowl, raw honey jar, and whole spices"
-                  fallbackLabel="MK Traders Portfolio"
-                  className="w-full h-full object-cover"
-                />
-              </div>
-            </RevealImageMask>
           </div>
         </div>
       </section>
 
-      {/* Four Divisions Overview */}
-      <section className="py-16 lg:py-22 bg-white border-b border-[#DED6C6]">
-        <div className="mk-container">
-          <RevealBlock className="mb-10">
-            <p className="eyebrow-label text-[#8C4A2F] mb-2">Supply Divisions</p>
-            <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-[#252821]">
-              Core Product Capabilities
-            </h2>
-          </RevealBlock>
+      {/* SECTION 3 — BUILT ON TRUST: THE PEOPLE BEHIND MK TRADERS */}
+      <section className="py-12 sm:py-16 bg-white border-b border-[#E5DEC9]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
+            <div className="lg:col-span-7 space-y-5 order-2 lg:order-1">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#8A6D3B] mb-2">
+                  The People Behind MK Traders
+                </p>
+                <h2 className="font-serif text-2xl sm:text-4xl font-bold text-[#141914] leading-tight text-balance">
+                  Built on Personal Accountability &amp; Long-Term Customer Trust
+                </h2>
+              </div>
 
-          <StaggerContainer className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {CATEGORIES.map((cat, idx) => (
-              <StaggerItem
-                key={cat.slug}
-                className="p-7 bg-[#F6F1E7] border border-[#DED6C6] flex flex-col justify-between"
-              >
-                <div>
-                  <span className="eyebrow-label text-[#6B4C1A] block mb-2">
-                    0{idx + 1} · {cat.shortName}
-                  </span>
-                  <h3 className="font-serif text-2xl font-semibold text-[#252821] mb-2.5">
-                    {cat.name}
-                  </h3>
-                  <p className="text-sm text-[#262D25] leading-relaxed mb-5">
-                    {cat.introParagraph}
-                  </p>
+              <p className="text-sm sm:text-base text-[#2E3832] leading-relaxed">
+                In Indian trade, a shop&apos;s reputation is earned one customer at a time. At MK
+                Traders, orders are handled by real people who stand behind the weight, finish, and
+                condition of every item packed. Whether you are buying copper and brass utensils for
+                a family occasion or sourcing recurring wholesale stock, we focus on clear
+                communication, fair dealing, and dependable follow-through.
+              </p>
+
+              <p className="text-sm sm:text-base text-[#2E3832] leading-relaxed">
+                Our registered proprietorship, <strong>{BUSINESS_CONFIG.legalNamePlaceholder}</strong>,
+                operates with active Indian statutory and export registrations so both retail buyers
+                and commercial partners can transact with confidence.
+              </p>
+
+              {/* Verified Business Identity Strip — Strictly Confirmed Details Only */}
+              <div className="rounded-xl bg-[#F8F6F1] border border-[#E5DEC9] p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#E5DEC9]">
+                  <BrandLogo tone="light" size="sm" />
+                  <div className="text-left sm:text-right">
+                    <p className="text-xs font-bold text-[#141914]">
+                      {BUSINESS_CONFIG.legalNamePlaceholder}
+                    </p>
+                    <p className="text-[11px] text-[#4A554E]">
+                      Registered Indian Trading &amp; Export Proprietorship
+                    </p>
+                  </div>
                 </div>
-                <Link
-                  href={`/category/${cat.slug}`}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#173F32] hover:underline"
-                >
-                  <span>Explore {cat.name}</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </Link>
-              </StaggerItem>
-            ))}
-          </StaggerContainer>
+                <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div>
+                    <dt className="text-[#5C665F] uppercase tracking-wider text-[10px] font-semibold">
+                      GSTIN
+                    </dt>
+                    <dd className="font-mono font-semibold text-[#141914] mt-0.5">
+                      {BUSINESS_CONFIG.credentialsPlaceholders.gstin}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[#5C665F] uppercase tracking-wider text-[10px] font-semibold">
+                      Import Export Code (IEC)
+                    </dt>
+                    <dd className="font-mono font-semibold text-[#141914] mt-0.5">
+                      {BUSINESS_CONFIG.credentialsPlaceholders.iec}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[#5C665F] uppercase tracking-wider text-[10px] font-semibold">
+                      Udyam MSME
+                    </dt>
+                    <dd className="font-mono font-semibold text-[#141914] mt-0.5">
+                      {BUSINESS_CONFIG.credentialsPlaceholders.msme}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 order-1 lg:order-2">
+              <figure className="rounded-2xl overflow-hidden bg-[#FAF8F4] border border-[#E5DEC9] shadow-sm">
+                <img
+                  src={SHOP_PEOPLE_TRUST_IMAGE}
+                  alt="MK Traders shopkeepers seated together inside the utensil store surrounded by traditional brassware, copper vessels, and cookware shelves"
+                  className="w-full h-auto block"
+                />
+                <figcaption className="px-4 py-3 text-xs text-[#4A554E] bg-[#FAF8F4] border-t border-[#EFEAE0]">
+                  At our shop floor — personal service, traditional hospitality, and curated
+                  utensil shelves serving local and outstation buyers.
+                </figcaption>
+              </figure>
+            </div>
+          </div>
         </div>
       </section>
 
-      {/* Editable Company Profile (No Fabricated Credentials) */}
-      <section className="py-16 lg:py-22 bg-[#173F32] text-[#F6F1E7]">
-        <div className="mk-container grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
-          <RevealBlock className="lg:col-span-5 space-y-4">
-            <p className="eyebrow-label text-[#F0D89B]">Registered Business Profile</p>
-            <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-white leading-tight">
-              Company Credentials &amp; Trade Registrations
-            </h2>
-            <p className="text-sm text-[#F8F5EE] leading-relaxed">
-              Verified MK Traders statutory registration numbers and registered office details in Rampur, Uttar Pradesh, India.
-            </p>
-            <div className="pt-3 flex flex-wrap gap-3">
-              <TactileButton
-                type="button"
-                onClick={() => openQuoteModal({ defaultType: 'wholesale' })}
-                className="px-6 py-3 bg-[#C4A46A] text-[#102B24] text-xs font-semibold hover:bg-[#DFC690] transition-colors cursor-pointer"
-              >
-                Request Bulk Quotation
-              </TactileButton>
-              <Link
-                href="/contact"
-                className="px-5 py-3 border border-[#F6F1E7]/35 text-white text-xs font-semibold hover:bg-[#102B24] transition-colors"
-              >
-                Contact Trade Desk
-              </Link>
+      {/* SECTION 4 — WHAT WE OFFER (ALL 6 GENUINE PRODUCT CATEGORIES) */}
+      <section className="py-12 sm:py-16 bg-[#F8F6F1] border-b border-[#E5DEC9]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-8">
+            <div className="max-w-2xl">
+              <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#8A6D3B] mb-2">
+                What We Offer
+              </p>
+              <h2 className="font-serif text-2xl sm:text-4xl font-bold text-[#141914] leading-tight">
+                Six Core Product Categories
+              </h2>
+              <p className="text-sm text-[#4A554E] mt-2 leading-relaxed">
+                Explore the full range of everyday essentials, artisanal metalwork, textiles, and
+                hardware available for retail purchase and wholesale supply.
+              </p>
             </div>
-          </RevealBlock>
+            <Link
+              href="/shop"
+              className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#173F32] hover:text-[#102B24] whitespace-nowrap"
+            >
+              <span>Browse Full Catalogue</span>
+              <ArrowRight className="w-4 h-4" />
+            </Link>
+          </div>
 
-          <RevealBlock delay={0.1} className="lg:col-span-7 bg-[#102B24] border border-[#C4A46A]/30 overflow-x-auto min-w-0">
-            <table className="w-full text-left border-collapse text-xs sm:text-sm">
-              <tbody className="divide-y divide-[#F6F1E7]/12">
-                <tr>
-                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] w-2/5 align-top">Legal Entity Name</th>
-                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] break-words">{BUSINESS_CONFIG.legalNamePlaceholder}</td>
-                </tr>
-                <tr>
-                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">Registered Office</th>
-                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] break-words">{BUSINESS_CONFIG.addressPlaceholder}</td>
-                </tr>
-                <tr>
-                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">GSTIN</th>
-                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] font-mono break-all">{BUSINESS_CONFIG.credentialsPlaceholders.gstin}</td>
-                </tr>
-                <tr>
-                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">Import Export Code (IEC)</th>
-                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] font-mono break-all">{BUSINESS_CONFIG.credentialsPlaceholders.iec}</td>
-                </tr>
-                <tr>
-                  <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">Udyam Registration (MSME)</th>
-                  <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] font-mono break-all">{BUSINESS_CONFIG.credentialsPlaceholders.msme}</td>
-                </tr>
-                {!BUSINESS_CONFIG.credentialsPlaceholders.fssai.includes('[Insert') && (
-                  <tr>
-                    <th className="py-3.5 px-4 sm:py-4 sm:px-5 font-medium text-[#F0D89B] align-top">FSSAI Registration</th>
-                    <td className="py-3.5 px-4 sm:py-4 sm:px-5 text-[#F8F5EE] font-mono break-all">{BUSINESS_CONFIG.credentialsPlaceholders.fssai}</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </RevealBlock>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+            {CATEGORIES.map((category) => (
+              <Link
+                key={category.slug}
+                href={`/category/${category.slug}`}
+                className="group rounded-2xl overflow-hidden bg-white border border-[#E5DEC9] hover:border-[#C4A46A] transition-colors flex flex-col"
+              >
+                <div className="aspect-[16/10] w-full overflow-hidden bg-[#EFEAE0]">
+                  <img
+                    src={category.heroImage}
+                    alt={category.heroImageAlt}
+                    className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                    loading="lazy"
+                  />
+                </div>
+                <div className="p-5 flex-1 flex flex-col">
+                  <h3 className="font-serif text-lg font-bold text-[#141914] group-hover:text-[#173F32] transition-colors">
+                    {category.name}
+                  </h3>
+                  <p className="text-xs sm:text-sm text-[#4A554E] mt-1.5 leading-relaxed flex-1">
+                    {category.tagline}
+                  </p>
+                  <div className="mt-4 pt-3 border-t border-[#F0EBE0] flex items-center justify-between text-xs font-semibold text-[#173F32]">
+                    <span>Explore Category</span>
+                    <ArrowRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+                  </div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* SECTION 5 — OUR VALUES */}
+      <section className="py-12 sm:py-16 bg-white border-b border-[#E5DEC9]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="max-w-2xl mb-8">
+            <p className="text-xs font-bold uppercase tracking-[0.16em] text-[#8A6D3B] mb-2">
+              Our Values
+            </p>
+            <h2 className="font-serif text-2xl sm:text-4xl font-bold text-[#141914] leading-tight">
+              How We Do Business Every Day
+            </h2>
+            <p className="text-sm text-[#4A554E] mt-2 leading-relaxed">
+              Simple, durable principles that guide our retail counter, online storefront, and
+              bulk trade desk.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {CORE_VALUES.map((item) => {
+              const Icon = item.icon;
+              return (
+                <div
+                  key={item.title}
+                  className="p-6 rounded-2xl bg-[#F8F6F1] border border-[#E5DEC9]"
+                >
+                  <div className="w-10 h-10 rounded-xl bg-[#173F32] text-[#F0D89B] flex items-center justify-center mb-4">
+                    <Icon className="w-5 h-5" />
+                  </div>
+                  <h3 className="font-serif text-lg font-bold text-[#141914]">{item.title}</h3>
+                  <p className="text-xs sm:text-sm text-[#4A554E] mt-2 leading-relaxed">
+                    {item.description}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* SECTION 6 — CONTACT & BUSINESS ENQUIRIES */}
+      <section className="py-12 sm:py-16 bg-[#102B24] text-[#F6F1E7]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+            <div className="lg:col-span-6 space-y-4">
+              <p className="text-xs font-bold uppercase tracking-[0.18em] text-[#E6C78B]">
+                Contact &amp; Business Enquiries
+              </p>
+              <h2 className="font-serif text-2xl sm:text-4xl font-bold text-white leading-tight text-balance">
+                Speak Directly With the MK Traders Desk
+              </h2>
+              <p className="text-sm sm:text-base text-[#E2ECE6] leading-relaxed">
+                Have a question about retail availability, bulk sack pricing, mixed wholesale
+                orders, or international export quotations? Reach our team directly by phone,
+                WhatsApp, email, or our online enquiry form.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3 pt-2">
+                <Link
+                  href="/contact"
+                  className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-xl bg-[#C4A46A] hover:bg-[#D5B579] text-[#102B24] text-sm font-bold transition-colors whitespace-nowrap"
+                >
+                  <span>Contact Us</span>
+                  <ArrowRight className="w-4 h-4 shrink-0" />
+                </Link>
+                <Link
+                  href="/bulk-orders"
+                  className="inline-flex items-center justify-center gap-2 h-11 px-6 rounded-xl border border-[#C4A46A]/50 bg-[#173F32]/70 hover:bg-[#173F32] text-[#F6F1E7] text-sm font-semibold transition-colors whitespace-nowrap"
+                >
+                  <span>Bulk &amp; Export Orders</span>
+                </Link>
+                <a
+                  href={whatsappHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-2 h-11 px-5 rounded-xl bg-[#25D366] hover:bg-[#1FB858] text-[#0B2214] text-sm font-bold transition-colors whitespace-nowrap"
+                >
+                  <MessageCircle className="w-4 h-4 shrink-0" />
+                  <span>WhatsApp Desk</span>
+                </a>
+              </div>
+            </div>
+
+            <div className="lg:col-span-6 rounded-2xl bg-[#173F32]/85 border border-[#C4A46A]/30 p-6 space-y-4">
+              <h3 className="font-serif text-lg font-bold text-white">
+                Verified Business &amp; Showroom Details
+              </h3>
+              <ul className="space-y-3 text-sm text-[#EAF2ED]">
+                <li className="flex items-start gap-3">
+                  <MapPin className="w-4 h-4 text-[#E6C78B] shrink-0 mt-1" />
+                  <span>{businessSettings.address}</span>
+                </li>
+                <li className="flex items-center gap-3">
+                  <Phone className="w-4 h-4 text-[#E6C78B] shrink-0" />
+                  <a href={telHref} className="hover:text-[#F0D89B] font-semibold transition-colors">
+                    {businessSettings.phoneNumber}
+                  </a>
+                </li>
+                <li className="flex items-center gap-3">
+                  <Mail className="w-4 h-4 text-[#E6C78B] shrink-0" />
+                  <a
+                    href={`mailto:${businessSettings.salesEmail}`}
+                    className="hover:text-[#F0D89B] transition-colors break-all"
+                  >
+                    {businessSettings.salesEmail}
+                  </a>
+                </li>
+                <li className="flex items-center gap-3">
+                  <Clock className="w-4 h-4 text-[#E6C78B] shrink-0" />
+                  <span>{businessSettings.businessHours}</span>
+                </li>
+              </ul>
+              <div className="pt-3 border-t border-[#C4A46A]/20 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#C7D7CE]">
+                <Link href="/privacy-policy" className="hover:text-[#F0D89B] underline underline-offset-2">
+                  Privacy Policy
+                </Link>
+                <span aria-hidden="true">·</span>
+                <Link href="/terms" className="hover:text-[#F0D89B] underline underline-offset-2">
+                  Terms &amp; Conditions
+                </Link>
+                <span aria-hidden="true">·</span>
+                <Link href="/shipping-policy" className="hover:text-[#F0D89B] underline underline-offset-2">
+                  Shipping Policy
+                </Link>
+                <span aria-hidden="true">·</span>
+                <Link href="/returns-policy" className="hover:text-[#F0D89B] underline underline-offset-2">
+                  Returns &amp; Refunds
+                </Link>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
     </>

@@ -25,6 +25,7 @@ import {
   User,
 } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
+import { PrivacyPreferencesCard } from '../components/PrivacyPreferencesCard';
 import { PushNotificationsCard } from '../components/PushNotificationsCard';
 import { SeoHead } from '../components/SeoHead';
 import { INDIAN_STATES } from '../config/business';
@@ -671,6 +672,8 @@ export function AccountPage() {
                       roleScope="customer"
                       accessToken={accessToken}
                     />
+
+                    <PrivacyPreferencesCard accessToken={accessToken} />
 
                     <div className="flex flex-wrap gap-3 pt-1">
                       <button

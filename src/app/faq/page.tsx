@@ -11,9 +11,9 @@ import {
 export const revalidate = 3600;
 
 export const metadata: Metadata = buildPageMetadata({
-  title: 'Buyer FAQ – Wholesale & Export Questions | MK Traders',
+  title: 'Frequently Asked Questions (FAQs) | MK Traders',
   description:
-    'Answers for wholesale buyers, distributors, and international importers about MK Traders rice, honey, spices, brass utensils, packaging, and export quotations.',
+    'Find clear answers about MK Traders accounts, products, pricing, orders, checkout, payments, domestic and international shipping, returns, cancellations, bulk orders, and privacy.',
   path: '/faq',
 });
 
@@ -29,7 +29,7 @@ export default function Page() {
           buildFaqJsonLd(faqs),
           buildBreadcrumbJsonLd([
             { name: 'Home', path: '/' },
-            { name: 'FAQ', path: '/faq' },
+            { name: 'FAQs', path: '/faq' },
           ]),
         ]}
       />

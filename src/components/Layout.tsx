@@ -36,6 +36,7 @@ import { CartDrawer } from './CartDrawer';
 import { DesktopSearchBar } from './DesktopSearchBar';
 import { MobileBottomNav } from './MobileBottomNav';
 import { EASE_EDITORIAL } from './MotionPrimitives';
+import { PolicyConsentGate } from './PolicyConsentGate';
 import { QuickQuoteModal } from './QuickQuoteModal';
 
 export function Layout({ children }: { children: React.ReactNode }) {
@@ -308,6 +309,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
               {/* Right Quick Links + Pincode */}
               <div className="hidden lg:flex items-center gap-4 text-xs shrink-0">
                 <Link
+                  href="/about"
+                  className={`font-semibold whitespace-nowrap transition-colors ${
+                    pathname === '/about'
+                      ? 'text-[#173F32]'
+                      : 'text-[#262D25] hover:text-[#173F32]'
+                  }`}
+                >
+                  About Us
+                </Link>
+                <Link
                   href="/shop"
                   className={`font-semibold whitespace-nowrap transition-colors ${
                     pathname === '/shop'
@@ -465,9 +476,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
       ==================================================================== */}
       <footer className="bg-[#102B24] text-[#F6F1E7] border-t border-[#C4A46A]/25 pb-[calc(76px+env(safe-area-inset-bottom))] md:pb-0">
         <div className="mk-container py-12 sm:py-14">
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-8 lg:gap-10 pb-10 border-b border-[#F6F1E7]/12">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-8 lg:gap-8 pb-10 border-b border-[#F6F1E7]/12">
             {/* Brand Column */}
-            <div className="lg:col-span-4 space-y-3.5">
+            <div className="sm:col-span-2 lg:col-span-4 space-y-3.5">
               <Link
                 href="/"
                 aria-label={`${businessSettings.brandName || BUSINESS_CONFIG.brandName} Home`}
@@ -502,41 +513,17 @@ export function Layout({ children }: { children: React.ReactNode }) {
               </div>
             </div>
 
-            {/* SHOP Column */}
-            <div className="lg:col-span-3">
-              <h3 className="text-xs font-bold uppercase tracking-[0.12em] text-[#F0D89B] mb-3.5">
-                Shop Categories
-              </h3>
-              <ul className="space-y-2 text-sm text-[#F8F5EE]">
-                <li>
-                  <Link href="/shop" className="hover:text-white transition-colors">
-                    All Products ({products.length})
-                  </Link>
-                </li>
-                <li>
-                  <Link href="/categories" className="hover:text-white transition-colors">
-                    Browse All Categories
-                  </Link>
-                </li>
-                {activeCategories.map((cat) => (
-                  <li key={cat.slug}>
-                    <Link
-                      href={`/category/${cat.slug}`}
-                      className="hover:text-white transition-colors"
-                    >
-                      {cat.name}
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            {/* CUSTOMER SUPPORT Column */}
+            {/* 1. COMPANY */}
             <div className="lg:col-span-2">
               <h3 className="text-xs font-bold uppercase tracking-[0.12em] text-[#F0D89B] mb-3.5">
-                Customer Support
+                Company
               </h3>
-              <ul className="space-y-2 text-sm text-[#F8F5EE]">
+              <ul className="space-y-2.5 text-sm text-[#F8F5EE]">
+                <li>
+                  <Link href="/about" className="hover:text-white transition-colors">
+                    About Us
+                  </Link>
+                </li>
                 <li>
                   <Link href="/contact" className="hover:text-white transition-colors">
                     Contact Us
@@ -548,18 +535,27 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   </Link>
                 </li>
                 <li>
+                  <Link href="/bulk-orders" className="hover:text-white transition-colors">
+                    Bulk Orders
+                  </Link>
+                </li>
+              </ul>
+            </div>
+
+            {/* 2. CUSTOMER SERVICE */}
+            <div className="lg:col-span-2">
+              <h3 className="text-xs font-bold uppercase tracking-[0.12em] text-[#F0D89B] mb-3.5">
+                Customer Service
+              </h3>
+              <ul className="space-y-2.5 text-sm text-[#F8F5EE]">
+                <li>
                   <Link href="/shipping-policy" className="hover:text-white transition-colors">
-                    Shipping Information
+                    Shipping Policy
                   </Link>
                 </li>
                 <li>
                   <Link href="/returns-policy" className="hover:text-white transition-colors">
-                    Returns &amp; Refunds
-                  </Link>
-                </li>
-                <li>
-                  <Link href="/track-order" className="hover:text-white transition-colors">
-                    Track Order (Guest)
+                    Returns Policy
                   </Link>
                 </li>
                 <li>
@@ -568,94 +564,102 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   </Link>
                 </li>
                 <li>
-                  <Link href="/bulk-orders" className="hover:text-white transition-colors">
-                    Bulk Order Guide
+                  <Link href="/track-order" className="hover:text-white transition-colors">
+                    Track Order
                   </Link>
-                </li>
-                <li>
-                  <button
-                    type="button"
-                    onClick={() => openQuoteModal({ defaultType: 'wholesale' })}
-                    className="text-[#F0D89B] hover:text-white transition-colors cursor-pointer text-left"
-                  >
-                    Bulk &amp; Wholesale Quote
-                  </button>
                 </li>
               </ul>
             </div>
 
-            {/* COMPANY & CONTACT Column */}
-            <div className="lg:col-span-3 space-y-5">
-              <div>
-                <h3 className="text-xs font-bold uppercase tracking-[0.12em] text-[#F0D89B] mb-3.5">
-                  Company
-                </h3>
-                <ul className="space-y-2 text-sm text-[#F8F5EE]">
-                  <li>
-                    <Link href="/about" className="hover:text-white transition-colors">
-                      About MK Traders
-                    </Link>
-                  </li>
-                  <li>
-                    <Link href="/privacy-policy" className="hover:text-white transition-colors">
-                      Privacy Policy
-                    </Link>
-                  </li>
-                  <li>
-                    <Link href="/terms" className="hover:text-white transition-colors">
-                      Terms &amp; Conditions
-                    </Link>
-                  </li>
-                </ul>
-              </div>
-
-              <div className="pt-3 border-t border-[#F6F1E7]/12 text-xs text-[#F8F5EE] space-y-1.5">
-                <p className="text-[10.5px] uppercase tracking-[0.12em] text-[#EAF1EC]">
-                  Customer &amp; Trade Desk
-                </p>
-                <p className="leading-relaxed">{businessSettings.address}</p>
-                <p>
-                  <a
-                    href={`mailto:${businessSettings.salesEmail || businessSettings.exportEmail}`}
-                    className="hover:text-[#F0D89B] transition-colors"
-                  >
-                    {businessSettings.salesEmail || businessSettings.exportEmail}
-                  </a>
-                </p>
-                <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <a
-                    href={buildTelHref(businessSettings.phoneNumber)}
-                    className="hover:text-[#F0D89B] transition-colors"
-                  >
-                    {businessSettings.phoneNumber}
-                  </a>
-                  <span aria-hidden="true" className="text-[#F6F1E7]/35">·</span>
-                  <a
-                    href={buildWhatsAppChatUrl(businessSettings.whatsappNumber)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-[#F0D89B] hover:text-white transition-colors"
-                  >
-                    Chat on WhatsApp
-                  </a>
-                </p>
-                <p>
-                  <Link
-                    href="/contact#visit-showroom"
-                    className="inline-flex items-center gap-1.5 text-[#F0D89B] hover:text-white transition-colors font-medium"
-                  >
-                    <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>
-                      Visit {resolveShowroomLocation(businessSettings).label} (Map &amp; Directions)
-                    </span>
+            {/* 3. SHOPPING */}
+            <div className="lg:col-span-2">
+              <h3 className="text-xs font-bold uppercase tracking-[0.12em] text-[#F0D89B] mb-3.5">
+                Shopping
+              </h3>
+              <ul className="space-y-2.5 text-sm text-[#F8F5EE]">
+                <li>
+                  <Link href="/shop" className="hover:text-white transition-colors">
+                    All Products
                   </Link>
-                </p>
-                <div className="pt-2 mt-2 border-t border-[#F6F1E7]/10 text-[11px] text-[#DCE6DF] space-y-0.5 font-mono">
-                  <p>GSTIN: {BUSINESS_CONFIG.credentialsPlaceholders.gstin}</p>
-                  <p>IEC: {BUSINESS_CONFIG.credentialsPlaceholders.iec}</p>
-                  <p>Udyam: {BUSINESS_CONFIG.credentialsPlaceholders.msme}</p>
-                </div>
+                </li>
+                <li>
+                  <Link href="/categories" className="hover:text-white transition-colors">
+                    Categories
+                  </Link>
+                </li>
+                <li>
+                  <Link href="/account" className="hover:text-white transition-colors">
+                    My Account
+                  </Link>
+                </li>
+              </ul>
+            </div>
+
+            {/* 4. LEGAL */}
+            <div className="lg:col-span-2">
+              <h3 className="text-xs font-bold uppercase tracking-[0.12em] text-[#F0D89B] mb-3.5">
+                Legal
+              </h3>
+              <ul className="space-y-2.5 text-sm text-[#F8F5EE]">
+                <li>
+                  <Link href="/privacy-policy" className="hover:text-white transition-colors">
+                    Privacy Policy
+                  </Link>
+                </li>
+                <li>
+                  <Link href="/terms" className="hover:text-white transition-colors">
+                    Terms &amp; Conditions
+                  </Link>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          {/* Customer & Trade Desk + Verified Business Credentials Strip */}
+          <div className="py-6 border-b border-[#F6F1E7]/12 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs text-[#F8F5EE]">
+            <div className="space-y-1.5">
+              <p className="text-[10.5px] font-bold uppercase tracking-[0.12em] text-[#F0D89B]">
+                Customer &amp; Trade Desk
+              </p>
+              <p className="leading-relaxed text-[#EAF1EC]">{businessSettings.address}</p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                <a
+                  href={`mailto:${businessSettings.salesEmail || businessSettings.exportEmail}`}
+                  className="hover:text-[#F0D89B] transition-colors"
+                >
+                  {businessSettings.salesEmail || businessSettings.exportEmail}
+                </a>
+                <span aria-hidden="true" className="text-[#F6F1E7]/35">·</span>
+                <a
+                  href={buildTelHref(businessSettings.phoneNumber)}
+                  className="hover:text-[#F0D89B] transition-colors"
+                >
+                  {businessSettings.phoneNumber}
+                </a>
+                <span aria-hidden="true" className="text-[#F6F1E7]/35">·</span>
+                <a
+                  href={buildWhatsAppChatUrl(businessSettings.whatsappNumber)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#F0D89B] hover:text-white transition-colors font-medium"
+                >
+                  Chat on WhatsApp
+                </a>
+                <span aria-hidden="true" className="text-[#F6F1E7]/35">·</span>
+                <Link
+                  href="/contact#visit-showroom"
+                  className="inline-flex items-center gap-1 text-[#F0D89B] hover:text-white transition-colors font-medium"
+                >
+                  <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Visit {resolveShowroomLocation(businessSettings).label}</span>
+                </Link>
               </div>
+            </div>
+
+            <div className="text-[11px] text-[#DCE6DF] font-mono flex flex-wrap items-center gap-x-4 gap-y-1 lg:justify-end">
+              <span>GSTIN: {BUSINESS_CONFIG.credentialsPlaceholders.gstin}</span>
+              <span>IEC: {BUSINESS_CONFIG.credentialsPlaceholders.iec}</span>
+              <span>Udyam: {BUSINESS_CONFIG.credentialsPlaceholders.msme}</span>
             </div>
           </div>
 
@@ -664,9 +668,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
               © {new Date().getFullYear()} {businessSettings.brandName}. All rights reserved.
             </p>
             <div className="flex flex-wrap items-center gap-5">
-              <Link href={isAuthenticated || account ? '/account' : '/login'} className="hover:text-white transition-colors">
-                {isAuthenticated || account ? 'My Account' : 'Sign In'}
-              </Link>
               <Link href="/cart" className="hover:text-white transition-colors">
                 Cart ({cartCount})
               </Link>
@@ -898,6 +899,20 @@ export function Layout({ children }: { children: React.ReactNode }) {
                     >
                       Cancellation Policy
                     </Link>
+                    <Link
+                      href="/privacy-policy"
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="block px-3.5 py-2.5 text-[#141914] hover:bg-[#FAF8F4]"
+                    >
+                      Privacy Policy
+                    </Link>
+                    <Link
+                      href="/terms"
+                      onClick={() => setMobileMenuOpen(false)}
+                      className="block px-3.5 py-2.5 text-[#141914] hover:bg-[#FAF8F4]"
+                    >
+                      Terms &amp; Conditions
+                    </Link>
                   </div>
                 </div>
 
@@ -1002,9 +1017,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
         />
       </Suspense>
 
-      {/* Interactive Drawers */}
+      {/* Interactive Drawers & Policy Consent Prompt */}
       <CartDrawer />
       <QuickQuoteModal />
+      <PolicyConsentGate />
 
       {/* Subtle Toast Notification */}
       <AnimatePresence>

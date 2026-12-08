@@ -1,4 +1,5 @@
 import { BUSINESS_CONFIG } from '../config/business';
+import { LEGAL_POLICY_VERSION, type ConsentSource } from '../config/legal';
 import { CATEGORIES } from '../data/categories';
 import {
   getBalancedFeaturedProducts,
@@ -76,6 +77,9 @@ export interface TradeEnquiryPayload {
   packagingPreference?: string;
   message: string;
   turnstileToken?: string | null;
+  marketingConsent?: boolean;
+  policyVersion?: string;
+  consentSource?: ConsentSource;
 }
 
 export interface TradeEnquiryReceipt {
@@ -118,6 +122,9 @@ export const enquiryService = {
           packagingRequirement: payload.packagingPreference,
           message: payload.message,
           turnstileToken: payload.turnstileToken || undefined,
+          marketingConsent: payload.marketingConsent === true,
+          policyVersion: payload.policyVersion || LEGAL_POLICY_VERSION,
+          consentSource: payload.consentSource,
         }),
       });
 

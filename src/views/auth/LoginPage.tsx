@@ -269,6 +269,17 @@ export function LoginPage() {
               <ShieldCheck className="w-3.5 h-3.5 text-[#173F32]" />
               Guest checkout is always available — no account required to order.
             </p>
+            <p className="text-[11px] text-[#5C665F] pt-1">
+              Review our{' '}
+              <Link href="/privacy-policy" className="text-[#173F32] font-medium hover:underline">
+                Privacy Policy
+              </Link>{' '}
+              and{' '}
+              <Link href="/terms" className="text-[#173F32] font-medium hover:underline">
+                Terms &amp; Conditions
+              </Link>
+              .
+            </p>
           </div>
         </div>
       </div>

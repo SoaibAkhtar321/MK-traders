@@ -1,3 +1,4 @@
+import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
 import { decodeJwtClaims, sha256Hex, type SignedAdminRole } from '../lib/crypto';
 import { assertProductionPersistence, isAdminMfaEnforced, isProductionEnv } from '../lib/env';
 import { isValidEmail, jsonError, jsonResponse, parseJsonBody } from '../lib/http';
@@ -12,6 +13,7 @@ import {
   isAdminSessionRevoked,
   isSupabaseConfigured,
   recordAuditLog,
+  recordCustomerConsent,
   revokeAdminSession,
   supabaseAdminFetch,
 } from '../lib/state';
@@ -643,6 +645,9 @@ export async function handleAuthRoutes(
       companyName?: unknown;
       emailRedirectTo?: unknown;
       turnstileToken?: unknown;
+      acceptedTerms?: unknown;
+      marketingConsent?: unknown;
+      policyVersion?: unknown;
     }>(request, 16_384);
     if (!parsed.ok) return parsed.response;
 
@@ -654,6 +659,12 @@ export async function handleAuthRoutes(
       typeof parsed.data.phone === 'string' ? parsed.data.phone.trim().slice(0, 32) : '';
     const companyName =
       typeof parsed.data.companyName === 'string' ? parsed.data.companyName.trim().slice(0, 120) : '';
+    const acceptedTerms = parsed.data.acceptedTerms === true;
+    const marketingConsent = parsed.data.marketingConsent === true;
+    const requestedPolicyVersion =
+      typeof parsed.data.policyVersion === 'string' && parsed.data.policyVersion.trim()
+        ? parsed.data.policyVersion.trim().slice(0, 40)
+        : LEGAL_POLICY_VERSION;
 
     const limited = await enforceRateLimit(request, env, {
       scope: 'customer_signup',
@@ -666,6 +677,21 @@ export async function handleAuthRoutes(
 
     const turnstile = await verifyTurnstileToken(request, env, parsed.data.turnstileToken);
     if (!turnstile.ok) return turnstile.response;
+
+    if (!acceptedTerms) {
+      return jsonError(
+        'Please agree to the Terms and Conditions and Privacy Policy to create your account.',
+        400,
+        'CONSENT_REQUIRED',
+      );
+    }
+    if (requestedPolicyVersion !== LEGAL_POLICY_VERSION) {
+      return jsonError(
+        'Please review and accept the latest Terms and Conditions and Privacy Policy.',
+        400,
+        'POLICY_VERSION_OUTDATED',
+      );
+    }
 
     if (!isValidEmail(email)) {
       return jsonError('Please enter a valid email address.', 400, 'INVALID_EMAIL');
@@ -727,7 +753,50 @@ export async function handleAuthRoutes(
         access_token?: string;
         refresh_token?: string;
         user?: { id?: string };
+        id?: string;
       };
+
+      const createdUserId =
+        typeof data.user?.id === 'string' && data.user.id.trim()
+          ? data.user.id.trim()
+          : typeof data.id === 'string' && data.id.trim()
+          ? data.id.trim()
+          : null;
+
+      await recordCustomerConsent(env, {
+        userId: createdUserId,
+        email,
+        category: 'terms_and_privacy',
+        status: 'granted',
+        policyVersion: LEGAL_POLICY_VERSION,
+        source: 'signup',
+        metadata: { method: 'email_password' },
+      });
+
+      if (marketingConsent) {
+        await recordCustomerConsent(env, {
+          userId: createdUserId,
+          email,
+          category: 'marketing_communications',
+          status: 'granted',
+          policyVersion: LEGAL_POLICY_VERSION,
+          source: 'signup',
+          metadata: { method: 'email_password' },
+        });
+      }
+
+      await recordAuditLog(env, {
+        actorUserId: createdUserId,
+        actorRole: 'system',
+        action: 'customer_signup_consent_recorded',
+        entityType: 'consent',
+        entityId: createdUserId || 'signup_pending',
+        changes: {
+          policyVersion: LEGAL_POLICY_VERSION,
+          marketingOptIn: marketingConsent,
+          source: 'signup',
+        },
+      });
 
       return jsonResponse(
         {
@@ -735,6 +804,8 @@ export async function handleAuthRoutes(
           access_token: data.access_token || null,
           refresh_token: data.refresh_token || null,
           requiresEmailVerification: !data.access_token,
+          policyVersion: LEGAL_POLICY_VERSION,
+          marketingOptIn: marketingConsent,
         },
         201,
       );

@@ -10,6 +10,7 @@ import {
   majorToMinorUnits,
   type SupportedCurrencyCode,
 } from '../../src/config/currency';
+import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
 import { PRODUCTS } from '../../src/data/products';
 import type { Product } from '../../src/types/store';
 import {
@@ -61,6 +62,7 @@ import {
   markFinancialReconciliationResolvedByDedupKey,
   quarantineWebhookProcessing,
   recordAuditLog,
+  recordCustomerConsent,
   recordOrderEvent,
   recordStockMovement,
   resolveFinancialReconciliationRecord,
@@ -7715,6 +7717,20 @@ export async function handlePaymentRoutes(
       );
     }
 
+    const acceptedTerms = body.acceptedTerms === true;
+    const marketingConsent = body.marketingConsent === true;
+    const paymentPolicyVersion =
+      typeof body.policyVersion === 'string' && body.policyVersion.trim()
+        ? body.policyVersion.trim().slice(0, 40)
+        : LEGAL_POLICY_VERSION;
+    if (!acceptedTerms) {
+      return jsonError(
+        'Please agree to the Terms and Conditions and Privacy Policy before proceeding to payment.',
+        400,
+        'ORDER_TERMS_REQUIRED',
+      );
+    }
+
     const customerCheck = validateCustomerAddress(body.customer);
     if (rawItems.length === 0 || !customerCheck.ok) {
       return jsonResponse(
@@ -7890,7 +7906,33 @@ export async function handlePaymentRoutes(
         fxRateTimestamp: fxQuote.timestamp,
       };
 
-      const rememberIdempotentResponse = (payloadObj: Record<string, unknown>) => {
+      const rememberIdempotentResponse = async (payloadObj: Record<string, unknown>) => {
+        await recordCustomerConsent(env, {
+          userId: verifiedUserId,
+          email: validatedCustomer.email || null,
+          referenceId: orderNumber,
+          category: 'order_terms_acknowledgement',
+          status: 'granted',
+          policyVersion: paymentPolicyVersion,
+          source: 'payment',
+          metadata: {
+            paymentMethod: method,
+            provider: targetProvider,
+            isGuestOrder,
+          },
+        });
+        if (marketingConsent) {
+          await recordCustomerConsent(env, {
+            userId: verifiedUserId,
+            email: validatedCustomer.email || null,
+            referenceId: orderNumber,
+            category: 'marketing_communications',
+            status: 'granted',
+            policyVersion: paymentPolicyVersion,
+            source: 'payment',
+            metadata: { isGuestOrder },
+          });
+        }
         if (idempotencyKey) {
           runtimeState.paymentCreateIdempotency.set(idempotencyKey, {
             requestHash: paymentCreateHash,

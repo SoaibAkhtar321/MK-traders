@@ -1,3 +1,8 @@
+import {
+  LEGAL_POLICY_VERSION,
+  VALID_CONSENT_SOURCES,
+  type ConsentSource,
+} from '../../src/config/legal';
 import { PRODUCTS } from '../../src/data/products';
 import type { Product } from '../../src/types/store';
 import { randomInt } from '../lib/crypto';
@@ -13,7 +18,13 @@ import {
   safeDecodeURIComponent,
 } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
-import { isSupabaseConfigured, recordAuditLog, runtimeState, supabaseAdminFetch } from '../lib/state';
+import {
+  isSupabaseConfigured,
+  recordAuditLog,
+  recordCustomerConsent,
+  runtimeState,
+  supabaseAdminFetch,
+} from '../lib/state';
 import { verifyTurnstileToken } from '../lib/turnstile';
 import type { EnquiryStatusValue, Env } from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
@@ -305,6 +316,49 @@ export async function handleEnquiryRoutes(
       runtimeState.enquiries = runtimeState.enquiries.slice(0, 250);
     }
 
+    const marketingConsent =
+      body.marketingConsent === true || nested.marketingConsent === true;
+    const rawPolicyVersion = body.policyVersion ?? nested.policyVersion;
+    const enquiryPolicyVersion =
+      typeof rawPolicyVersion === 'string' && rawPolicyVersion.trim()
+        ? rawPolicyVersion.trim().slice(0, 40)
+        : LEGAL_POLICY_VERSION;
+    const rawConsentSource = String(body.consentSource || nested.consentSource || '').trim();
+    const defaultEnquirySource: ConsentSource =
+      enquiryType === 'general'
+        ? 'contact_form'
+        : productId
+        ? 'product_enquiry'
+        : 'bulk_enquiry';
+    const consentSource: ConsentSource = VALID_CONSENT_SOURCES.has(
+      rawConsentSource as ConsentSource,
+    )
+      ? (rawConsentSource as ConsentSource)
+      : defaultEnquirySource;
+
+    await recordCustomerConsent(env, {
+      userId: verifiedCustomer ? verifiedCustomer.id : null,
+      email: email || null,
+      referenceId,
+      category: 'enquiry_privacy_notice',
+      status: 'granted',
+      policyVersion: enquiryPolicyVersion,
+      source: consentSource,
+      metadata: { enquiryType, productId },
+    });
+    if (marketingConsent) {
+      await recordCustomerConsent(env, {
+        userId: verifiedCustomer ? verifiedCustomer.id : null,
+        email: email || null,
+        referenceId,
+        category: 'marketing_communications',
+        status: 'granted',
+        policyVersion: enquiryPolicyVersion,
+        source: consentSource,
+        metadata: { enquiryType },
+      });
+    }
+
     await recordAuditLog(env, {
       actorRole: 'system',
       action: 'bulk_enquiry_submitted',
@@ -316,6 +370,7 @@ export async function handleEnquiryRoutes(
         productName,
         requestedQuantity,
         authenticatedUser: Boolean(verifiedCustomer),
+        marketingOptIn: marketingConsent,
       },
     });
 

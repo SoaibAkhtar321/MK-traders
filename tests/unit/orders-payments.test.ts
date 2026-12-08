@@ -227,6 +227,7 @@ describe('authoritative order pricing and request hashing', () => {
       body: JSON.stringify({
         paymentMethod: 'upi',
         shippingMethod: 'domestic_standard',
+        acceptedTerms: true,
         turnstileToken: 'valid-turnstile-token',
         customer: VALID_CUSTOMER,
         items: [
@@ -295,6 +296,7 @@ describe('authoritative order pricing and request hashing', () => {
       body: JSON.stringify({
         paymentMethod: 'cod',
         shippingMethod: 'domestic_standard',
+        acceptedTerms: true,
         turnstileToken: 'valid-turnstile-token',
         customer: VALID_CUSTOMER,
         items: [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
@@ -435,6 +437,7 @@ describe('payment gateway config, bank transfer gating, and webhook security', (
       body: JSON.stringify({
         paymentMethod: 'bank_transfer',
         shippingMethod: 'domestic_standard',
+        acceptedTerms: true,
         customer: VALID_CUSTOMER,
         items: [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       }),

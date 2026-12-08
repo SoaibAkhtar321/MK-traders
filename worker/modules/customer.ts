@@ -1,11 +1,19 @@
+import {
+  LEGAL_POLICY_VERSION,
+  VALID_CONSENT_SOURCES,
+  type ConsentSource,
+} from '../../src/config/legal';
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
 import { assertProductionPersistence } from '../lib/env';
 import { jsonError, jsonResponse, parseJsonBody, safeDecodeURIComponent } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
+  buildCustomerConsentSummary,
   getPersistedCustomerCart,
   isSupabaseConfigured,
+  listCustomerConsents,
   recordAuditLog,
+  recordCustomerConsent,
   runtimeState,
   savePersistedCustomerCart,
   supabaseAdminFetch,
@@ -974,6 +982,172 @@ export async function handleCustomerRoutes(
     return jsonResponse({
       ok: true,
       order: stripSensitiveOrderFields(claimedOrder),
+    });
+  }
+
+  // 8. Customer Consent & Policy Preferences (GET /api/customer/consents)
+  if (pathname === '/api/customer/consents' && request.method === 'GET') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const auth = await requireCustomer(request, env);
+    if (!auth.authorized) return auth.response;
+
+    const listed = await listCustomerConsents(env, auth.user.id, 50);
+    if (!listed.ok) {
+      return jsonError(
+        'Could not load your privacy and communication preferences right now.',
+        503,
+        'CONSENT_READ_UNAVAILABLE',
+      );
+    }
+
+    return jsonResponse({
+      ok: true,
+      consents: buildCustomerConsentSummary(listed.records),
+    });
+  }
+
+  // 9. Append-Only Customer Consent Recording (POST /api/customer/consents)
+  if (pathname === '/api/customer/consents' && request.method === 'POST') {
+    const prodGuard = assertProductionPersistence(env);
+    if (prodGuard) return prodGuard;
+
+    const auth = await requireCustomer(request, env);
+    if (!auth.authorized) return auth.response;
+
+    const limited = await enforceRateLimit(request, env, {
+      scope: 'customer_consents_write',
+      limit: 20,
+      windowSeconds: 300,
+      identifier: auth.user.id,
+      identifierLimit: 15,
+    });
+    if (limited) return limited;
+
+    const parsed = await parseJsonBody<{
+      category?: unknown;
+      status?: unknown;
+      policyVersion?: unknown;
+      source?: unknown;
+      acceptCurrentPolicy?: unknown;
+      marketingConsent?: unknown;
+    }>(request, 8_192);
+    if (!parsed.ok) return parsed.response;
+
+    const body = parsed.data;
+    const rawSource = typeof body.source === 'string' ? body.source.trim() : 'account_settings';
+    const source: ConsentSource = VALID_CONSENT_SOURCES.has(rawSource as ConsentSource)
+      ? (rawSource as ConsentSource)
+      : 'account_settings';
+    const requestedVersion =
+      typeof body.policyVersion === 'string' && body.policyVersion.trim()
+        ? body.policyVersion.trim().slice(0, 40)
+        : LEGAL_POLICY_VERSION;
+
+    const writes: Array<{
+      category: 'terms_and_privacy' | 'marketing_communications';
+      status: 'granted' | 'withdrawn';
+      policyVersion: string;
+    }> = [];
+
+    if (typeof body.category === 'string') {
+      const cat = body.category.trim();
+      const status = body.status === 'withdrawn' ? 'withdrawn' : body.status === 'granted' ? 'granted' : null;
+      if (!status) {
+        return jsonError('A valid consent status (granted or withdrawn) is required.', 400, 'INVALID_CONSENT_STATUS');
+      }
+      if (cat === 'terms_and_privacy') {
+        if (status !== 'granted') {
+          return jsonError(
+            'Terms and Conditions acceptance cannot be set to withdrawn here. Contact support for account closure or erasure requests.',
+            400,
+            'INVALID_TERMS_STATUS',
+          );
+        }
+        if (requestedVersion !== LEGAL_POLICY_VERSION) {
+          return jsonError(
+            'Please accept the latest Terms and Conditions and Privacy Policy version.',
+            400,
+            'POLICY_VERSION_OUTDATED',
+          );
+        }
+        writes.push({ category: 'terms_and_privacy', status: 'granted', policyVersion: LEGAL_POLICY_VERSION });
+      } else if (cat === 'marketing_communications') {
+        writes.push({ category: 'marketing_communications', status, policyVersion: LEGAL_POLICY_VERSION });
+      } else {
+        return jsonError('Unsupported customer consent category.', 400, 'INVALID_CONSENT_CATEGORY');
+      }
+    } else {
+      if (body.acceptCurrentPolicy === true) {
+        if (requestedVersion !== LEGAL_POLICY_VERSION) {
+          return jsonError(
+            'Please accept the latest Terms and Conditions and Privacy Policy version.',
+            400,
+            'POLICY_VERSION_OUTDATED',
+          );
+        }
+        writes.push({
+          category: 'terms_and_privacy',
+          status: 'granted',
+          policyVersion: LEGAL_POLICY_VERSION,
+        });
+      }
+      if (typeof body.marketingConsent === 'boolean') {
+        writes.push({
+          category: 'marketing_communications',
+          status: body.marketingConsent ? 'granted' : 'withdrawn',
+          policyVersion: LEGAL_POLICY_VERSION,
+        });
+      }
+    }
+
+    if (writes.length === 0) {
+      return jsonError(
+        'Specify a valid consent action (policy acceptance or marketing preference).',
+        400,
+        'MISSING_CONSENT_ACTION',
+      );
+    }
+
+    // Derive actor strictly from verified JWT (NEVER trust any client-supplied userId)
+    for (const write of writes) {
+      const saved = await recordCustomerConsent(env, {
+        userId: auth.user.id,
+        email: auth.user.email,
+        category: write.category,
+        status: write.status,
+        policyVersion: write.policyVersion,
+        source,
+        metadata: { provider: auth.user.provider },
+      });
+      if (!saved.ok) {
+        return jsonError(
+          'Unable to save your consent preference right now. Please try again.',
+          503,
+          'CONSENT_PERSIST_FAILED',
+        );
+      }
+
+      await recordAuditLog(env, {
+        actorUserId: auth.user.id,
+        actorRole: 'system',
+        action: `customer_consent_${write.category}_${write.status}`,
+        entityType: 'consent',
+        entityId: saved.record.id,
+        changes: {
+          category: write.category,
+          status: write.status,
+          policyVersion: write.policyVersion,
+          source,
+        },
+      });
+    }
+
+    const listed = await listCustomerConsents(env, auth.user.id, 50);
+    return jsonResponse({
+      ok: true,
+      consents: buildCustomerConsentSummary(listed.records),
     });
   }
 

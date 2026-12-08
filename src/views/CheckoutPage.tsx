@@ -42,6 +42,7 @@ import {
   getCountryAddressRule,
   validatePostalCodeForCountry,
 } from '../config/currency';
+import { LEGAL_POLICY_VERSION } from '../config/legal';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeOrderConfirmationHandoff } from '../lib/handoff';
@@ -176,6 +177,8 @@ export function CheckoutPage() {
     checkoutDraft?.selectedPaymentMethod || (isIndia ? 'cod' : 'bank_transfer'),
   );
   const [orderNotes, setOrderNotes] = useState(checkoutDraft?.orderNotes || '');
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [marketingConsent, setMarketingConsent] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -527,6 +530,12 @@ export function CheckoutPage() {
       setStep(2);
       return;
     }
+    if (!acceptedTerms) {
+      setSubmitError(
+        'Please agree to the Terms and Conditions and Privacy Policy before placing your order.',
+      );
+      return;
+    }
 
     const normalizedCustomer: CustomerAddress = {
       ...customer,
@@ -549,6 +558,9 @@ export function CheckoutPage() {
         selectedPaymentMethod,
         orderNotes,
         isGuestOrder: !isAuthenticated,
+        acceptedTerms: true,
+        marketingConsent,
+        policyVersion: LEGAL_POLICY_VERSION,
       });
       router.push(isDirectBuyNow ? '/payment?mode=buy-now' : '/payment');
       return;
@@ -585,6 +597,9 @@ export function CheckoutPage() {
         promoCode: promoCode || null,
         orderNotes,
         turnstileToken: !isAuthenticated ? turnstileToken : undefined,
+        acceptedTerms: true,
+        marketingConsent,
+        policyVersion: LEGAL_POLICY_VERSION,
       },
       idempotencyKeyRef.current,
       accessToken,
@@ -1640,6 +1655,62 @@ export function CheckoutPage() {
                     placeholder="Packaging requests, wholesale notes, or preferred delivery timing..."
                     className="w-full px-3.5 py-2.5 rounded-lg bg-[#F8F6F1] border border-[#D4CBB8] text-sm focus:bg-white focus:border-[#173F32] focus:outline-none"
                   />
+                </div>
+
+                <div className="p-4 rounded-xl bg-[#FAF8F4] border border-[#DED6C6] space-y-3">
+                  <p className="text-xs text-[#3C463F] leading-relaxed">
+                    Your contact, billing, and delivery details are used strictly to verify pricing,
+                    process your order, issue invoices, and coordinate delivery in accordance with
+                    our{' '}
+                    <Link href="/privacy-policy" className="text-[#173F32] font-semibold underline underline-offset-2">
+                      Privacy Policy
+                    </Link>
+                    .
+                  </p>
+
+                  <label className="flex items-start gap-2.5 text-xs text-[#141914] cursor-pointer">
+                    <input
+                      id="checkout-accept-terms"
+                      type="checkbox"
+                      checked={acceptedTerms}
+                      onChange={(e) => setAcceptedTerms(e.target.checked)}
+                      required
+                      className="mt-0.5 rounded border-[#B8AE9A] text-[#173F32] focus:ring-[#173F32]"
+                    />
+                    <span className="leading-relaxed">
+                      I agree to the{' '}
+                      <Link href="/terms" className="text-[#173F32] font-semibold underline underline-offset-2">
+                        Terms and Conditions
+                      </Link>{' '}
+                      and acknowledge the{' '}
+                      <Link href="/privacy-policy" className="text-[#173F32] font-semibold underline underline-offset-2">
+                        Privacy Policy
+                      </Link>{' '}
+                      (including{' '}
+                      <Link href="/shipping-policy" className="text-[#173F32] hover:underline">
+                        Shipping
+                      </Link>{' '}
+                      &amp;{' '}
+                      <Link href="/returns-policy" className="text-[#173F32] hover:underline">
+                        Returns
+                      </Link>
+                      ) for this order. <span className="text-[#9E2A2B] font-semibold">*</span>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 text-xs text-[#3C463F] cursor-pointer">
+                    <input
+                      id="checkout-marketing-consent"
+                      type="checkbox"
+                      checked={marketingConsent}
+                      onChange={(e) => setMarketingConsent(e.target.checked)}
+                      className="mt-0.5 rounded border-[#B8AE9A] text-[#173F32] focus:ring-[#173F32]"
+                    />
+                    <span className="leading-relaxed">
+                      I would like to receive promotional updates and offers from MK Traders.{' '}
+                      <span className="text-[#6B746D]">(Optional)</span>
+                    </span>
+                  </label>
                 </div>
 
                 {!isAuthenticated && (

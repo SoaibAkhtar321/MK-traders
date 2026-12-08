@@ -1,3 +1,13 @@
+import {
+  CONSENT_PURPOSES,
+  LEGAL_POLICY_VERSION,
+  type ConsentCategory,
+  type ConsentSource,
+  type ConsentStatus,
+  type CustomerConsentRecord,
+  type CustomerConsentSummary,
+} from '../../src/config/legal';
+import { sha256Hex } from './crypto';
 import { isProductionEnv } from './env';
 import type {
   Env,
@@ -50,7 +60,8 @@ export type AuditEntityType =
   | 'auth'
   | 'media'
   | 'product_review'
-  | 'push';
+  | 'push'
+  | 'consent';
 
 export interface AuditLogEntry {
   id: string;
@@ -286,6 +297,21 @@ export interface WorkerRuntimeState {
   customerProfiles: Map<string, Record<string, unknown>>;
   customerAddresses: Map<string, Record<string, unknown>[]>;
   customerCarts: Map<string, Record<string, unknown>[]>;
+  consentRecords: LocalConsentRecord[];
+}
+
+export interface LocalConsentRecord {
+  id: string;
+  userId: string | null;
+  subjectEmailHash: string | null;
+  referenceId: string | null;
+  category: ConsentCategory;
+  purpose: string;
+  status: ConsentStatus;
+  policyVersion: string;
+  source: ConsentSource;
+  metadata: Record<string, unknown>;
+  createdAt: string;
 }
 
 function createInitialRuntimeState(): WorkerRuntimeState {
@@ -335,6 +361,7 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     customerProfiles: new Map<string, Record<string, unknown>>(),
     customerAddresses: new Map<string, Record<string, unknown>[]>(),
     customerCarts: new Map<string, Record<string, unknown>[]>(),
+    consentRecords: [],
   };
 }
 
@@ -2658,3 +2685,197 @@ export async function recordStockMovement(
 
   return full;
 }
+
+const CONSENT_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function mapConsentRecordToPublic(record: LocalConsentRecord): CustomerConsentRecord {
+  return {
+    id: record.id,
+    userId: record.userId,
+    referenceId: record.referenceId,
+    category: record.category,
+    purpose: record.purpose,
+    status: record.status,
+    policyVersion: record.policyVersion,
+    source: record.source,
+    createdAt: record.createdAt,
+  };
+}
+
+export async function recordCustomerConsent(
+  env: Env,
+  input: {
+    userId?: string | null;
+    email?: string | null;
+    referenceId?: string | null;
+    category: ConsentCategory;
+    status: ConsentStatus;
+    policyVersion?: string | null;
+    source: ConsentSource;
+    metadata?: Record<string, unknown>;
+  },
+): Promise<{ ok: boolean; record: CustomerConsentRecord; persistedToDb: boolean }> {
+  const normalizedEmail =
+    typeof input.email === 'string' && input.email.trim()
+      ? input.email.trim().toLowerCase()
+      : null;
+  const subjectEmailHash = normalizedEmail ? await sha256Hex(normalizedEmail) : null;
+  const policyVersion =
+    typeof input.policyVersion === 'string' && input.policyVersion.trim()
+      ? input.policyVersion.trim().slice(0, 40)
+      : LEGAL_POLICY_VERSION;
+  const purpose = CONSENT_PURPOSES[input.category];
+  const createdAt = new Date().toISOString();
+  const safeUserId =
+    typeof input.userId === 'string' && input.userId.trim() ? input.userId.trim() : null;
+  const isUuidUser = Boolean(safeUserId && CONSENT_UUID_REGEX.test(safeUserId));
+  const safeRefId =
+    typeof input.referenceId === 'string' && input.referenceId.trim()
+      ? input.referenceId.trim().slice(0, 120)
+      : null;
+  const sanitizedMeta = sanitizeAuditValue(input.metadata || {}) as Record<string, unknown>;
+
+  let persistedId = `cns_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  let persistedToDb = false;
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(env, 'consent_records', {
+      method: 'POST',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify({
+        ...(isUuidUser ? { user_id: safeUserId } : {}),
+        subject_email_hash: subjectEmailHash,
+        reference_id: safeRefId,
+        consent_category: input.category,
+        consent_purpose: purpose,
+        status: input.status,
+        policy_version: policyVersion,
+        source: input.source,
+        metadata: sanitizedMeta,
+        created_at: createdAt,
+      }),
+    });
+
+    if (res && res.ok) {
+      persistedToDb = true;
+      const rows = (await res.json().catch(() => [])) as Array<{ id?: string }>;
+      if (Array.isArray(rows) && rows[0]?.id) {
+        persistedId = String(rows[0].id);
+      }
+    } else if (isProductionEnv(env)) {
+      const localRecord: LocalConsentRecord = {
+        id: persistedId,
+        userId: safeUserId,
+        subjectEmailHash,
+        referenceId: safeRefId,
+        category: input.category,
+        purpose,
+        status: input.status,
+        policyVersion,
+        source: input.source,
+        metadata: sanitizedMeta,
+        createdAt,
+      };
+      return {
+        ok: false,
+        record: mapConsentRecordToPublic(localRecord),
+        persistedToDb: false,
+      };
+    }
+  }
+
+  const localRecord: LocalConsentRecord = {
+    id: persistedId,
+    userId: safeUserId,
+    subjectEmailHash,
+    referenceId: safeRefId,
+    category: input.category,
+    purpose,
+    status: input.status,
+    policyVersion,
+    source: input.source,
+    metadata: sanitizedMeta,
+    createdAt,
+  };
+
+  runtimeState.consentRecords.unshift(localRecord);
+  if (runtimeState.consentRecords.length > 1000) {
+    runtimeState.consentRecords = runtimeState.consentRecords.slice(0, 1000);
+  }
+
+  return {
+    ok: true,
+    record: mapConsentRecordToPublic(localRecord),
+    persistedToDb,
+  };
+}
+
+export async function listCustomerConsents(
+  env: Env,
+  userId: string,
+  limit = 50,
+): Promise<{ ok: boolean; records: CustomerConsentRecord[] }> {
+  const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 100);
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      `consent_records?user_id=eq.${encodeURIComponent(userId)}&order=created_at.desc&limit=${safeLimit}`,
+      { method: 'GET' },
+    );
+    if (res && res.ok) {
+      const rows = (await res.json().catch(() => [])) as Array<Record<string, unknown>>;
+      const mapped: CustomerConsentRecord[] = (Array.isArray(rows) ? rows : []).map((row) => ({
+        id: String(row.id || ''),
+        userId: row.user_id ? String(row.user_id) : null,
+        referenceId: row.reference_id ? String(row.reference_id) : null,
+        category: String(row.consent_category || 'terms_and_privacy') as ConsentCategory,
+        purpose: String(row.consent_purpose || ''),
+        status: (row.status === 'withdrawn' ? 'withdrawn' : 'granted') as ConsentStatus,
+        policyVersion: String(row.policy_version || LEGAL_POLICY_VERSION),
+        source: String(row.source || 'account_settings') as ConsentSource,
+        createdAt: String(row.created_at || new Date().toISOString()),
+      }));
+      return { ok: true, records: mapped };
+    }
+    if (isProductionEnv(env)) {
+      return { ok: false, records: [] };
+    }
+  }
+
+  const localMatches = runtimeState.consentRecords
+    .filter((row) => row.userId === userId)
+    .slice(0, safeLimit)
+    .map(mapConsentRecordToPublic);
+  return { ok: true, records: localMatches };
+}
+
+export function buildCustomerConsentSummary(
+  records: CustomerConsentRecord[],
+): CustomerConsentSummary {
+  const sorted = [...records].sort(
+    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+  );
+
+  const latestTerms = sorted.find(
+    (r) => r.category === 'terms_and_privacy' && r.status === 'granted',
+  );
+  const currentVersionAccepted = sorted.find(
+    (r) =>
+      r.category === 'terms_and_privacy' &&
+      r.status === 'granted' &&
+      r.policyVersion === LEGAL_POLICY_VERSION,
+  );
+  const latestMarketing = sorted.find((r) => r.category === 'marketing_communications');
+
+  return {
+    currentPolicyVersion: LEGAL_POLICY_VERSION,
+    hasAcceptedCurrentPolicy: Boolean(currentVersionAccepted),
+    acceptedPolicyVersion: latestTerms?.policyVersion ?? null,
+    acceptedAt: latestTerms?.createdAt ?? null,
+    marketingOptIn: latestMarketing ? latestMarketing.status === 'granted' : false,
+    marketingUpdatedAt: latestMarketing?.createdAt ?? null,
+    history: sorted.slice(0, 25),
+  };
+}
+

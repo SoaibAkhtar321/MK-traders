@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { MessageCircle, Phone, X } from 'lucide-react';
 import {
@@ -8,6 +9,7 @@ import {
   buildTelHref,
   buildWhatsAppChatUrl,
 } from '../config/business';
+import { LEGAL_POLICY_VERSION } from '../config/legal';
 import { CATEGORIES } from '../data/categories';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
@@ -32,6 +34,7 @@ export function QuickQuoteModal() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<TradeEnquiryReceipt | null>(null);
+  const [marketingConsent, setMarketingConsent] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
@@ -39,6 +42,7 @@ export function QuickQuoteModal() {
     if (quoteModal.isOpen) {
       setReceipt(null);
       setErrors({});
+      setMarketingConsent(false);
       if (profile) {
         setContactName((prev) => prev || profile.fullName || '');
         setEmail((prev) => prev || profile.email || '');
@@ -96,6 +100,9 @@ export function QuickQuoteModal() {
         estimatedQuantity: quantity.trim(),
         message: notes.trim() || `Quick quotation request for ${category} (${quantity.trim()}).`,
         turnstileToken,
+        marketingConsent,
+        policyVersion: LEGAL_POLICY_VERSION,
+        consentSource: 'bulk_enquiry',
       },
       accessToken,
     );
@@ -372,6 +379,34 @@ export function QuickQuoteModal() {
                     resetKey={turnstileResetKey}
                     onToken={setTurnstileToken}
                   />
+
+                  <div className="space-y-2.5 pt-1">
+                    <label className="flex items-start gap-2 text-xs text-[#3C463F] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={marketingConsent}
+                        onChange={(e) => setMarketingConsent(e.target.checked)}
+                        className="mt-0.5 rounded border-[#C4B89F] text-[#173F32] focus:ring-[#173F32]"
+                      />
+                      <span className="leading-relaxed">
+                        I would like to receive promotional updates and offers from MK Traders.{' '}
+                        <span className="text-[#6B746D]">(Optional)</span>
+                      </span>
+                    </label>
+
+                    <p className="text-[11px] text-[#4A5248] leading-relaxed">
+                      By submitting this request, you understand that we will use your details to
+                      prepare and respond to your trade quotation in accordance with our{' '}
+                      <Link
+                        href="/privacy-policy"
+                        onClick={closeQuoteModal}
+                        className="text-[#173F32] font-semibold underline underline-offset-2"
+                      >
+                        Privacy Policy
+                      </Link>
+                      .
+                    </p>
+                  </div>
 
                   <TactileButton
                     type="submit"

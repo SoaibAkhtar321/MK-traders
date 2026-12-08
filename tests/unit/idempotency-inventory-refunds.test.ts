@@ -73,6 +73,7 @@ function makeCodOrderRequest(opts: {
     body: JSON.stringify({
       paymentMethod: 'cod',
       shippingMethod: 'domestic_standard',
+      acceptedTerms: true,
       customer: VALID_CUSTOMER,
       orderNotes: opts.orderNotes || '',
       items: [
@@ -867,6 +868,7 @@ describe('database error response sanitization', () => {
       body: JSON.stringify({
         paymentMethod: 'cod',
         shippingMethod: 'domestic_standard',
+        acceptedTerms: true,
         turnstileToken: 'valid-turnstile-token',
         customer: VALID_CUSTOMER,
         items: [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 1 }],

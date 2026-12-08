@@ -24,6 +24,7 @@ import {
   buildWhatsAppChatUrl,
   resolveShowroomLocation,
 } from '../config/business';
+import { LEGAL_POLICY_VERSION } from '../config/legal';
 import { sanitizeBusinessValue } from '../lib/seo';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
@@ -66,6 +67,7 @@ export function ContactPage() {
   const [submitError, setSubmitError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [receipt, setReceipt] = useState<TradeEnquiryReceipt | null>(null);
+  const [marketingConsent, setMarketingConsent] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
@@ -143,6 +145,9 @@ export function ContactPage() {
         packagingPreference: activeTab !== 'general' ? packagingPreference : undefined,
         message,
         turnstileToken,
+        marketingConsent,
+        policyVersion: LEGAL_POLICY_VERSION,
+        consentSource: activeTab === 'general' ? 'contact_form' : 'bulk_enquiry',
       },
       accessToken,
     );
@@ -172,6 +177,7 @@ export function ContactPage() {
     setDestinationPort('');
     setEstimatedQuantity('');
     setMessage('');
+    setMarketingConsent(false);
     setErrors({});
     setSubmitError('');
   };
@@ -493,6 +499,34 @@ export function ContactPage() {
                     resetKey={turnstileResetKey}
                     onToken={setTurnstileToken}
                   />
+
+                  <div className="space-y-3 pt-1">
+                    <label className="flex items-start gap-2.5 text-xs text-[#3C463F] cursor-pointer">
+                      <input
+                        id="contact-marketing-consent"
+                        type="checkbox"
+                        checked={marketingConsent}
+                        onChange={(e) => setMarketingConsent(e.target.checked)}
+                        className="mt-0.5 rounded border-[#C4B89F] text-[#173F32] focus:ring-[#173F32]"
+                      />
+                      <span className="leading-relaxed">
+                        I would like to receive promotional updates and offers from MK Traders.{' '}
+                        <span className="text-[#6B746D]">(Optional)</span>
+                      </span>
+                    </label>
+
+                    <p className="text-xs text-[#4A5248] leading-relaxed">
+                      By submitting this form, you understand that we will use your contact and
+                      enquiry details to respond to your request in accordance with our{' '}
+                      <Link
+                        href="/privacy-policy"
+                        className="text-[#173F32] font-semibold underline underline-offset-2"
+                      >
+                        Privacy Policy
+                      </Link>
+                      .
+                    </p>
+                  </div>
 
                   <TactileButton
                     type="submit"

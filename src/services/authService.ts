@@ -1,4 +1,11 @@
 import type { Session, User } from '@supabase/supabase-js';
+import {
+  LEGAL_POLICY_VERSION,
+  type ConsentCategory,
+  type ConsentSource,
+  type ConsentStatus,
+  type CustomerConsentSummary,
+} from '../config/legal';
 import { isSupabaseClientConfigured, supabase } from '../lib/supabaseClient';
 import type { CartItem, DemoOrderRecord, SavedAddressRecord } from '../types/store';
 
@@ -44,6 +51,40 @@ export interface TotpEnrollmentData {
 }
 
 const POST_AUTH_REDIRECT_KEY = 'mk_traders_post_auth_redirect_v1';
+const PENDING_OAUTH_CONSENT_KEY = 'mk_traders_pending_oauth_consent_v1';
+
+export interface PendingOAuthConsent {
+  policyVersion: string;
+  marketingConsent: boolean;
+  source: ConsentSource;
+}
+
+export function storePendingOAuthConsent(consent: PendingOAuthConsent): void {
+  if (typeof window === 'undefined') return;
+  try {
+    sessionStorage.setItem(PENDING_OAUTH_CONSENT_KEY, JSON.stringify(consent));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function consumePendingOAuthConsent(): PendingOAuthConsent | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(PENDING_OAUTH_CONSENT_KEY);
+    sessionStorage.removeItem(PENDING_OAUTH_CONSENT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingOAuthConsent>;
+    if (typeof parsed.policyVersion !== 'string') return null;
+    return {
+      policyVersion: parsed.policyVersion,
+      marketingConsent: parsed.marketingConsent === true,
+      source: parsed.source || 'oauth_acknowledgement',
+    };
+  } catch {
+    return null;
+  }
+}
 
 const PENDING_MSG =
   'Live Supabase authentication is not yet connected in this environment. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to enable real account sign-in, or continue shopping as a guest.';
@@ -443,6 +484,9 @@ export const authService = {
     password: string;
     companyName?: string;
     turnstileToken?: string | null;
+    acceptedTerms: boolean;
+    marketingConsent?: boolean;
+    policyVersion?: string;
   }): Promise<AuthActionResult<AuthUserProfile>> {
     if (!supabase) {
       return { ok: false, integrationPending: true, error: PENDING_MSG };
@@ -463,6 +507,9 @@ export const authService = {
           companyName: payload.companyName?.trim() || '',
           emailRedirectTo,
           turnstileToken: payload.turnstileToken || undefined,
+          acceptedTerms: payload.acceptedTerms === true,
+          marketingConsent: payload.marketingConsent === true,
+          policyVersion: payload.policyVersion || LEGAL_POLICY_VERSION,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -905,6 +952,64 @@ export const customerApi = {
       return res.ok;
     } catch {
       return false;
+    }
+  },
+
+  async getConsents(accessToken: string): Promise<AuthActionResult<CustomerConsentSummary>> {
+    try {
+      const res = await fetch('/api/customer/consents', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code,
+          error: data?.error || 'Could not load privacy preferences.',
+        };
+      }
+      return { ok: true, data: data.consents as CustomerConsentSummary };
+    } catch {
+      return { ok: false, error: 'Network error while loading privacy preferences.' };
+    }
+  },
+
+  async recordConsent(
+    accessToken: string,
+    payload: {
+      category?: ConsentCategory;
+      status?: ConsentStatus;
+      acceptCurrentPolicy?: boolean;
+      marketingConsent?: boolean;
+      policyVersion?: string;
+      source?: ConsentSource;
+    },
+  ): Promise<AuthActionResult<CustomerConsentSummary>> {
+    try {
+      const res = await fetch('/api/customer/consents', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          ...payload,
+          policyVersion: payload.policyVersion || LEGAL_POLICY_VERSION,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code,
+          error: data?.error || 'Could not save your preference.',
+        };
+      }
+      return { ok: true, data: data.consents as CustomerConsentSummary };
+    } catch {
+      return { ok: false, error: 'Network error while saving your preference.' };
     }
   },
 };

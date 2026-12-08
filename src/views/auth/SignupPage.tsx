@@ -18,9 +18,14 @@ import {
   TurnstileWidget,
   isTurnstileClientConfigured,
 } from '../../components/TurnstileWidget';
+import { LEGAL_POLICY_VERSION } from '../../config/legal';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
-import { authService, sanitizeRedirectPath } from '../../services/authService';
+import {
+  authService,
+  sanitizeRedirectPath,
+  storePendingOAuthConsent,
+} from '../../services/authService';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -55,6 +60,7 @@ export function SignupPage() {
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [marketingConsent, setMarketingConsent] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
@@ -102,7 +108,7 @@ export function SignupPage() {
       return;
     }
     if (!acceptedTerms) {
-      setError('Please accept the Terms & Conditions and Privacy Policy to continue.');
+      setError('Please agree to the Terms and Conditions and Privacy Policy to continue.');
       return;
     }
 
@@ -118,6 +124,9 @@ export function SignupPage() {
       phone: trimmedPhone,
       password,
       turnstileToken,
+      acceptedTerms: true,
+      marketingConsent,
+      policyVersion: LEGAL_POLICY_VERSION,
     });
     setSubmitting(false);
 
@@ -143,6 +152,17 @@ export function SignupPage() {
   const handleGoogleSignUp = async () => {
     setError('');
     setIntegrationNotice('');
+    if (!acceptedTerms) {
+      setError(
+        'Please agree to the Terms and Conditions and Privacy Policy below before signing up with Google.',
+      );
+      return;
+    }
+    storePendingOAuthConsent({
+      policyVersion: LEGAL_POLICY_VERSION,
+      marketingConsent,
+      source: 'oauth_acknowledgement',
+    });
     setGoogleLoading(true);
     const result = await authService.signInWithGoogleOAuth(returnTo);
     setGoogleLoading(false);
@@ -367,25 +387,43 @@ export function SignupPage() {
               </div>
             </div>
 
-            <label className="flex items-start gap-2.5 text-xs text-[#2E352D] cursor-pointer pt-1">
-              <input
-                type="checkbox"
-                checked={acceptedTerms}
-                onChange={(e) => setAcceptedTerms(e.target.checked)}
-                className="mt-0.5 rounded border-[#C4B89F] text-[#173F32] focus:ring-[#173F32]"
-              />
-              <span>
-                I agree to the{' '}
-                <Link href="/terms" className="text-[#173F32] font-medium hover:underline">
-                  Terms &amp; Conditions
-                </Link>{' '}
-                and{' '}
-                <Link href="/privacy-policy" className="text-[#173F32] font-medium hover:underline">
-                  Privacy Policy
-                </Link>
-                .
-              </span>
-            </label>
+            <div className="space-y-3 pt-1">
+              <label className="flex items-start gap-2.5 text-xs text-[#1F2620] cursor-pointer">
+                <input
+                  id="signup-accept-terms"
+                  type="checkbox"
+                  checked={acceptedTerms}
+                  onChange={(e) => setAcceptedTerms(e.target.checked)}
+                  required
+                  className="mt-0.5 rounded border-[#C4B89F] text-[#173F32] focus:ring-[#173F32]"
+                />
+                <span className="leading-relaxed">
+                  I agree to the{' '}
+                  <Link href="/terms" className="text-[#173F32] font-semibold underline underline-offset-2 hover:text-[#102B24]">
+                    Terms and Conditions
+                  </Link>{' '}
+                  and acknowledge that I have read the{' '}
+                  <Link href="/privacy-policy" className="text-[#173F32] font-semibold underline underline-offset-2 hover:text-[#102B24]">
+                    Privacy Policy
+                  </Link>
+                  . <span className="text-[#9E2A2B] font-semibold">*</span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 text-xs text-[#3C463F] cursor-pointer">
+                <input
+                  id="signup-marketing-consent"
+                  type="checkbox"
+                  checked={marketingConsent}
+                  onChange={(e) => setMarketingConsent(e.target.checked)}
+                  className="mt-0.5 rounded border-[#C4B89F] text-[#173F32] focus:ring-[#173F32]"
+                />
+                <span className="leading-relaxed">
+                  I would like to receive promotional updates and offers from MK Traders.{' '}
+                  <span className="text-[#6B746D]">(Optional — withdraw anytime in Account Settings.)</span>
+                </span>
+              </label>
+            </div>
 
             <TurnstileWidget
               action="signup"

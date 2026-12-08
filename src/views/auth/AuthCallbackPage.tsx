@@ -8,7 +8,11 @@ import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { exchangeAuthCodeOnce } from '../../lib/authCodeExchange';
 import { supabase } from '../../lib/supabaseClient';
-import { consumePostAuthRedirect } from '../../services/authService';
+import {
+  consumePendingOAuthConsent,
+  consumePostAuthRedirect,
+  customerApi,
+} from '../../services/authService';
 
 export function AuthCallbackPage() {
   usePageMeta({
@@ -66,6 +70,16 @@ export function AuthCallbackPage() {
             );
           }
           return;
+        }
+
+        const pendingConsent = consumePendingOAuthConsent();
+        if (pendingConsent && data.session.access_token) {
+          await customerApi.recordConsent(data.session.access_token, {
+            acceptCurrentPolicy: true,
+            ...(pendingConsent.marketingConsent ? { marketingConsent: true } : {}),
+            policyVersion: pendingConsent.policyVersion,
+            source: pendingConsent.source,
+          });
         }
 
         await refreshAuth();
