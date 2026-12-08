@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import { AlertCircle, CheckCircle2, Eye, EyeOff, Lock } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
+import { exchangeAuthCodeOnce } from '../../lib/authCodeExchange';
 import { supabase } from '../../lib/supabaseClient';
 import { authService } from '../../services/authService';
 
@@ -55,7 +56,7 @@ export function ResetPasswordPage() {
 
         const code = searchParams.get('code');
         if (code) {
-          const { error: exchangeError } = await client.auth.exchangeCodeForSession(code);
+          const { error: exchangeError } = await exchangeAuthCodeOnce(client, code);
           window.history.replaceState({}, document.title, window.location.pathname);
           if (exchangeError) {
             if (!active) return;

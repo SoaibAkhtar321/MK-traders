@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import { AlertCircle, Loader2 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
+import { exchangeAuthCodeOnce } from '../../lib/authCodeExchange';
 import { supabase } from '../../lib/supabaseClient';
 import { consumePostAuthRedirect } from '../../services/authService';
 
@@ -48,11 +49,13 @@ export function AuthCallbackPage() {
         }
 
         if (code) {
-          const { error: exchangeErr } = await supabase.auth.exchangeCodeForSession(code);
+          const { error: exchangeErr } = await exchangeAuthCodeOnce(supabase, code);
           if (exchangeErr) {
             if (active) setError(exchangeErr.message);
             return;
           }
+          // The one-time code is spent; remove it from the address bar/history.
+          window.history.replaceState({}, document.title, window.location.pathname);
         }
 
         const { data } = await supabase.auth.getSession();

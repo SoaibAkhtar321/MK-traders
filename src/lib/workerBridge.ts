@@ -102,3 +102,49 @@ export function buildWorkerEnv(
     VAPID_SUBJECT: readStringBinding(cfEnv, fromProcess, 'VAPID_SUBJECT'),
   };
 }
+
+const UNSPECIFIED_BIND_HOSTNAMES = new Set(['0.0.0.0', '[::]', '::']);
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Local-development only: `next dev -H 0.0.0.0` / `next start -H 0.0.0.0` make Next.js build
+ * `request.url` from the wildcard bind address (`http://0.0.0.0:3000/...`) even though the browser
+ * loaded the page from `http://localhost:3000` and sends `Origin: http://localhost:3000`.
+ * The Worker's strict same-origin check compares `Origin` against `new URL(request.url).origin`,
+ * so every mutating `/api/*` call would be denied with `CORS_ORIGIN_DENIED`.
+ *
+ * This restores the real origin ONLY when ALL of the following hold, otherwise the request is
+ * returned untouched:
+ *   - `APP_ENV` is not `production`;
+ *   - `request.url` hostname is a wildcard bind address (never a real hostname);
+ *   - the `Host` header is a loopback name (`localhost`, `127.0.0.1`, `[::1]`).
+ * It never adds origins, never reads `Origin`, and never relaxes the Worker's CORS rules.
+ * Deployed Workers (Cloudflare) always receive a real request URL, so this is a no-op there.
+ */
+export function normalizeLocalBindRequest(request: Request, appEnv?: string): Request {
+  if ((appEnv || 'development').trim().toLowerCase() === 'production') return request;
+
+  let url: URL;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return request;
+  }
+  if (!UNSPECIFIED_BIND_HOSTNAMES.has(url.hostname)) return request;
+
+  const hostHeader = request.headers.get('host')?.trim();
+  if (!hostHeader) return request;
+
+  let hostUrl: URL;
+  try {
+    hostUrl = new URL(`${url.protocol}//${hostHeader}`);
+  } catch {
+    return request;
+  }
+  if (!LOOPBACK_HOSTNAMES.has(hostUrl.hostname) || hostUrl.username || hostUrl.password) {
+    return request;
+  }
+
+  const rewritten = new URL(`${url.pathname}${url.search}`, hostUrl.origin);
+  return new Request(rewritten, request);
+}

@@ -23,7 +23,11 @@ export const supabase: SupabaseClient | null = isSupabaseClientConfigured
       auth: {
         persistSession: isBrowser,
         autoRefreshToken: isBrowser,
-        detectSessionInUrl: isBrowser,
+        // Disabled on purpose: with PKCE, supabase-js would auto-exchange `?code=` on client init and
+        // consume the one-time code_verifier, so the explicit exchange in /auth/callback (and
+        // /reset-password) then fails with "PKCE code verifier not found in storage".
+        // All code exchanges go through `exchangeAuthCodeOnce` (src/lib/authCodeExchange.ts).
+        detectSessionInUrl: false,
         flowType: 'pkce',
       },
     })

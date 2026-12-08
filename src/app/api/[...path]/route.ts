@@ -2,6 +2,7 @@ import { getCloudflareContext } from '@opennextjs/cloudflare';
 import workerHandler from '../../../../worker/index';
 import {
   buildWorkerEnv,
+  normalizeLocalBindRequest,
   readStringBinding,
   type CloudflareEnvRecord,
 } from '../../../lib/workerBridge';
@@ -77,7 +78,8 @@ async function proxyToApiWorker(request: Request): Promise<Response> {
 
   // Mode 2: Direct in-process invocation of `worker/index.ts` with Cloudflare R2 & env bindings
   const workerEnv = buildWorkerEnv(cfEnv);
-  return workerHandler.fetch(request, workerEnv, cfCtx);
+  // Local dev only: undo Next's `0.0.0.0` bind-address request URL so same-origin checks see the real origin.
+  return workerHandler.fetch(normalizeLocalBindRequest(request, workerEnv.APP_ENV), workerEnv, cfCtx);
 }
 
 export async function GET(request: Request): Promise<Response> {
