@@ -258,8 +258,9 @@ export function CheckoutPage() {
         },
         { signal: controller.signal, forceRefresh },
       ).then((res) => {
-        if (cancelled || (!res.ok && res.aborted)) return;
+        if (cancelled) return;
         setQuoteLoading(false);
+        if (!res.ok && res.aborted) return;
         hasFetchedInitialQuoteRef.current = true;
         if (!res.ok) {
           if (res.status !== 429) {
@@ -689,6 +690,10 @@ export function CheckoutPage() {
       ? 'Review Order'
       : isSubmitting
       ? 'Placing Order...'
+      : !quote && quoteLoading
+      ? 'Loading Payment Options...'
+      : !quote && quoteError
+      ? 'Refresh Order Total'
       : !isIndia &&
         (selectedPaymentMethod === 'international_card' || selectedPaymentMethod === 'paypal') &&
         internationalOnlineConfigured
@@ -696,7 +701,7 @@ export function CheckoutPage() {
       : !isIndia
       ? 'Submit Export Quote / Wire Order'
       : selectedPaymentMethod === 'upi' && onlineConfigured
-      ? 'Continue to Live Payment'
+      ? 'Continue to Online Payment'
       : codAvailable
       ? `Place Cash on Delivery Order (${formatPrice(displayTotalINR)})`
       : 'Payment Setup Pending';
@@ -1419,7 +1424,23 @@ export function CheckoutPage() {
                     </span>
                   </div>
 
-                  {isIndia ? (
+                  {!quote && quoteLoading ? (
+                    <div className="p-4 rounded-xl bg-[#FAF8F3] border border-[#DED6C6] flex items-center gap-2.5 text-xs text-[#4A5248]">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#173F32] shrink-0" />
+                      <span>Loading available payment methods...</span>
+                    </div>
+                  ) : !quote && quoteError ? (
+                    <div className="p-4 rounded-xl bg-[#FDF2F2] border border-[#F2C6C6] flex flex-wrap items-center justify-between gap-3 text-xs text-[#8F2424]">
+                      <span>Could not load available payment methods. Please refresh your order total.</span>
+                      <button
+                        type="button"
+                        onClick={() => setQuoteRetryTick((n) => n + 1)}
+                        className="px-3 py-1.5 rounded-lg border border-[#8F2424]/40 bg-white font-semibold text-[#8F2424] hover:bg-[#FDF2F2] cursor-pointer"
+                      >
+                        Refresh Options
+                      </button>
+                    </div>
+                  ) : isIndia ? (
                     <div className="space-y-2.5">
                       {/* Cash on Delivery Option */}
                       <label
@@ -1485,28 +1506,28 @@ export function CheckoutPage() {
                               </span>
                               {onlineConfigured ? (
                                 <span className="px-2 py-0.5 rounded bg-[#EFF7F1] border border-[#C6E2CE] text-[#173F32] text-[10.5px] font-bold">
-                                  Live
+                                  Available
                                 </span>
                               ) : (
                                 <span className="px-2 py-0.5 rounded bg-[#FAF4E8] border border-[#E5D4B3] text-[#7A591C] text-[10.5px] font-bold">
-                                  Payment Setup Pending
+                                  Currently Unavailable
                                 </span>
                               )}
                             </div>
                             <p className="text-xs text-[#4A5248] mt-1">
                               {onlineConfigured
-                                ? 'Pay securely via our configured live payment gateway.'
-                                : 'Live online payment gateway activation (Razorpay) is scheduled for the upcoming payments phase. Use Cash on Delivery for immediate guest ordering.'}
+                                ? 'Pay securely with UPI, Credit/Debit Cards, or Net Banking via Razorpay.'
+                                : 'Online payments are currently unavailable. Use Cash on Delivery to complete your order.'}
                             </p>
                           </div>
                         </div>
                       </label>
 
-                      {!codAvailable && !onlineConfigured && (
+                      {Boolean(quote) && !codAvailable && !onlineConfigured && (
                         <div className="p-4 rounded-xl bg-[#FAF4E8] border border-[#E5D4B3] text-xs text-[#6B4C1A] space-y-1.5">
-                          <p className="font-bold text-[#141914]">Checkout Payment Setup Pending</p>
+                          <p className="font-bold text-[#141914]">No Payment Method Available Online</p>
                           <p>
-                            Neither Cash on Delivery nor a live online payment gateway is available for this order total. Contact MK Traders directly on{' '}
+                            Neither Cash on Delivery nor online payment is available for this order total. Contact MK Traders directly on{' '}
                             <a
                               href={`tel:${businessSettings.phoneNumber.replace(/[^+\d]/g, '')}`}
                               className="font-bold text-[#173F32] underline"
@@ -1818,12 +1839,10 @@ export function CheckoutPage() {
                 <dt className="font-bold text-[#141914]">Total Payable</dt>
                 <dd className="text-right">
                   <span className="block text-xl sm:text-2xl font-bold text-[#141914] tabular-nums">
-                    {quoteLoading
-                      ? 'Updating...'
-                      : !isIndia &&
-                        quote?.pricing.presentmentCurrency &&
-                        quote.pricing.presentmentCurrency !== 'INR' &&
-                        typeof quote.pricing.presentmentTotalSubunits === 'number'
+                    {!isIndia &&
+                    quote?.pricing.presentmentCurrency &&
+                    quote.pricing.presentmentCurrency !== 'INR' &&
+                    typeof quote.pricing.presentmentTotalSubunits === 'number'
                       ? formatCurrencyMinorUnits(
                           quote.pricing.presentmentTotalSubunits,
                           quote.pricing.presentmentCurrency,

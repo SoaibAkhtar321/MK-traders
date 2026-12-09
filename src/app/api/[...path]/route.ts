@@ -10,6 +10,47 @@ import {
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
+let cachedLocalDevVars: Record<string, string> | null = null;
+
+async function readLocalDevVarsFallback(): Promise<Record<string, string>> {
+  if (process.env.NODE_ENV !== 'development') return {};
+  if (cachedLocalDevVars) return cachedLocalDevVars;
+  try {
+    const [{ readFileSync, existsSync }, { resolve }] = await Promise.all([
+      import('node:fs'),
+      import('node:path'),
+    ]);
+    const devVarsPath = resolve(process.cwd(), '.dev.vars');
+    if (!existsSync(devVarsPath)) {
+      cachedLocalDevVars = {};
+      return cachedLocalDevVars;
+    }
+    const raw = readFileSync(devVarsPath, 'utf8');
+    const parsed: Record<string, string> = {};
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      let value = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))
+      ) {
+        value = value.slice(1, -1);
+      }
+      if (key && value) {
+        parsed[key] = value;
+      }
+    }
+    cachedLocalDevVars = parsed;
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
 async function resolveCloudflareContext(): Promise<{
   env: CloudflareEnvRecord | undefined;
   ctx: { waitUntil?: (promise: Promise<unknown>) => void } | undefined;
@@ -36,10 +77,13 @@ async function resolveCloudflareContext(): Promise<{
  */
 async function proxyToApiWorker(request: Request): Promise<Response> {
   const { env: cfEnv, ctx: cfCtx } = await resolveCloudflareContext();
+  const localDevVars = !cfEnv ? await readLocalDevVarsFallback() : {};
+  const mergedProcessEnv: NodeJS.ProcessEnv =
+    Object.keys(localDevVars).length > 0 ? { ...localDevVars, ...process.env } : process.env;
 
   // Mode 1: Explicit external API Worker URL (strictly validated origin, no credentials, no self-loop)
   const configuredApiUrl = (
-    readStringBinding(cfEnv, process.env, 'API_WORKER_URL') || ''
+    readStringBinding(cfEnv, mergedProcessEnv, 'API_WORKER_URL') || ''
   )
     .trim()
     .replace(/\/+$/, '');
@@ -48,7 +92,7 @@ async function proxyToApiWorker(request: Request): Promise<Response> {
     let parsedApiOrigin: URL | null = null;
     try {
       const candidate = new URL(configuredApiUrl);
-      const appEnv = (readStringBinding(cfEnv, process.env, 'APP_ENV') || process.env.NODE_ENV || '').toLowerCase();
+      const appEnv = (readStringBinding(cfEnv, mergedProcessEnv, 'APP_ENV') || process.env.NODE_ENV || '').toLowerCase();
       const isProd = appEnv === 'production';
       const allowedProtocol = candidate.protocol === 'https:' || (!isProd && candidate.protocol === 'http:');
       if (allowedProtocol && !candidate.username && !candidate.password) {
@@ -77,7 +121,7 @@ async function proxyToApiWorker(request: Request): Promise<Response> {
   }
 
   // Mode 2: Direct in-process invocation of `worker/index.ts` with Cloudflare R2 & env bindings
-  const workerEnv = buildWorkerEnv(cfEnv);
+  const workerEnv = buildWorkerEnv(cfEnv, mergedProcessEnv);
   // Local dev only: undo Next's `0.0.0.0` bind-address request URL so same-origin checks see the real origin.
   return workerHandler.fetch(normalizeLocalBindRequest(request, workerEnv.APP_ENV), workerEnv, cfCtx);
 }

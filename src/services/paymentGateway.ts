@@ -385,6 +385,39 @@ export async function fetchPaymentGatewayConfig(options?: {
   return requestPromise;
 }
 
+function awaitOrderQuoteWithSignal(
+  promise: Promise<OrderQuoteResult>,
+  signal?: AbortSignal,
+): Promise<OrderQuoteResult> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.resolve({
+      ok: false,
+      status: 0,
+      aborted: true,
+      error: 'Pricing request cancelled.',
+    });
+  }
+
+  return new Promise<OrderQuoteResult>((resolve) => {
+    const onAbort = () => {
+      resolve({
+        ok: false,
+        status: 0,
+        aborted: true,
+        error: 'Pricing request cancelled.',
+      });
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then((result) => {
+      signal.removeEventListener('abort', onAbort);
+      if (!signal.aborted) {
+        resolve(result);
+      }
+    });
+  });
+}
+
 export async function fetchAuthoritativeOrderQuote(
   payload: {
     items: Pick<
@@ -398,6 +431,15 @@ export async function fetchAuthoritativeOrderQuote(
   },
   options?: { signal?: AbortSignal; forceRefresh?: boolean },
 ): Promise<OrderQuoteResult> {
+  if (options?.signal?.aborted) {
+    return {
+      ok: false,
+      status: 0,
+      aborted: true,
+      error: 'Pricing request cancelled.',
+    };
+  }
+
   const now = Date.now();
   const cacheKey = buildOrderQuoteCacheKey(payload);
 
@@ -415,14 +457,14 @@ export async function fetchAuthoritativeOrderQuote(
       status: 429,
       code: 'RATE_LIMITED',
       retryAfterSeconds: remainingSec,
-      error: `Pricing verification is temporarily rate-limited. Please wait ${remainingSec} seconds and try again.`,
+      error: `Too many requests right now. Please wait ${remainingSec} seconds and try again.`,
     };
   }
 
   if (!options?.forceRefresh) {
     const inFlight = orderQuoteInFlight.get(cacheKey);
     if (inFlight) {
-      return inFlight;
+      return awaitOrderQuoteWithSignal(inFlight, options?.signal);
     }
   }
 
@@ -440,13 +482,14 @@ export async function fetchAuthoritativeOrderQuote(
     currency: normalizedCountry === 'IN' ? 'INR' : payload.currency,
   };
 
+  // Keep the shared in-flight HTTP request decoupled from any single caller's AbortSignal
+  // so React Strict Mode double-mount cleanup cannot abort a shared request reused by mount #2.
   const requestPromise: Promise<OrderQuoteResult> = (async () => {
     try {
       const res = await fetch('/api/orders/quote', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
-        signal: options?.signal,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -467,14 +510,14 @@ export async function fetchAuthoritativeOrderQuote(
             retryAfterSeconds,
             error:
               data?.error ||
-              `Too many pricing requests. Please wait ${retryAfterSeconds} seconds before retrying.`,
+              `Too many requests right now. Please wait ${retryAfterSeconds} seconds before trying again.`,
           };
         }
         return {
           ok: false,
           status: res.status,
           code: data?.code,
-          error: data?.error || 'Could not verify order pricing with server.',
+          error: data?.error || 'Could not calculate your order total. Please try again.',
         };
       }
       const quoteData = data as AuthoritativeOrderQuoteResponse;
@@ -483,19 +526,11 @@ export async function fetchAuthoritativeOrderQuote(
         expiresAt: Date.now() + ORDER_QUOTE_TTL_MS,
       });
       return { ok: true, data: quoteData };
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return {
-          ok: false,
-          status: 0,
-          aborted: true,
-          error: 'Pricing request cancelled.',
-        };
-      }
+    } catch {
       return {
         ok: false,
         status: 0,
-        error: 'Unable to reach order pricing service right now. Please try again.',
+        error: 'Unable to calculate order total right now. Please check your connection and try again.',
       };
     }
   })();
@@ -506,7 +541,7 @@ export async function fetchAuthoritativeOrderQuote(
       orderQuoteInFlight.delete(cacheKey);
     }
   });
-  return requestPromise;
+  return awaitOrderQuoteWithSignal(requestPromise, options?.signal);
 }
 
 export async function createGuestOrder(

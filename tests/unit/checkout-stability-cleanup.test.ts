@@ -84,6 +84,79 @@ describe('checkout stability, request deduplication, 429 handling & storefront c
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('does not let an aborted first caller poison the shared in-flight quote for a second mount (React Strict Mode)', async () => {
+    let resolveFetch!: (res: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    const payload = {
+      items: [{ productId: 'prod-honey-raw', variantId: 'v-honey-raw-5kg', quantity: 1 }],
+      shippingMethod: 'domestic_standard' as const,
+      countryCode: 'IN',
+      currency: 'INR' as const,
+    };
+
+    const controller1 = new AbortController();
+    const controller2 = new AbortController();
+
+    // Simulate React Strict Mode: mount 1 starts fetch, immediately unmounts & aborts,
+    // then mount 2 synchronously calls fetchAuthoritativeOrderQuote for the same payload.
+    const mount1Promise = fetchAuthoritativeOrderQuote(payload, { signal: controller1.signal });
+    controller1.abort();
+    const mount2Promise = fetchAuthoritativeOrderQuote(payload, { signal: controller2.signal });
+
+    const mount1Res = await mount1Promise;
+    expect(mount1Res.ok).toBe(false);
+    if (!mount1Res.ok) {
+      expect(mount1Res.aborted).toBe(true);
+    }
+
+    resolveFetch(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          items: [],
+          pricing: {
+            subtotalINR: 1850,
+            volumeSavingsINR: 0,
+            discountINR: 0,
+            promoCode: null,
+            shippingMethod: 'domestic_standard',
+            shippingLabel: 'Domestic Delivery (India)',
+            shippingINR: null,
+            taxRatePercent: 5,
+            taxINR: 93,
+            totalINR: 1943,
+            currency: 'INR',
+            presentmentCurrency: 'INR',
+            presentmentTotalSubunits: 194300,
+          },
+          paymentAvailability: {
+            mode: 'sandbox',
+            onlinePaymentsConfigured: false,
+            internationalOnlinePaymentsConfigured: false,
+            codEnabled: true,
+            codAvailableForOrder: true,
+            codMaxOrderINR: 50000,
+            bankTransferConfigured: false,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const mount2Res = await mount2Promise;
+    expect(mount2Res.ok).toBe(true);
+    if (mount2Res.ok) {
+      expect(mount2Res.data.pricing.totalINR).toBe(1943);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('handles HTTP 429 on /api/orders/quote gracefully without retry loops', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(

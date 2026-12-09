@@ -313,7 +313,8 @@ export function PaymentPage() {
       },
       { signal: controller.signal },
     ).then((res) => {
-      if (!active || (!res.ok && res.aborted)) return;
+      if (!active) return;
+      if (!res.ok && res.aborted) return;
       if (res.ok) {
         lastFetchedQuoteKeyRef.current = quotePayloadKey;
         setServerQuote(res.data);
@@ -341,7 +342,7 @@ export function PaymentPage() {
     if (!paypalReturnFlag || !paypalTokenParam) return;
     let active = true;
     setIsProcessing(true);
-    setStatusMessage('Capturing & verifying your PayPal payment on server...');
+    setStatusMessage('Confirming your PayPal payment...');
     verifyPaymentOrder({ gatewayOrderId: paypalTokenParam }, accessToken).then((verifyRes) => {
       if (!active) return;
       setIsProcessing(false);
