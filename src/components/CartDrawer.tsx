@@ -3,7 +3,6 @@
 import Link from 'next/link';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { AlertTriangle, Minus, Plus, ShoppingBag, Trash2, X } from 'lucide-react';
-import { BUSINESS_CONFIG } from '../config/business';
 import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useStore } from '../context/StoreContext';
 import { EASE_EDITORIAL } from './MotionPrimitives';
@@ -15,7 +14,6 @@ export function CartDrawer() {
     hasUnavailableCartItems,
     cartCount,
     subtotalINR,
-    volumeSavingsINR,
     region,
     isCartDrawerOpen,
     closeCartDrawer,
@@ -24,11 +22,6 @@ export function CartDrawer() {
     formatPrice,
   } = useStore();
   const prefersReduced = useReducedMotion();
-
-  const remainingForFreeShipping = Math.max(
-    0,
-    BUSINESS_CONFIG.domesticShipping.freeThresholdINR - subtotalINR,
-  );
 
   return (
     <AnimatePresence>
@@ -73,23 +66,11 @@ export function CartDrawer() {
               </button>
             </div>
 
-            {reconciledCartItems.length > 0 && (
+            {reconciledCartItems.length > 0 && !region.isDomestic && (
               <div className="px-5 sm:px-6 py-3 bg-[#ECE4D5] border-b border-[#DED6C6] text-xs text-[#252821]">
-                {region.isDomestic ? (
-                  remainingForFreeShipping > 0 ? (
-                    <span>
-                      Add <strong className="tabular-nums">{formatPrice(remainingForFreeShipping)}</strong> more for free standard domestic shipping.
-                    </span>
-                  ) : (
-                    <span className="font-medium text-[#173F32]">
-                      Eligible for free standard domestic shipping.
-                    </span>
-                  )
-                ) : (
-                  <span>
-                    Display currency: <strong>{region.currency}</strong> ({region.countryName}). Export freight is quoted separately.
-                  </span>
-                )}
+                <span>
+                  Display currency: <strong>{region.currency}</strong> ({region.countryName}). Export freight is quoted separately.
+                </span>
               </div>
             )}
 
@@ -186,24 +167,15 @@ export function CartDrawer() {
                             </p>
                           )}
 
-                          {!isUnavailable && item.volumeDiscountPercent > 0 && (
-                            <p className="text-[11px] font-semibold text-[#173F32] mt-0.5">
-                              {item.volumeDiscountPercent}% volume tier applied
-                            </p>
-                          )}
-
                           <div className="mt-3 flex items-center justify-between gap-2">
                             {!isUnavailable ? (
                               <div className="inline-flex items-center border border-[#DED6C6] bg-white rounded-md overflow-hidden">
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    item.quantity <= minQty
-                                      ? removeItem(item.variantId)
-                                      : updateQuantity(item.variantId, item.quantity - 1)
-                                  }
+                                  disabled={item.quantity <= minQty}
+                                  onClick={() => updateQuantity(item.variantId, Math.max(minQty, item.quantity - 1))}
                                   aria-label="Decrease quantity"
-                                  className="w-8 h-8 flex items-center justify-center text-[#252821] hover:bg-[#ECE4D5] cursor-pointer"
+                                  className="w-8 h-8 flex items-center justify-center text-[#252821] hover:bg-[#ECE4D5] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                                 >
                                   <Minus className="w-3.5 h-3.5" />
                                 </button>
@@ -244,12 +216,6 @@ export function CartDrawer() {
                   <p className="text-xs font-semibold text-[#9E2A2B] bg-[#FDF2F2] border border-[#F2C6C6] rounded-lg px-3 py-2">
                     Remove or update unavailable items in your cart before checkout.
                   </p>
-                )}
-                {volumeSavingsINR > 0 && (
-                  <div className="flex items-center justify-between text-xs text-[#173F32] font-semibold">
-                    <span>Volume Tier Savings</span>
-                    <span className="tabular-nums">-{formatPrice(volumeSavingsINR)}</span>
-                  </div>
                 )}
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-[#262D25]">Subtotal</span>

@@ -1026,7 +1026,9 @@ export function AccountPage() {
                                   <span>Shipping</span>
                                   <span className="tabular-nums">
                                     {order.shippingINR === null
-                                      ? 'Quoted'
+                                      ? order.customer.countryCode === 'IN'
+                                        ? 'Confirmed on dispatch'
+                                        : 'Quoted Separately'
                                       : order.shippingINR === 0
                                       ? 'Free'
                                       : formatPrice(order.shippingINR)}

@@ -1,7 +1,6 @@
 import {
   BUSINESS_CONFIG,
   areBankTransferDetailsConfigured,
-  isDemoPromosEnabled,
 } from '../../src/config/business';
 import {
   convertInrMajorToCurrencyMinor,
@@ -12,7 +11,7 @@ import {
   type SupportedCurrencyCode,
 } from '../../src/config/currency';
 import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
-import { getApplicableVolumeDiscount, PRODUCTS } from '../../src/data/products';
+import { PRODUCTS } from '../../src/data/products';
 import type { Product, ProductVariant } from '../../src/types/store';
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
 import { assertProductionPersistence, isProductionEnv } from '../lib/env';
@@ -500,7 +499,7 @@ export async function validateAndPriceOrderItems(
   const verifiedItems: VerifiedOrderItem[] = [];
   const cumulativeQtyByProduct = new Map<string, number>();
   let subtotalINR = 0;
-  let volumeSavingsINR = 0;
+  const volumeSavingsINR = 0;
 
   for (const rawItem of rawItems) {
     if (!rawItem || typeof rawItem !== 'object') {
@@ -597,12 +596,11 @@ export async function validateAndPriceOrderItems(
       };
     }
 
-    const volDiscount = getApplicableVolumeDiscount(catalogVariant.volumeDiscounts, qty);
-    const unitPriceINR = Math.round(catalogVariant.priceINR * (1 - volDiscount / 100));
+    const volDiscount = 0;
+    const unitPriceINR = catalogVariant.priceINR;
     const lineTotalINR = unitPriceINR * qty;
 
     subtotalINR += lineTotalINR;
-    volumeSavingsINR += Math.max(0, (catalogVariant.priceINR - unitPriceINR) * qty);
 
     const selectedSize =
       typeof item.selectedSize === 'string' && item.selectedSize.trim()
@@ -652,46 +650,26 @@ export async function validateAndPriceOrderItems(
     });
   }
 
-  const rawPromo = (options.promoCode || '').trim().toUpperCase();
-  const promosAllowed = isDemoPromosEnabled(env.ENABLE_DEMO_PROMOS, isProductionEnv(env));
-  const promoRule =
-    rawPromo && promosAllowed ? BUSINESS_CONFIG.demoPromoCodes[rawPromo] : undefined;
-  const discountINR = promoRule ? Math.round((subtotalINR * promoRule.percentOff) / 100) : 0;
-  const appliedPromoCode = promoRule ? rawPromo : null;
+  const discountINR = 0;
+  const appliedPromoCode: string | null = null;
 
   const isIndia = options.countryCode === 'IN';
   const explicitInternational =
     options.shippingMethod === 'international_quote' ||
     options.shippingMethod === 'export_freight_quote';
-  let resolvedShippingMethod =
+  const resolvedShippingMethod =
+    isIndia && !explicitInternational ? 'domestic_standard' : 'international_quote';
+  const shippingLabel =
     isIndia && !explicitInternational
-      ? options.shippingMethod === 'domestic_express'
-        ? 'domestic_express'
-        : 'domestic_standard'
-      : 'international_quote';
-  let shippingLabel = 'Standard Domestic Courier (India)';
-  let shippingINR: number | null = 0;
-
-  if (!isIndia || explicitInternational) {
-    resolvedShippingMethod = 'international_quote';
-    shippingLabel = 'International Export Freight (Quoted Separately)';
-    shippingINR = null;
-  } else if (resolvedShippingMethod === 'domestic_express') {
-    shippingLabel = 'Priority Express Parcel (India)';
-    shippingINR = BUSINESS_CONFIG.domesticShipping.expressRateINR;
-  } else {
-    shippingLabel = 'Standard Domestic Courier (India)';
-    shippingINR =
-      subtotalINR >= BUSINESS_CONFIG.domesticShipping.freeThresholdINR
-        ? 0
-        : BUSINESS_CONFIG.domesticShipping.standardRateINR;
-  }
+      ? 'Domestic Delivery (India)'
+      : 'International Export Freight (Quoted Separately)';
+  const shippingINR: number | null = null;
 
   const taxableAmount = Math.max(0, subtotalINR - discountINR);
   const taxRatePercent = isIndia ? BUSINESS_CONFIG.domesticShipping.estimatedGstPercent : 0;
   const taxINR =
     isIndia && taxRatePercent > 0 ? Math.round((taxableAmount * taxRatePercent) / 100) : 0;
-  const totalINR = Math.max(1, taxableAmount + (shippingINR ?? 0) + taxINR);
+  const totalINR = Math.max(1, taxableAmount + taxINR);
 
   return {
     ok: true,

@@ -3869,63 +3869,12 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                   </div>
                 </div>
 
-                {/* Domestic Shipping & GST Controls */}
+                {/* GST Controls */}
                 <div className="pt-4 border-t border-[#EFEAE0] space-y-3">
                   <h3 className="text-sm font-bold text-[#173F32] uppercase tracking-wider">
-                    Domestic Shipping &amp; GST Rules
+                    Tax Estimate Settings
                   </h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    <div>
-                      <label className="block text-xs font-bold text-[#141914] mb-1">
-                        Free Shipping Over (₹)
-                      </label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={settingsForm.freeShippingThresholdINR ?? 2500}
-                        onChange={(e) =>
-                          setSettingsForm((prev) => ({
-                            ...prev,
-                            freeShippingThresholdINR: Number(e.target.value),
-                          }))
-                        }
-                        className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-sm tabular-nums text-[#141914]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-[#141914] mb-1">
-                        Standard Rate (₹)
-                      </label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={settingsForm.standardShippingINR ?? 150}
-                        onChange={(e) =>
-                          setSettingsForm((prev) => ({
-                            ...prev,
-                            standardShippingINR: Number(e.target.value),
-                          }))
-                        }
-                        className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-sm tabular-nums text-[#141914]"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-[#141914] mb-1">
-                        Express Rate (₹)
-                      </label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={settingsForm.expressShippingINR ?? 320}
-                        onChange={(e) =>
-                          setSettingsForm((prev) => ({
-                            ...prev,
-                            expressShippingINR: Number(e.target.value),
-                          }))
-                        }
-                        className="w-full h-10 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB9] text-sm tabular-nums text-[#141914]"
-                      />
-                    </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-bold text-[#141914] mb-1">
                         GST Estimate (%)

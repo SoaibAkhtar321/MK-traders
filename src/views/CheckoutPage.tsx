@@ -33,7 +33,6 @@ import {
   INTERNATIONAL_COUNTRIES,
   REGIONS,
   areBankTransferDetailsConfigured,
-  isClientDemoPromosEnabled,
 } from '../config/business';
 import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import {
@@ -47,6 +46,7 @@ import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
 import { storeOrderConfirmationHandoff } from '../lib/handoff';
 import {
+  buildOrderQuoteCacheKey,
   createGuestOrder,
   fetchAuthoritativeOrderQuote,
   type AuthoritativeOrderQuoteResponse,
@@ -56,7 +56,6 @@ import {
   BillingAddress,
   CustomerAddress,
   PaymentMethodId,
-  ShippingMethodId,
 } from '../types/store';
 
 type CheckoutStep = 1 | 2 | 3;
@@ -88,9 +87,6 @@ export function CheckoutPage() {
     reconciledCartItems,
     hasUnavailableCartItems,
     directCheckoutItem,
-    promoCode,
-    applyPromoCode,
-    removePromoCode,
     region,
     setRegionByCurrency,
     account,
@@ -170,29 +166,29 @@ export function CheckoutPage() {
         countryName: customer.countryName,
       },
   );
-  const [shippingMethod, setShippingMethod] = useState<ShippingMethodId>(
-    checkoutDraft?.shippingMethod || (isIndia ? 'domestic_standard' : 'international_quote'),
-  );
+  const shippingMethod = isIndia ? 'domestic_standard' : 'international_quote';
   const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<PaymentMethodId>(
     checkoutDraft?.selectedPaymentMethod || (isIndia ? 'cod' : 'bank_transfer'),
   );
   const [orderNotes, setOrderNotes] = useState(checkoutDraft?.orderNotes || '');
   const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [marketingConsent, setMarketingConsent] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-
-  const [promoInput, setPromoInput] = useState('');
-  const [promoMsg, setPromoMsg] = useState<{ ok: boolean; message: string } | null>(null);
 
   // Authoritative backend order quote
   const [quote, setQuote] = useState<AuthoritativeOrderQuoteResponse | null>(null);
   const [quoteLoading, setQuoteLoading] = useState(false);
   const [quoteError, setQuoteError] = useState<string | null>(null);
+  const [quoteRetryTick, setQuoteRetryTick] = useState(0);
 
   // Stable idempotency key per checkout intent (prevents duplicate orders on double-click/retry)
   const idempotencyKeyRef = useRef<string>(createIdempotencyKey());
+  const submittingRef = useRef<boolean>(false);
+  const lastFetchedQuoteKeyRef = useRef<string | null>(null);
+  const hasFetchedInitialQuoteRef = useRef<boolean>(false);
+  const stepPanelRef = useRef<HTMLDivElement | null>(null);
+
   const itemsFingerprint = useMemo(
     () =>
       activeItems
@@ -201,85 +197,133 @@ export function CheckoutPage() {
     [activeItems],
   );
 
+  const quotePayloadKey = useMemo(() => {
+    if (activeItems.length === 0) return '';
+    return buildOrderQuoteCacheKey({
+      items: activeItems,
+      shippingMethod,
+      countryCode: customer.countryCode,
+      currency: isIndia ? 'INR' : region.currency,
+    });
+  }, [activeItems, shippingMethod, customer.countryCode, isIndia, region.currency]);
+
   useEffect(() => {
     idempotencyKeyRef.current = createIdempotencyKey();
-  }, [itemsFingerprint, shippingMethod, customer.countryCode, promoCode, selectedPaymentMethod]);
+  }, [itemsFingerprint, shippingMethod, customer.countryCode, selectedPaymentMethod]);
 
-  // Fetch authoritative server-verified pricing & payment availability whenever order changes
+  const navigateToStep = (nextStep: CheckoutStep) => {
+    setStep(nextStep);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      requestAnimationFrame(() => {
+        stepPanelRef.current?.focus({ preventScroll: true });
+      });
+    }
+  };
+
+  // Fetch authoritative server-verified pricing & payment availability only when canonical payload changes
   useEffect(() => {
-    if (activeItems.length === 0) {
+    if (!quotePayloadKey) {
+      lastFetchedQuoteKeyRef.current = null;
       setQuote(null);
+      setQuoteLoading(false);
+      setQuoteError(null);
       return;
     }
 
-    let cancelled = false;
-    setQuoteLoading(true);
-    setQuoteError(null);
+    const forceRefresh = quoteRetryTick > 0;
+    if (!forceRefresh && lastFetchedQuoteKeyRef.current === quotePayloadKey) {
+      return;
+    }
 
-    fetchAuthoritativeOrderQuote({
-      items: activeItems.map((i) => ({
-        productId: i.productId,
-        variantId: i.variantId,
-        quantity: i.quantity,
-        selectedSize: i.selectedSize,
-        selectedColor: i.selectedColor,
-      })),
-      shippingMethod: isIndia ? shippingMethod : 'international_quote',
-      countryCode: customer.countryCode,
-      currency: isIndia ? 'INR' : region.currency,
-      promoCode,
-    }).then((res) => {
-      if (cancelled) return;
-      setQuoteLoading(false);
-      if (!res.ok) {
-        setQuote(null);
-        setQuoteError(res.error);
-        return;
-      }
-      setQuote(res.data);
-      // Sync default payment method with genuinely configured backend availability
-      if (customer.countryCode !== 'IN') {
-        const intlOnlineActive = Boolean(
-          res.data.paymentAvailability.internationalOnlinePaymentsConfigured,
-        );
-        const intlInfo = res.data.paymentAvailability.capabilities?.international;
-        const paypalSupportsCurr =
-          Boolean(intlInfo?.paypal) &&
-          (!intlInfo?.paypalCurrencies?.length ||
-            intlInfo.paypalCurrencies.includes(region.currency));
-        const cardSupported = Boolean(intlInfo?.cardsViaRazorpay);
-        setSelectedPaymentMethod((prev) => {
-          if (prev === 'paypal' && paypalSupportsCurr) return 'paypal';
-          if (prev === 'international_card' && cardSupported) return 'international_card';
-          if (intlOnlineActive) {
-            if (cardSupported) return 'international_card';
-            if (paypalSupportsCurr) return 'paypal';
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const runQuoteFetch = () => {
+      setQuoteLoading(true);
+      setQuoteError(null);
+
+      fetchAuthoritativeOrderQuote(
+        {
+          items: activeItems.map((i) => ({
+            productId: i.productId,
+            variantId: i.variantId,
+            quantity: i.quantity,
+            selectedSize: i.selectedSize,
+            selectedColor: i.selectedColor,
+          })),
+          shippingMethod,
+          countryCode: customer.countryCode,
+          currency: isIndia ? 'INR' : region.currency,
+        },
+        { signal: controller.signal, forceRefresh },
+      ).then((res) => {
+        if (cancelled || (!res.ok && res.aborted)) return;
+        setQuoteLoading(false);
+        hasFetchedInitialQuoteRef.current = true;
+        if (!res.ok) {
+          if (res.status !== 429) {
+            setQuote(null);
           }
-          return 'bank_transfer';
-        });
-      } else if (res.data.paymentAvailability.codAvailableForOrder) {
-        setSelectedPaymentMethod((prev) =>
-          prev === 'upi' || prev === 'card' || prev === 'netbanking'
-            ? res.data.paymentAvailability.onlinePaymentsConfigured
-              ? prev
-              : 'cod'
-            : prev === 'bank_transfer' || prev === 'international_card' || prev === 'paypal'
-            ? 'cod'
-            : prev,
-        );
-      } else if (res.data.paymentAvailability.onlinePaymentsConfigured) {
-        setSelectedPaymentMethod('upi');
-      } else if (areBankTransferDetailsConfigured()) {
-        setSelectedPaymentMethod('bank_transfer');
-      } else {
-        setSelectedPaymentMethod('cod');
-      }
-    });
+          setQuoteError(res.error);
+          return;
+        }
+        lastFetchedQuoteKeyRef.current = quotePayloadKey;
+        setQuote(res.data);
+        // Sync default payment method with genuinely configured backend availability
+        if (customer.countryCode !== 'IN') {
+          const intlOnlineActive = Boolean(
+            res.data.paymentAvailability.internationalOnlinePaymentsConfigured,
+          );
+          const intlInfo = res.data.paymentAvailability.capabilities?.international;
+          const paypalSupportsCurr =
+            Boolean(intlInfo?.paypal) &&
+            (!intlInfo?.paypalCurrencies?.length ||
+              intlInfo.paypalCurrencies.includes(region.currency));
+          const cardSupported = Boolean(intlInfo?.cardsViaRazorpay);
+          setSelectedPaymentMethod((prev) => {
+            if (prev === 'paypal' && paypalSupportsCurr) return 'paypal';
+            if (prev === 'international_card' && cardSupported) return 'international_card';
+            if (intlOnlineActive) {
+              if (cardSupported) return 'international_card';
+              if (paypalSupportsCurr) return 'paypal';
+            }
+            return 'bank_transfer';
+          });
+        } else if (res.data.paymentAvailability.codAvailableForOrder) {
+          setSelectedPaymentMethod((prev) =>
+            prev === 'upi' || prev === 'card' || prev === 'netbanking'
+              ? res.data.paymentAvailability.onlinePaymentsConfigured
+                ? prev
+                : 'cod'
+              : prev === 'bank_transfer' || prev === 'international_card' || prev === 'paypal'
+              ? 'cod'
+              : prev,
+          );
+        } else if (res.data.paymentAvailability.onlinePaymentsConfigured) {
+          setSelectedPaymentMethod('upi');
+        } else if (areBankTransferDetailsConfigured()) {
+          setSelectedPaymentMethod('bank_transfer');
+        } else {
+          setSelectedPaymentMethod('cod');
+        }
+      });
+    };
+
+    const delayMs = hasFetchedInitialQuoteRef.current && !forceRefresh ? 180 : 0;
+    const timer = delayMs > 0 ? window.setTimeout(runQuoteFetch, delayMs) : null;
+    if (delayMs === 0) {
+      runQuoteFetch();
+    }
 
     return () => {
       cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [activeItems, itemsFingerprint, isIndia, shippingMethod, customer.countryCode, region.currency, promoCode]);
+    // Intentionally keyed on canonical quotePayloadKey + explicit manual retry tick
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quotePayloadKey, quoteRetryTick]);
 
   if (!isDirectBuyNow && hasUnavailableCartItems) {
     return (
@@ -350,7 +394,6 @@ export function CheckoutPage() {
         countryName: 'India',
         state: INDIAN_STATES.includes(prev.state) ? prev.state : 'Maharashtra',
       }));
-      setShippingMethod('domestic_standard');
     } else {
       const found = INTERNATIONAL_COUNTRIES.find((c) => c.code === code);
       setCustomer((prev) => ({
@@ -359,7 +402,6 @@ export function CheckoutPage() {
         countryName: found ? found.name : 'International',
         state: INDIAN_STATES.includes(prev.state) ? '' : prev.state,
       }));
-      setShippingMethod('international_quote');
     }
   };
 
@@ -432,8 +474,7 @@ export function CheckoutPage() {
   const handleContinueFromStep1 = (e: React.FormEvent) => {
     e.preventDefault();
     if (validateStep1()) {
-      setStep(2);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      navigateToStep(2);
     }
   };
 
@@ -463,8 +504,7 @@ export function CheckoutPage() {
         });
         setSaveAddressForFuture(false);
       }
-      setStep(3);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      navigateToStep(3);
     }
   };
 
@@ -472,16 +512,6 @@ export function CheckoutPage() {
   const localSubtotal = activeItems.reduce((sum, i) => sum + i.unitPriceINR * i.quantity, 0);
   const displayItems = quote ? quote.items : activeItems;
   const displaySubtotalINR = quote ? quote.pricing.subtotalINR : localSubtotal;
-  const displayVolumeSavingsINR = quote ? quote.pricing.volumeSavingsINR : 0;
-  const displayDiscountINR = quote ? quote.pricing.discountINR : 0;
-  const displayShippingINR = quote
-    ? quote.pricing.shippingINR
-    : isIndia
-    ? paymentSandboxService.calculateDomesticShipping(
-        localSubtotal,
-        shippingMethod === 'domestic_express' ? 'domestic_express' : 'domestic_standard',
-      )
-    : null;
   const displayTaxRate = quote
     ? quote.pricing.taxRatePercent
     : isIndia
@@ -490,11 +520,11 @@ export function CheckoutPage() {
   const displayTaxINR = quote
     ? quote.pricing.taxINR
     : isIndia
-    ? Math.round((Math.max(0, displaySubtotalINR - displayDiscountINR) * displayTaxRate) / 100)
+    ? Math.round((displaySubtotalINR * displayTaxRate) / 100)
     : 0;
   const displayTotalINR = quote
     ? quote.pricing.totalINR
-    : Math.max(0, displaySubtotalINR - displayDiscountINR) + (displayShippingINR ?? 0) + displayTaxINR;
+    : displaySubtotalINR + displayTaxINR;
 
   const paymentAvailability = quote?.paymentAvailability;
   const codAvailable = Boolean(paymentAvailability?.codAvailableForOrder);
@@ -521,13 +551,14 @@ export function CheckoutPage() {
       (isIndia && selectedPaymentMethod === 'upi' && onlineConfigured));
 
   const handlePlaceOrder = async () => {
+    if (submittingRef.current) return;
     setSubmitError(null);
     if (!validateStep1()) {
-      setStep(1);
+      navigateToStep(1);
       return;
     }
     if (!validateStep2()) {
-      setStep(2);
+      navigateToStep(2);
       return;
     }
     if (!acceptedTerms) {
@@ -554,12 +585,12 @@ export function CheckoutPage() {
       setCheckoutDraft({
         customer: normalizedCustomer,
         billingAddress: resolvedBilling,
-        shippingMethod: isIndia ? shippingMethod : 'international_quote',
+        shippingMethod,
         selectedPaymentMethod,
         orderNotes,
         isGuestOrder: !isAuthenticated,
         acceptedTerms: true,
-        marketingConsent,
+        marketingConsent: false,
         policyVersion: LEGAL_POLICY_VERSION,
       });
       router.push(isDirectBuyNow ? '/payment?mode=buy-now' : '/payment');
@@ -579,6 +610,7 @@ export function CheckoutPage() {
       return;
     }
 
+    submittingRef.current = true;
     setIsSubmitting(true);
     const res = await createGuestOrder(
       {
@@ -592,18 +624,19 @@ export function CheckoutPage() {
         customer: normalizedCustomer,
         billingAddress: resolvedBilling,
         currency: isIndia ? 'INR' : region.currency,
-        shippingMethod: isIndia ? shippingMethod : 'international_quote',
+        shippingMethod,
         paymentMethod: isIndia ? 'cod' : 'bank_transfer',
-        promoCode: promoCode || null,
+        promoCode: null,
         orderNotes,
         turnstileToken: !isAuthenticated ? turnstileToken : undefined,
         acceptedTerms: true,
-        marketingConsent,
+        marketingConsent: false,
         policyVersion: LEGAL_POLICY_VERSION,
       },
       idempotencyKeyRef.current,
       accessToken,
     );
+    submittingRef.current = false;
     setIsSubmitting(false);
 
     if (!res.ok) {
@@ -612,9 +645,9 @@ export function CheckoutPage() {
         setErrors(res.fieldErrors);
         const step1Fields = ['fullName', 'phone', 'email'];
         if (Object.keys(res.fieldErrors).some((f) => step1Fields.includes(f))) {
-          setStep(1);
+          navigateToStep(1);
         } else {
-          setStep(2);
+          navigateToStep(2);
         }
       }
       setSubmitError(res.error);
@@ -672,7 +705,7 @@ export function CheckoutPage() {
     <>
       <SeoHead
         title={isDirectBuyNow ? 'Direct Buy Now Checkout | MK Traders' : 'Guest Checkout | MK Traders'}
-        description="Complete guest checkout on MK Traders without creating an account. Server-verified pricing and protected order tracking."
+        description="Complete guest checkout on MK Traders without creating an account, with transparent pricing and protected order tracking."
         path="/checkout"
         noIndex
       />
@@ -714,7 +747,7 @@ export function CheckoutPage() {
                   key={s.num}
                   type="button"
                   onClick={() => {
-                    if (s.num < step) setStep(s.num);
+                    if (s.num < step) navigateToStep(s.num);
                   }}
                   disabled={s.num > step}
                   className={`inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 sm:px-4 py-2 rounded-lg text-[11px] sm:text-xs font-semibold transition-colors ${
@@ -738,7 +771,11 @@ export function CheckoutPage() {
       <section className="py-7 sm:py-12 pb-36 md:pb-16 bg-[#F6F1E7]">
         <div className="mk-container grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-9 items-start">
           {/* Left Column: Checkout Steps */}
-          <div className="lg:col-span-7 bg-white border border-[#DED6C6] rounded-xl p-5 sm:p-8">
+          <div
+            ref={stepPanelRef}
+            tabIndex={-1}
+            className="lg:col-span-7 bg-white border border-[#DED6C6] rounded-xl p-5 sm:p-8 focus:outline-none"
+          >
             {submitError && (
               <div
                 role="alert"
@@ -1347,7 +1384,7 @@ export function CheckoutPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setStep(2)}
+                    onClick={() => navigateToStep(2)}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#D4CBB8] bg-white text-xs font-semibold text-[#173F32] hover:border-[#173F32] shrink-0 cursor-pointer"
                   >
                     <Edit3 className="w-3.5 h-3.5" />
@@ -1355,62 +1392,8 @@ export function CheckoutPage() {
                   </button>
                 </div>
 
-                {/* Shipping Method Selection (No fabricated delivery dates) */}
-                {isIndia ? (
-                  <div className="space-y-2.5">
-                    <p className="text-xs font-bold uppercase tracking-wider text-[#252821]">
-                      Domestic Shipping Option
-                    </p>
-
-                    <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-[#DED6C6] bg-[#FAF8F3] cursor-pointer has-[:checked]:border-[#173F32] has-[:checked]:bg-white">
-                      <div className="flex items-start gap-3">
-                        <input
-                          type="radio"
-                          name="shipping-method"
-                          checked={shippingMethod === 'domestic_standard'}
-                          onChange={() => setShippingMethod('domestic_standard')}
-                          className="mt-1 accent-[#173F32]"
-                        />
-                        <div>
-                          <span className="block text-sm font-semibold text-[#141914]">
-                            Standard Domestic Courier (India)
-                          </span>
-                          <span className="block text-xs text-[#4A5248] mt-0.5">
-                            Free on orders above {formatPrice(BUSINESS_CONFIG.domesticShipping.freeThresholdINR)}. Dispatch timeline confirmed upon packing.
-                          </span>
-                        </div>
-                      </div>
-                      <span className="text-sm font-semibold text-[#141914] tabular-nums shrink-0">
-                        {displaySubtotalINR >= BUSINESS_CONFIG.domesticShipping.freeThresholdINR
-                          ? 'Free'
-                          : formatPrice(BUSINESS_CONFIG.domesticShipping.standardRateINR)}
-                      </span>
-                    </label>
-
-                    <label className="flex items-start justify-between gap-3 p-4 rounded-xl border border-[#DED6C6] bg-[#FAF8F3] cursor-pointer has-[:checked]:border-[#173F32] has-[:checked]:bg-white">
-                      <div className="flex items-start gap-3">
-                        <input
-                          type="radio"
-                          name="shipping-method"
-                          checked={shippingMethod === 'domestic_express'}
-                          onChange={() => setShippingMethod('domestic_express')}
-                          className="mt-1 accent-[#173F32]"
-                        />
-                        <div>
-                          <span className="block text-sm font-semibold text-[#141914]">
-                            Priority Express Parcel (India)
-                          </span>
-                          <span className="block text-xs text-[#4A5248] mt-0.5">
-                            Priority warehouse handling and express courier dispatch.
-                          </span>
-                        </div>
-                      </div>
-                      <span className="text-sm font-semibold text-[#141914] tabular-nums shrink-0">
-                        {formatPrice(BUSINESS_CONFIG.domesticShipping.expressRateINR)}
-                      </span>
-                    </label>
-                  </div>
-                ) : (
+                {/* International Export Notice (Domestic shipping options removed until live courier integration is configured) */}
+                {!isIndia && (
                   <div className="p-4 rounded-xl bg-[#FAF4E8] border border-[#E5D4B3] flex items-start gap-3">
                     <AlertCircle className="w-5 h-5 text-[#6B4C1A] shrink-0 mt-0.5" />
                     <div className="text-xs text-[#262D25] leading-relaxed">
@@ -1432,7 +1415,7 @@ export function CheckoutPage() {
                     </p>
                     <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#173F32]">
                       <Lock className="w-3 h-3" />
-                      <span>Server-Verified Total</span>
+                      <span>Secure Checkout</span>
                     </span>
                   </div>
 
@@ -1559,7 +1542,7 @@ export function CheckoutPage() {
                                 </span>
                               </div>
                               <p className="text-xs text-[#4A5248] mt-1">
-                                Pay securely in {region.currency} with 3D Secure 2 (3DS2) verification via Razorpay International. Server locks your final currency and amount on the next screen.
+                                Pay securely in {region.currency} via Razorpay International. Your final currency and amount will be confirmed on the next screen.
                               </p>
                             </div>
                           </div>
@@ -1697,20 +1680,6 @@ export function CheckoutPage() {
                       ) for this order. <span className="text-[#9E2A2B] font-semibold">*</span>
                     </span>
                   </label>
-
-                  <label className="flex items-start gap-2.5 text-xs text-[#3C463F] cursor-pointer">
-                    <input
-                      id="checkout-marketing-consent"
-                      type="checkbox"
-                      checked={marketingConsent}
-                      onChange={(e) => setMarketingConsent(e.target.checked)}
-                      className="mt-0.5 rounded border-[#B8AE9A] text-[#173F32] focus:ring-[#173F32]"
-                    />
-                    <span className="leading-relaxed">
-                      I would like to receive promotional updates and offers from MK Traders.{' '}
-                      <span className="text-[#6B746D]">(Optional)</span>
-                    </span>
-                  </label>
                 </div>
 
                 {!isAuthenticated && (
@@ -1724,7 +1693,7 @@ export function CheckoutPage() {
                 <div className="pt-4 border-t border-[#DED6C6] hidden md:flex items-center justify-between gap-3">
                   <button
                     type="button"
-                    onClick={() => setStep(2)}
+                    onClick={() => navigateToStep(2)}
                     className="px-5 py-2.5 border border-[#DED6C6] rounded-lg text-xs font-semibold text-[#252821] hover:border-[#173F32] cursor-pointer"
                   >
                     Back to Address
@@ -1774,8 +1743,15 @@ export function CheckoutPage() {
             </div>
 
             {quoteError && (
-              <div className="p-3 rounded-lg bg-[#FDF2F2] border border-[#F2C6C6] text-xs text-[#8F2424]">
-                {quoteError}
+              <div className="p-3 rounded-lg bg-[#FDF2F2] border border-[#F2C6C6] text-xs text-[#8F2424] flex flex-wrap items-center justify-between gap-2">
+                <span>{quoteError}</span>
+                <button
+                  type="button"
+                  onClick={() => setQuoteRetryTick((n) => n + 1)}
+                  className="px-2.5 py-1 rounded border border-[#8F2424]/40 bg-white text-[11px] font-semibold text-[#8F2424] hover:bg-[#FDF2F2] cursor-pointer"
+                >
+                  Refresh Total
+                </button>
               </div>
             )}
 
@@ -1814,82 +1790,19 @@ export function CheckoutPage() {
               ))}
             </ul>
 
-            {/* Promo Code Input (shown when promo codes are enabled or one is active) */}
-            {(isClientDemoPromosEnabled() || promoCode) && (
-              <div className="pt-3 border-t border-[#DED6C6] space-y-2">
-                {promoCode ? (
-                  <div className="flex items-center justify-between px-3 py-2 bg-[#EFF7F1] border border-[#C6E2CE] rounded-lg text-xs">
-                    <span className="font-semibold text-[#173F32]">Promo Applied: {promoCode}</span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        removePromoCode();
-                        setPromoMsg(null);
-                      }}
-                      className="text-[#9E2A2B] font-semibold hover:underline cursor-pointer"
-                    >
-                      Remove
-                    </button>
-                  </div>
-                ) : (
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={promoInput}
-                      onChange={(e) => setPromoInput(e.target.value)}
-                      placeholder="Have a promo code?"
-                      className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-[#F8F6F1] border border-[#D4CBB8] text-xs focus:bg-white focus:border-[#173F32] focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const res = applyPromoCode(promoInput);
-                        setPromoMsg(res);
-                        if (res.ok) setPromoInput('');
-                      }}
-                      className="px-3.5 h-9 border border-[#173F32] text-[#173F32] rounded-lg text-xs font-semibold hover:bg-[#173F32] hover:text-white transition-colors cursor-pointer"
-                    >
-                      Apply
-                    </button>
-                  </div>
-                )}
-                {promoMsg && (
-                  <p className={`text-[11px] ${promoMsg.ok ? 'text-[#173F32]' : 'text-[#9E2A2B]'}`}>
-                    {promoMsg.message}
-                  </p>
-                )}
-              </div>
-            )}
-
             <dl className="space-y-2.5 text-sm pt-3 border-t border-[#DED6C6]">
-              {displayVolumeSavingsINR > 0 && (
-                <div className="flex justify-between text-[#173F32]">
-                  <dt className="font-medium">Volume Tier Savings</dt>
-                  <dd className="tabular-nums font-semibold">-{formatPrice(displayVolumeSavingsINR)}</dd>
-                </div>
-              )}
-
               <div className="flex justify-between">
                 <dt className="text-[#262D25]">Subtotal</dt>
                 <dd className="tabular-nums font-medium">{formatPrice(displaySubtotalINR)}</dd>
               </div>
 
-              {displayDiscountINR > 0 && (
-                <div className="flex justify-between text-[#173F32]">
-                  <dt>Discount ({promoCode})</dt>
-                  <dd className="tabular-nums font-medium">-{formatPrice(displayDiscountINR)}</dd>
-                </div>
-              )}
-
               <div className="flex justify-between">
                 <dt className="text-[#262D25]">Shipping ({customer.countryName})</dt>
                 <dd className="tabular-nums font-medium text-right">
-                  {displayShippingINR === null ? (
-                    <span className="text-xs text-[#6B4C1A]">Quoted Separately</span>
-                  ) : displayShippingINR === 0 ? (
-                    <span className="text-[#173F32] font-semibold">Free</span>
+                  {isIndia ? (
+                    <span className="text-xs text-[#4A5248]">Confirmed on dispatch</span>
                   ) : (
-                    formatPrice(displayShippingINR)
+                    <span className="text-xs text-[#6B4C1A]">Quoted Separately</span>
                   )}
                 </dd>
               </div>
@@ -1906,7 +1819,7 @@ export function CheckoutPage() {
                 <dd className="text-right">
                   <span className="block text-xl sm:text-2xl font-bold text-[#141914] tabular-nums">
                     {quoteLoading
-                      ? 'Verifying...'
+                      ? 'Updating...'
                       : !isIndia &&
                         quote?.pricing.presentmentCurrency &&
                         quote.pricing.presentmentCurrency !== 'INR' &&
@@ -1921,10 +1834,8 @@ export function CheckoutPage() {
                     quote?.pricing.presentmentCurrency &&
                     quote.pricing.presentmentCurrency !== 'INR' && (
                       <span className="block text-[11px] text-[#4A5248] mt-0.5">
-                        Base INR {displayTotalINR.toLocaleString('en-IN')} ·{' '}
-                        {quote.pricing.isIndicative
-                          ? 'Indicative rate (locked at payment)'
-                          : `Server FX (${quote.pricing.fxRateSource || 'live'})`}
+                        Base INR {displayTotalINR.toLocaleString('en-IN')}
+                        {quote.pricing.isIndicative ? ' · Indicative rate' : ''}
                       </span>
                     )}
                 </dd>
@@ -1935,8 +1846,8 @@ export function CheckoutPage() {
               <ShieldCheck className="w-4 h-4 text-[#173F32] shrink-0" />
               <span>
                 {quoteLoading
-                  ? 'Recalculating authoritative order totals on server...'
-                  : 'All prices, taxes, FX conversions, and stock are verified on the server before order confirmation.'}
+                  ? 'Updating order total...'
+                  : 'Prices, applicable taxes, and stock availability are confirmed before your order is placed.'}
               </span>
             </div>
           </aside>

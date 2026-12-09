@@ -96,13 +96,14 @@ describe('cart keys, pricing recalculation, reconciliation, and guest merge', ()
 
     const item = buildCartItemFromProduct(sampleProduct, sampleVariant, 5);
     expect(item.quantity).toBe(5);
-    expect(item.volumeDiscountPercent).toBeGreaterThan(0);
+    expect(item.volumeDiscountPercent).toBe(0);
+    expect(item.unitPriceINR).toBe(sampleVariant.priceINR);
     expect(item.attributesSnapshot?.categorySlug).toBe(sampleProduct.category);
     expect(item.attributesSnapshot?.sellingUnit).toBe(sampleVariant.sellingUnit);
 
     const updated = recalculateCartLine(item, 1);
-    // Should clamp to minOrderQty
-    expect(updated.quantity).toBe(sampleVariant.minOrderQty || 1);
+    expect(updated.quantity).toBe(1);
+    expect(recalculateCartLine(item, 0).quantity).toBe(1);
   });
 
   it('reconciles price/stock changes and unpublished items against catalog', () => {

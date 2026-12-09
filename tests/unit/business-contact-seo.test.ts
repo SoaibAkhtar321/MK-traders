@@ -95,12 +95,12 @@ describe('business contact, showroom location, SEO JSON-LD, and notification tem
     expect(email.text).toContain('+91 80573 84418');
   });
 
-  it('reports bank transfer placeholder state and promo production gating accurately', () => {
+  it('reports bank transfer placeholder state and keeps demo promo codes disabled', () => {
     expect(areBankTransferDetailsConfigured()).toBe(false);
     expect(isDemoPromosEnabled(undefined, true)).toBe(false);
     expect(isDemoPromosEnabled('false', false)).toBe(false);
-    expect(isDemoPromosEnabled(undefined, false)).toBe(true);
-    expect(isDemoPromosEnabled('true', true)).toBe(true);
+    expect(isDemoPromosEnabled(undefined, false)).toBe(false);
+    expect(isDemoPromosEnabled('true', true)).toBe(false);
   });
 
   it('contains zero demo/editable/insert placeholders across storefront catalog, categories, FAQs, and pages', () => {

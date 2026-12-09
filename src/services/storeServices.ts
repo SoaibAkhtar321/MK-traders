@@ -261,21 +261,11 @@ export const paymentSandboxService = {
   },
 
   calculateDomesticShipping(
-    subtotalINR: number,
-    method: 'domestic_standard' | 'domestic_express',
-    overrides?: { freeThresholdINR?: number; standardRateINR?: number; expressRateINR?: number },
+    _subtotalINR: number,
+    _method: 'domestic_standard' | 'domestic_express',
+    _overrides?: { freeThresholdINR?: number; standardRateINR?: number; expressRateINR?: number },
   ): number {
-    const freeThreshold = overrides?.freeThresholdINR ?? BUSINESS_CONFIG.domesticShipping.freeThresholdINR;
-    const standardRate = overrides?.standardRateINR ?? BUSINESS_CONFIG.domesticShipping.standardRateINR;
-    const expressRate = overrides?.expressRateINR ?? BUSINESS_CONFIG.domesticShipping.expressRateINR;
-
-    if (method === 'domestic_express') {
-      return expressRate;
-    }
-    if (subtotalINR >= freeThreshold) {
-      return 0;
-    }
-    return standardRate;
+    return 0;
   },
 
   persistDemoOrder(order: DemoOrderRecord): void {

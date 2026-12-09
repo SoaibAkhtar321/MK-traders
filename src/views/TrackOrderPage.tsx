@@ -401,9 +401,9 @@ export function TrackOrderPage() {
               <div className="flex items-center gap-2 text-xs text-[#4A5248]">
                 <CheckCircle2 className="w-4 h-4 text-[#173F32]" />
                 <span>
-                  Server-verified total
+                  Confirmed order total
                   {tracked.fxRate && (tracked.providerCurrency || tracked.currency) !== 'INR'
-                    ? ` · Locked FX ${tracked.fxRate}`
+                    ? ` · Exchange rate ${tracked.fxRate}`
                     : ''}
                 </span>
               </div>

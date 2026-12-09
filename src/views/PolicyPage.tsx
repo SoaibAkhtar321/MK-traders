@@ -420,13 +420,13 @@ function buildPolicies(
       seoTitle: `Bulk & Wholesale Orders | ${brand}`,
       seoDescription: `How to place wholesale, dealer, contractor, and export bulk orders across all six ${brand} product categories.`,
       subtitle:
-        'Direct multi-unit volume discounts online plus dedicated quotation support for traders, retailers, contractors, and exporters.',
+        'Bulk pack options plus dedicated quotation support via WhatsApp, phone, and enquiry forms for traders, retailers, contractors, and exporters.',
       requiresLegalReview: false,
       sections: [
         {
-          heading: '1. Automatic Volume Discounts Online',
+          heading: '1. Wholesale & Bulk Pack Supply',
           paragraphs: [
-            'Selected bulk packaging options (such as 25 kg & 50 kg rice sacks, 5 kg & 25 kg honey containers, trade spice bags, wholesale apparel packs, copper/brass dozens, and contractor hardware boxes) automatically apply tiered volume discounts when you increase quantity on any product page or in your cart.',
+            'MK Traders supplies larger packaging options across our catalogue—including 25 kg & 50 kg rice sacks, bulk honey containers, trade spice bags, wholesale apparel packs, copper & brass sets, and contractor hardware boxes. Contact our team directly for custom wholesale rates on larger orders.',
           ],
         },
         {

@@ -160,7 +160,7 @@ export function OrderConfirmationPage() {
                     {isExportEnquiry
                       ? 'Export Quote Order Recorded'
                       : order.paymentStatus === 'paid'
-                      ? 'Payment Verified & Order Confirmed'
+                      ? 'Payment Received & Order Confirmed'
                       : 'Order Placed Successfully'}
                   </p>
                   <h1 className="font-serif text-2xl sm:text-4xl font-semibold text-[#141914] break-all">
@@ -231,8 +231,8 @@ export function OrderConfirmationPage() {
                   <span className="text-[11px] text-[#4A5248]">
                     {statusSyncNote ||
                       (order.paymentStatus === 'pending'
-                        ? 'Waiting on bank transfer or gateway confirmation? Check live status from server.'
-                        : 'Status synced with MK Traders server.')}
+                        ? 'Waiting on bank transfer or payment confirmation? Refresh to check the latest status.'
+                        : 'Order status is up to date.')}
                   </span>
                   <button
                     type="button"
@@ -263,7 +263,7 @@ export function OrderConfirmationPage() {
                         trackingNumber: fresh.trackingNumber || undefined,
                       });
                       setStatusSyncNote(
-                        `Latest server status checked at ${new Date().toLocaleTimeString('en-IN')}.`,
+                        `Status last checked at ${new Date().toLocaleTimeString('en-IN')}.`,
                       );
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#CFC6B4] bg-white text-[11px] font-semibold text-[#173F32] hover:border-[#173F32] disabled:opacity-60 cursor-pointer"
@@ -481,7 +481,9 @@ export function OrderConfirmationPage() {
                   <dt className="text-[#262D25]">Shipping</dt>
                   <dd className="tabular-nums font-medium">
                     {order.shippingINR === null
-                      ? 'Quoted Separately'
+                      ? order.customer.countryCode === 'IN'
+                        ? 'Confirmed on dispatch'
+                        : 'Quoted Separately'
                       : order.shippingINR === 0
                       ? 'Free'
                       : fmt(order.shippingINR)}
@@ -504,7 +506,7 @@ export function OrderConfirmationPage() {
                     {(order.providerCurrency || order.currency) !== 'INR' && (
                       <span className="block text-[11px] text-[#4A5248] mt-0.5">
                         Base INR {Number(order.totalINR || 0).toLocaleString('en-IN')}
-                        {order.fxRate ? ` · Locked FX ${order.fxRate}` : ''}
+                        {order.fxRate ? ` · Exchange rate ${order.fxRate}` : ''}
                       </span>
                     )}
                   </dd>

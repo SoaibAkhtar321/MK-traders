@@ -45,10 +45,7 @@ export const BUSINESS_CONFIG = {
     codMaxOrderINR: 50000,
     codFeeINR: 0,
   },
-  demoPromoCodes: {
-    DEMO10: { percentOff: 10, label: '10% Trade Discount' },
-    WELCOME5: { percentOff: 5, label: '5% Welcome Offer' },
-  } as Record<string, { percentOff: number; label: string }>,
+  demoPromoCodes: {} as Record<string, { percentOff: number; label: string }>,
 };
 
 export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
@@ -103,21 +100,17 @@ export function areBankTransferDetailsConfigured(): boolean {
 }
 
 /**
- * Demo promo codes (DEMO10 / WELCOME5) are disabled in production unless explicitly enabled.
+ * Promotional code entry is currently disabled across the storefront and API.
  */
 export function isDemoPromosEnabled(
-  enableFlag?: string | null,
-  isProduction = false,
+  _enableFlag?: string | null,
+  _isProduction = false,
 ): boolean {
-  const raw = (enableFlag || '').trim().toLowerCase();
-  if (raw === 'true' || raw === '1' || raw === 'yes') return true;
-  if (raw === 'false' || raw === '0' || raw === 'no') return false;
-  return !isProduction;
+  return false;
 }
 
 export function isClientDemoPromosEnabled(): boolean {
-  const isProd = process.env.NODE_ENV === 'production';
-  return isDemoPromosEnabled(process.env.NEXT_PUBLIC_ENABLE_DEMO_PROMOS, isProd);
+  return false;
 }
 
 /**

@@ -7876,7 +7876,7 @@ export async function handlePaymentRoutes(
         customer: validatedCustomer,
         ...(billingAddress ? { billingAddress } : {}),
         shippingMethod,
-        shippingLabel: String(body.shippingLabel || 'Standard Domestic Courier'),
+        shippingLabel: priced.shippingLabel,
         paymentMethod: method,
         paymentLabel: String(body.paymentLabel || method),
         orderNotes: typeof body.orderNotes === 'string' ? body.orderNotes.slice(0, 600) : '',

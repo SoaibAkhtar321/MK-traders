@@ -278,17 +278,55 @@ declare global {
   }
 }
 
-export async function fetchPaymentGatewayConfig(): Promise<PaymentGatewayPublicConfig> {
-  try {
-    const res = await fetch('/api/payments/config');
-    if (!res.ok) return DEFAULT_PAYMENT_CONFIG;
-    return (await res.json()) as PaymentGatewayPublicConfig;
-  } catch {
-    return DEFAULT_PAYMENT_CONFIG;
-  }
+// Client-side request deduplication, short TTL caches, and 429 cooldown guards
+const PAYMENT_CONFIG_TTL_MS = 30_000;
+const ORDER_QUOTE_TTL_MS = 5_000;
+const PRODUCT_REVIEWS_TTL_MS = 3_000;
+
+let paymentConfigCache: { data: PaymentGatewayPublicConfig; expiresAt: number } | null = null;
+let paymentConfigInFlight: Promise<PaymentGatewayPublicConfig> | null = null;
+
+type OrderQuoteResult =
+  | { ok: true; data: AuthoritativeOrderQuoteResponse }
+  | {
+      ok: false;
+      status?: number;
+      code?: string;
+      retryAfterSeconds?: number;
+      aborted?: boolean;
+      error: string;
+    };
+
+const orderQuoteCache = new Map<
+  string,
+  { data: AuthoritativeOrderQuoteResponse; expiresAt: number }
+>();
+const orderQuoteInFlight = new Map<string, Promise<OrderQuoteResult>>();
+let orderQuoteRateLimitedUntil = 0;
+
+interface ProductReviewsResult {
+  reviews: import('../types/store').ProductReviewRecord[];
+  reviewCount: number;
+  averageRating: number | null;
 }
 
-export async function fetchAuthoritativeOrderQuote(payload: {
+const productReviewsCache = new Map<
+  string,
+  { data: ProductReviewsResult; expiresAt: number }
+>();
+const productReviewsInFlight = new Map<string, Promise<ProductReviewsResult>>();
+
+export function clearPaymentGatewayClientCaches(): void {
+  paymentConfigCache = null;
+  paymentConfigInFlight = null;
+  orderQuoteCache.clear();
+  orderQuoteInFlight.clear();
+  orderQuoteRateLimitedUntil = 0;
+  productReviewsCache.clear();
+  productReviewsInFlight.clear();
+}
+
+export function buildOrderQuoteCacheKey(payload: {
   items: Pick<
     CartItem,
     'productId' | 'variantId' | 'quantity' | 'selectedSize' | 'selectedColor'
@@ -296,32 +334,179 @@ export async function fetchAuthoritativeOrderQuote(payload: {
   shippingMethod: ShippingMethodId;
   countryCode: string;
   currency?: CurrencyCode;
-  promoCode?: string | null;
-}): Promise<
-  | { ok: true; data: AuthoritativeOrderQuoteResponse }
-  | { ok: false; code?: string; error: string }
-> {
-  try {
-    const res = await fetch('/api/orders/quote', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      return {
-        ok: false,
-        code: data?.code,
-        error: data?.error || 'Could not verify order pricing with server.',
+}): string {
+  const normalizedCountry = (payload.countryCode || 'IN').trim().toUpperCase();
+  const normalizedShipping =
+    normalizedCountry === 'IN' ? 'domestic_standard' : 'international_quote';
+  const normalizedCurrency = normalizedCountry === 'IN' ? 'INR' : payload.currency || 'INR';
+  return JSON.stringify({
+    items: payload.items.map((i) => [
+      i.productId,
+      i.variantId,
+      Math.max(1, Math.floor(Number(i.quantity) || 1)),
+      i.selectedSize || '',
+      i.selectedColor || '',
+    ]),
+    shippingMethod: normalizedShipping,
+    countryCode: normalizedCountry,
+    currency: normalizedCurrency,
+  });
+}
+
+export async function fetchPaymentGatewayConfig(options?: {
+  forceRefresh?: boolean;
+}): Promise<PaymentGatewayPublicConfig> {
+  const now = Date.now();
+  if (!options?.forceRefresh && paymentConfigCache && paymentConfigCache.expiresAt > now) {
+    return paymentConfigCache.data;
+  }
+  if (!options?.forceRefresh && paymentConfigInFlight) {
+    return paymentConfigInFlight;
+  }
+
+  const requestPromise = (async () => {
+    try {
+      const res = await fetch('/api/payments/config');
+      if (!res.ok) return DEFAULT_PAYMENT_CONFIG;
+      const data = (await res.json()) as PaymentGatewayPublicConfig;
+      paymentConfigCache = {
+        data,
+        expiresAt: Date.now() + PAYMENT_CONFIG_TTL_MS,
       };
+      return data;
+    } catch {
+      return DEFAULT_PAYMENT_CONFIG;
+    } finally {
+      paymentConfigInFlight = null;
     }
-    return { ok: true, data: data as AuthoritativeOrderQuoteResponse };
-  } catch {
+  })();
+
+  paymentConfigInFlight = requestPromise;
+  return requestPromise;
+}
+
+export async function fetchAuthoritativeOrderQuote(
+  payload: {
+    items: Pick<
+      CartItem,
+      'productId' | 'variantId' | 'quantity' | 'selectedSize' | 'selectedColor'
+    >[];
+    shippingMethod: ShippingMethodId;
+    countryCode: string;
+    currency?: CurrencyCode;
+    promoCode?: string | null;
+  },
+  options?: { signal?: AbortSignal; forceRefresh?: boolean },
+): Promise<OrderQuoteResult> {
+  const now = Date.now();
+  const cacheKey = buildOrderQuoteCacheKey(payload);
+
+  if (!options?.forceRefresh) {
+    const cached = orderQuoteCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return { ok: true, data: cached.data };
+    }
+  }
+
+  if (orderQuoteRateLimitedUntil > now) {
+    const remainingSec = Math.max(1, Math.ceil((orderQuoteRateLimitedUntil - now) / 1000));
     return {
       ok: false,
-      error: 'Unable to reach order pricing service right now. Please try again.',
+      status: 429,
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: remainingSec,
+      error: `Pricing verification is temporarily rate-limited. Please wait ${remainingSec} seconds and try again.`,
     };
   }
+
+  if (!options?.forceRefresh) {
+    const inFlight = orderQuoteInFlight.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+  }
+
+  const normalizedCountry = (payload.countryCode || 'IN').trim().toUpperCase();
+  const requestBody = {
+    items: payload.items.map((i) => ({
+      productId: i.productId,
+      variantId: i.variantId,
+      quantity: i.quantity,
+      selectedSize: i.selectedSize,
+      selectedColor: i.selectedColor,
+    })),
+    shippingMethod: normalizedCountry === 'IN' ? 'domestic_standard' : 'international_quote',
+    countryCode: normalizedCountry,
+    currency: normalizedCountry === 'IN' ? 'INR' : payload.currency,
+  };
+
+  const requestPromise: Promise<OrderQuoteResult> = (async () => {
+    try {
+      const res = await fetch('/api/orders/quote', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestBody),
+        signal: options?.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 429) {
+          const retryHeader = Number(res.headers.get('Retry-After'));
+          const retryBody = Number(data?.retryAfterSeconds);
+          const rawSeconds = Number.isFinite(retryHeader) && retryHeader > 0
+            ? retryHeader
+            : Number.isFinite(retryBody) && retryBody > 0
+              ? retryBody
+              : 15;
+          const retryAfterSeconds = Math.min(60, Math.max(5, Math.ceil(rawSeconds)));
+          orderQuoteRateLimitedUntil = Date.now() + retryAfterSeconds * 1000;
+          return {
+            ok: false,
+            status: 429,
+            code: data?.code || 'RATE_LIMITED',
+            retryAfterSeconds,
+            error:
+              data?.error ||
+              `Too many pricing requests. Please wait ${retryAfterSeconds} seconds before retrying.`,
+          };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code,
+          error: data?.error || 'Could not verify order pricing with server.',
+        };
+      }
+      const quoteData = data as AuthoritativeOrderQuoteResponse;
+      orderQuoteCache.set(cacheKey, {
+        data: quoteData,
+        expiresAt: Date.now() + ORDER_QUOTE_TTL_MS,
+      });
+      return { ok: true, data: quoteData };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return {
+          ok: false,
+          status: 0,
+          aborted: true,
+          error: 'Pricing request cancelled.',
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        error: 'Unable to reach order pricing service right now. Please try again.',
+      };
+    }
+  })();
+
+  orderQuoteInFlight.set(cacheKey, requestPromise);
+  void requestPromise.finally(() => {
+    if (orderQuoteInFlight.get(cacheKey) === requestPromise) {
+      orderQuoteInFlight.delete(cacheKey);
+    }
+  });
+  return requestPromise;
 }
 
 export async function createGuestOrder(
@@ -1723,25 +1908,50 @@ export async function subscribeBackInStock(
   }
 }
 
-export async function fetchProductReviews(productId: string): Promise<{
-  reviews: import('../types/store').ProductReviewRecord[];
-  reviewCount: number;
-  averageRating: number | null;
-}> {
-  try {
-    const res = await fetch(`/api/products/${encodeURIComponent(productId)}/reviews`);
-    if (!res.ok) return { reviews: [], reviewCount: 0, averageRating: null };
-    const data = await res.json();
-    return {
-      reviews: Array.isArray(data?.reviews)
-        ? (data.reviews as import('../types/store').ProductReviewRecord[])
-        : [],
-      reviewCount: Number(data?.reviewCount || 0),
-      averageRating: typeof data?.averageRating === 'number' ? data.averageRating : null,
-    };
-  } catch {
-    return { reviews: [], reviewCount: 0, averageRating: null };
+export async function fetchProductReviews(productId: string): Promise<ProductReviewsResult> {
+  const key = productId.trim();
+  if (!key) return { reviews: [], reviewCount: 0, averageRating: null };
+
+  const now = Date.now();
+  const cached = productReviewsCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
   }
+
+  const existing = productReviewsInFlight.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const requestPromise = (async (): Promise<ProductReviewsResult> => {
+    try {
+      const res = await fetch(`/api/products/${encodeURIComponent(key)}/reviews`);
+      if (!res.ok) return { reviews: [], reviewCount: 0, averageRating: null };
+      const data = await res.json();
+      const result: ProductReviewsResult = {
+        reviews: Array.isArray(data?.reviews)
+          ? (data.reviews as import('../types/store').ProductReviewRecord[])
+          : [],
+        reviewCount: Number(data?.reviewCount || 0),
+        averageRating: typeof data?.averageRating === 'number' ? data.averageRating : null,
+      };
+      productReviewsCache.set(key, {
+        data: result,
+        expiresAt: Date.now() + PRODUCT_REVIEWS_TTL_MS,
+      });
+      return result;
+    } catch {
+      return { reviews: [], reviewCount: 0, averageRating: null };
+    }
+  })();
+
+  productReviewsInFlight.set(key, requestPromise);
+  void requestPromise.finally(() => {
+    if (productReviewsInFlight.get(key) === requestPromise) {
+      productReviewsInFlight.delete(key);
+    }
+  });
+  return requestPromise;
 }
 
 export async function submitVerifiedProductReview(
@@ -1766,6 +1976,7 @@ export async function submitVerifiedProductReview(
         error: data?.error || 'Could not submit your review.',
       };
     }
+    productReviewsCache.delete(productId.trim());
     return {
       ok: true,
       message: data?.message || 'Your verified review has been submitted for moderation.',

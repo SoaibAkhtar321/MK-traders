@@ -56,19 +56,52 @@ describe('authoritative order pricing and request hashing', () => {
     expect(missingProd.ok).toBe(false);
     if (!missingProd.ok) expect(missingProd.code).toBe('PRODUCT_NOT_FOUND');
 
-    // prod-rice-1121 / v-rice-1121-25kg has minOrderQty: 2
-    const belowMoq = await validateAndPriceOrderItems(
+    // Default catalog products allow quantity 1 cleanly
+    const singleQty = await validateAndPriceOrderItems(
       env,
       [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 1 }],
+      { shippingMethod: 'domestic_standard', countryCode: 'IN' },
+    );
+    expect(singleQty.ok).toBe(true);
+
+    // Explicit admin-configured MOQ > 1 in Supabase is still strictly enforced
+    const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121')!;
+    const moqProduct = {
+      ...baseProduct,
+      variants: baseProduct.variants.map((v) =>
+        v.id === 'v-rice-1121-25kg' ? { ...v, minOrderQty: 3 } : v,
+      ),
+    };
+    const dbEnv = makeEnv({
+      SUPABASE_URL: 'https://test.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
+    });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify([
+          {
+            id: 'prod-rice-1121',
+            status: 'published',
+            availability: 'in_stock',
+            stock_quantity: 50,
+            payload: moqProduct,
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const belowMoq = await validateAndPriceOrderItems(
+      dbEnv,
+      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN' },
     );
     expect(belowMoq.ok).toBe(false);
     if (!belowMoq.ok) expect(belowMoq.code).toBe('BELOW_MOQ');
   });
 
-  it('computes authoritative volume discount, free domestic shipping, and GST', async () => {
+  it('computes authoritative standard pricing (no volume tiers), neutral domestic shipping, and GST', async () => {
     const env = makeEnv();
-    // 5 x ₹2850 with 4% volume discount => 2736 * 5 = 13680 INR (free shipping >= 2500, 5% GST)
+    // 5 x ₹2850 = 14250 INR (no volume discount tiers, neutral shipping null, 5% GST)
     const res = await validateAndPriceOrderItems(
       env,
       [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 5 }],
@@ -76,13 +109,15 @@ describe('authoritative order pricing and request hashing', () => {
     );
     expect(res.ok).toBe(true);
     if (res.ok) {
-      expect(res.items[0].volumeDiscountPercent).toBe(4);
-      expect(res.items[0].unitPriceINR).toBe(2736);
-      expect(res.subtotalINR).toBe(13680);
-      expect(res.shippingINR).toBe(0);
+      expect(res.items[0].volumeDiscountPercent).toBe(0);
+      expect(res.items[0].unitPriceINR).toBe(2850);
+      expect(res.volumeSavingsINR).toBe(0);
+      expect(res.subtotalINR).toBe(14250);
+      expect(res.shippingINR).toBeNull();
+      expect(res.shippingLabel).toBe('Domestic Delivery (India)');
       expect(res.taxRatePercent).toBe(5);
-      expect(res.taxINR).toBe(Math.round(13680 * 0.05));
-      expect(res.totalINR).toBe(13680 + res.taxINR);
+      expect(res.taxINR).toBe(Math.round(14250 * 0.05));
+      expect(res.totalINR).toBe(14250 + res.taxINR);
     }
   });
 
@@ -310,7 +345,7 @@ describe('authoritative order pricing and request hashing', () => {
     expect(body.error).not.toContain('08006');
   });
 
-  it('applies international export quote shipping rules and gates demo promo codes in production', async () => {
+  it('applies international export quote shipping rules and keeps promo codes disabled across environments', async () => {
     const devEnv = makeEnv({ APP_ENV: 'development' });
     const devPromo = await validateAndPriceOrderItems(
       devEnv,
@@ -322,8 +357,8 @@ describe('authoritative order pricing and request hashing', () => {
       expect(devPromo.shippingMethod).toBe('international_quote');
       expect(devPromo.shippingINR).toBeNull();
       expect(devPromo.taxINR).toBe(0);
-      expect(devPromo.promoCode).toBe('DEMO10');
-      expect(devPromo.discountINR).toBeGreaterThan(0);
+      expect(devPromo.promoCode).toBeNull();
+      expect(devPromo.discountINR).toBe(0);
     }
 
     const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121')!;
@@ -369,12 +404,12 @@ describe('authoritative order pricing and request hashing', () => {
         SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
       }),
       [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
-      { shippingMethod: 'domestic_standard', countryCode: 'IN', promoCode: 'DEMO10' },
+      { shippingMethod: 'domestic_standard', countryCode: 'IN', promoCode: 'WELCOME5' },
     );
     expect(prodOptIn.ok).toBe(true);
     if (prodOptIn.ok) {
-      expect(prodOptIn.promoCode).toBe('DEMO10');
-      expect(prodOptIn.discountINR).toBeGreaterThan(0);
+      expect(prodOptIn.promoCode).toBeNull();
+      expect(prodOptIn.discountINR).toBe(0);
     }
   });
 
@@ -423,7 +458,7 @@ describe('payment gateway config, bank transfer gating, and webhook security', (
     const config = detectGatewayConfig(env);
     expect(config.bankTransferConfigured).toBe(false);
     expect(config.enabledMethods.bank_transfer).toBe(false);
-    expect(config.demoPromosEnabled).toBe(true);
+    expect(config.demoPromosEnabled).toBe(false);
 
     const prodConfig = detectGatewayConfig(makeEnv({ APP_ENV: 'production' }));
     expect(prodConfig.demoPromosEnabled).toBe(false);

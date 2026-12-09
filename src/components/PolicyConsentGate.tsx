@@ -8,7 +8,7 @@ import { LEGAL_POLICY_VERSION } from '../config/legal';
 import { useAuth } from '../context/AuthContext';
 import { customerApi } from '../services/authService';
 
-const BYPASS_PATHS = ['/privacy-policy', '/terms', '/auth/callback', '/admin'];
+const BYPASS_PATHS = ['/privacy-policy', '/terms', '/auth/callback', '/admin', '/checkout', '/payment'];
 
 /**
  * Prompts signed-in users (e.g., first-time Google OAuth login or after a policy
@@ -22,7 +22,6 @@ export function PolicyConsentGate() {
   const [needsConsent, setNeedsConsent] = useState(false);
   const [checkedUserId, setCheckedUserId] = useState<string | null>(null);
   const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [marketingConsent, setMarketingConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -67,7 +66,6 @@ export function PolicyConsentGate() {
     setSubmitting(true);
     const res = await customerApi.recordConsent(accessToken, {
       acceptCurrentPolicy: true,
-      ...(marketingConsent ? { marketingConsent: true } : {}),
       policyVersion: LEGAL_POLICY_VERSION,
       source: profile?.provider === 'google' ? 'oauth_acknowledgement' : 'account_settings',
     });
@@ -133,19 +131,6 @@ export function PolicyConsentGate() {
                 Privacy Policy
               </Link>
               . <span className="text-[#9E2A2B] font-semibold">*</span>
-            </span>
-          </label>
-
-          <label className="flex items-start gap-3 p-3.5 rounded-xl bg-white border border-[#E7E1D4] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={marketingConsent}
-              onChange={(e) => setMarketingConsent(e.target.checked)}
-              className="mt-0.5 w-4 h-4 rounded border-[#B8AE9A] text-[#173F32] focus:ring-[#173F32]"
-            />
-            <span className="text-xs text-[#3C463F] leading-relaxed">
-              I would like to receive promotional updates and offers from MK Traders.{' '}
-              <span className="text-[#6B746D]">(Optional — you can change this anytime in Account Settings.)</span>
             </span>
           </label>
 

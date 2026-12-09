@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -11,12 +11,10 @@ import {
   Plus,
   ShoppingBag,
   Trash2,
-  X,
 } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
-import { BUSINESS_CONFIG } from '../config/business';
 import { formatAttributesSnapshotEntries } from '../config/categoryAttributes';
 import { useStore } from '../context/StoreContext';
 import { getBalancedFeaturedProducts } from '../data/products';
@@ -31,10 +29,6 @@ export function CartPage() {
     hasCartStockAdjustments,
     cartCount,
     subtotalINR,
-    volumeSavingsINR,
-    promoCode,
-    promoLabel,
-    discountINR,
     region,
     changeCartItemVariant,
     updateCartItemOptions,
@@ -42,36 +36,14 @@ export function CartPage() {
     syncCartWithCatalog,
     updateQuantity,
     removeItem,
-    applyPromoCode,
-    removePromoCode,
     openQuoteModal,
     formatPrice,
   } = useStore();
 
-  const [codeInput, setCodeInput] = useState('');
-  const [promoFeedback, setPromoFeedback] = useState<{ ok: boolean; message: string } | null>(null);
-
   const recommended = getBalancedFeaturedProducts(1, products);
   const availableLineCount = reconciledCartItems.filter((r) => !r.isUnavailable).length;
 
-  const handleApplyPromo = (e: React.FormEvent) => {
-    e.preventDefault();
-    const result = applyPromoCode(codeInput);
-    setPromoFeedback(result);
-    if (result.ok) setCodeInput('');
-  };
-
-  const domesticShippingEstimate =
-    subtotalINR === 0
-      ? 0
-      : subtotalINR >= BUSINESS_CONFIG.domesticShipping.freeThresholdINR
-      ? 0
-      : BUSINESS_CONFIG.domesticShipping.standardRateINR;
-
-  const discountedSubtotalINR = Math.max(0, subtotalINR - discountINR);
-  const estimatedTotalINR = region.isDomestic
-    ? discountedSubtotalINR + domesticShippingEstimate
-    : discountedSubtotalINR;
+  const estimatedTotalINR = subtotalINR;
 
   const handleProceedToCheckout = () => {
     if (hasUnavailableCartItems || availableLineCount === 0) return;
@@ -246,7 +218,8 @@ export function CartPage() {
                               <p className="text-xs text-[#262D25] mt-0.5">
                                 {item.variantLabel}
                                 {item.selectedSize ? ` · Size ${item.selectedSize}` : ''}
-                                {item.selectedColor ? ` · ${item.selectedColor}` : ''} · MOQ {minQty}
+                                {item.selectedColor ? ` · ${item.selectedColor}` : ''}
+                                {minQty > 1 ? ` · MOQ ${minQty}` : ''}
                               </p>
                               {formatAttributesSnapshotEntries(item.attributesSnapshot).length > 0 && (
                                 <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -362,12 +335,6 @@ export function CartPage() {
                                 </p>
                               )}
 
-                              {!isUnavailable && item.volumeDiscountPercent > 0 && (
-                                <p className="text-xs font-semibold text-[#173F32] mt-1">
-                                  {item.volumeDiscountPercent}% volume discount applied
-                                </p>
-                              )}
-
                               <button
                                 type="button"
                                 onClick={() => removeItem(item.variantId)}
@@ -386,13 +353,10 @@ export function CartPage() {
                               <div className="inline-flex items-center border border-[#DED6C6] rounded-lg overflow-hidden bg-white">
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    item.quantity <= minQty
-                                      ? removeItem(item.variantId)
-                                      : updateQuantity(item.variantId, item.quantity - 1)
-                                  }
+                                  disabled={item.quantity <= minQty}
+                                  onClick={() => updateQuantity(item.variantId, Math.max(minQty, item.quantity - 1))}
                                   aria-label={`Decrease quantity for ${item.productName}`}
-                                  className="w-9 h-9 flex items-center justify-center hover:bg-[#ECE4D5] cursor-pointer"
+                                  className="w-9 h-9 flex items-center justify-center hover:bg-[#ECE4D5] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                                 >
                                   <Minus className="w-3.5 h-3.5" />
                                 </button>
@@ -452,60 +416,7 @@ export function CartPage() {
                     Order Summary
                   </h2>
 
-                  <div className="space-y-2">
-                    <label htmlFor="promo-code" className="block text-xs font-semibold text-[#252821]">
-                      Promo Code (Optional)
-                    </label>
-                    {promoCode ? (
-                      <div className="flex items-center justify-between px-3.5 py-2.5 bg-[#EFF7F1] border border-[#C6E2CE] rounded-lg text-xs">
-                        <span className="text-[#173F32]">
-                          <strong>{promoCode}</strong> · {promoLabel}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            removePromoCode();
-                            setPromoFeedback(null);
-                          }}
-                          aria-label="Remove promo code"
-                          className="text-[#262D25] hover:text-[#252821] cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    ) : (
-                      <form onSubmit={handleApplyPromo} className="flex gap-2">
-                        <input
-                          id="promo-code"
-                          type="text"
-                          value={codeInput}
-                          onChange={(e) => setCodeInput(e.target.value)}
-                          placeholder="Enter promo code"
-                          className="flex-1 min-w-0 px-3 py-2 bg-[#F8F6F1] border border-[#DED6C6] rounded-lg text-sm focus:bg-white focus:border-[#173F32] focus:outline-none"
-                        />
-                        <button
-                          type="submit"
-                          className="px-4 py-2 border border-[#173F32] text-[#173F32] rounded-lg text-xs font-semibold hover:bg-[#ECE4D5] transition-colors cursor-pointer"
-                        >
-                          Apply
-                        </button>
-                      </form>
-                    )}
-                    {promoFeedback && (
-                      <p className={`text-xs ${promoFeedback.ok ? 'text-[#173F32]' : 'text-[#9E2A2B]'}`}>
-                        {promoFeedback.message}
-                      </p>
-                    )}
-                  </div>
-
-                  <dl className="space-y-3 text-sm pt-2 border-t border-[#DED6C6]">
-                    {volumeSavingsINR > 0 && (
-                      <div className="flex justify-between text-[#173F32]">
-                        <dt className="font-medium">Volume Tier Savings</dt>
-                        <dd className="font-semibold tabular-nums">-{formatPrice(volumeSavingsINR)}</dd>
-                      </div>
-                    )}
-
+                  <dl className="space-y-3 text-sm pt-2">
                     <div className="flex justify-between">
                       <dt className="text-[#262D25]">Subtotal ({cartCount} {cartCount === 1 ? 'unit' : 'units'})</dt>
                       <dd className="font-medium text-[#252821] tabular-nums">
@@ -513,22 +424,11 @@ export function CartPage() {
                       </dd>
                     </div>
 
-                    {discountINR > 0 && (
-                      <div className="flex justify-between text-[#173F32]">
-                        <dt>Promo Discount ({promoCode})</dt>
-                        <dd className="font-medium tabular-nums">-{formatPrice(discountINR)}</dd>
-                      </div>
-                    )}
-
                     <div className="flex justify-between">
-                      <dt className="text-[#262D25]">Standard Shipping</dt>
+                      <dt className="text-[#262D25]">Shipping</dt>
                       <dd className="font-medium text-[#252821] tabular-nums text-right">
                         {region.isDomestic ? (
-                          domesticShippingEstimate === 0 ? (
-                            <span className="text-[#173F32] font-semibold">Free</span>
-                          ) : (
-                            formatPrice(domesticShippingEstimate)
-                          )
+                          <span className="text-xs text-[#4A5248]">Confirmed on dispatch</span>
                         ) : (
                           <span className="text-xs text-[#6B4C1A]">Quoted on Export</span>
                         )}
@@ -536,7 +436,7 @@ export function CartPage() {
                     </div>
 
                     <div className="pt-3 border-t border-[#DED6C6] flex justify-between items-baseline">
-                      <dt className="font-semibold text-[#252821]">Estimated Total</dt>
+                      <dt className="font-semibold text-[#252821]">Estimated Subtotal</dt>
                       <dd className="text-xl font-bold text-[#252821] tabular-nums">
                         {formatPrice(estimatedTotalINR)}
                       </dd>
@@ -544,7 +444,7 @@ export function CartPage() {
                   </dl>
 
                   <p className="text-[11px] text-[#4A5248] leading-relaxed">
-                    Final total, applicable taxes, and shipping are verified on the server during checkout. No account required.
+                    Final total and applicable taxes are confirmed at checkout. No account required.
                   </p>
 
                   <div className="space-y-3">

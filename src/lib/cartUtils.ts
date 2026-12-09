@@ -1,4 +1,3 @@
-import { getApplicableVolumeDiscount } from '../data/products';
 import type { CartItem, Product, ProductVariant } from '../types/store';
 
 export interface CartItemOptions {
@@ -68,8 +67,8 @@ export function buildCartItemFromProduct(
     color: chosenColor,
   });
 
-  const discountPct = getApplicableVolumeDiscount(variant.volumeDiscounts, requestedQty);
-  const effectivePrice = Math.round(variant.priceINR * (1 - discountPct / 100));
+  const discountPct = 0;
+  const effectivePrice = variant.priceINR;
 
   const primaryImg = product.images.find((i) => i.isPrimary) || product.images[0];
   const attributesSnapshot: Record<string, unknown> = {
@@ -99,7 +98,6 @@ export function buildCartItemFromProduct(
     unitPriceINR: effectivePrice,
     volumeDiscountPercent: discountPct,
     minOrderQty: minQty,
-    volumeDiscounts: variant.volumeDiscounts,
     quantity: requestedQty,
     attributesSnapshot,
   };
@@ -113,13 +111,11 @@ export function recalculateCartLine(
   const minQty = Math.max(1, item.minOrderQty || 1);
   const safeMax = Math.max(minQty, Math.min(500, maxStock));
   const safeQty = Math.min(safeMax, Math.max(minQty, Math.floor(nextQuantity)));
-  const discountPct = getApplicableVolumeDiscount(item.volumeDiscounts, safeQty);
-  const effectivePrice = Math.round(item.baseUnitPriceINR * (1 - discountPct / 100));
   return {
     ...item,
     quantity: safeQty,
-    volumeDiscountPercent: discountPct,
-    unitPriceINR: effectivePrice,
+    volumeDiscountPercent: 0,
+    unitPriceINR: item.baseUnitPriceINR,
   };
 }
 
@@ -221,8 +217,8 @@ export function reconcileCartWithCatalog(
 
     const effectiveQty = Math.min(maxAvailableQty, Math.max(minQty, item.quantity));
     const stockAdjusted = effectiveQty !== item.quantity;
-    const discountPct = getApplicableVolumeDiscount(catalogVariant.volumeDiscounts, effectiveQty);
-    const currentEffectivePrice = Math.round(catalogVariant.priceINR * (1 - discountPct / 100));
+    const discountPct = 0;
+    const currentEffectivePrice = catalogVariant.priceINR;
     const priceChanged =
       item.baseUnitPriceINR !== catalogVariant.priceINR ||
       item.unitPriceINR !== currentEffectivePrice;
@@ -252,7 +248,7 @@ export function reconcileCartWithCatalog(
       unitPriceINR: currentEffectivePrice,
       volumeDiscountPercent: discountPct,
       minOrderQty: minQty,
-      volumeDiscounts: catalogVariant.volumeDiscounts,
+      volumeDiscounts: undefined,
       quantity: effectiveQty,
       attributesSnapshot: syncedAttributesSnapshot,
     };

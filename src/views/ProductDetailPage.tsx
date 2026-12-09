@@ -261,7 +261,6 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
       : 500;
 
   const pricing = getEffectiveUnitPriceINR(activeVariant, quantity);
-  const savingsINR = (activeVariant.priceINR - pricing.unitPriceINR) * quantity;
 
   const hasComparePrice =
     Boolean(activeVariant.compareAtPriceINR) &&
@@ -801,27 +800,18 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                         </span>
                       </>
                     )}
-                    {pricing.discountPercent > 0 && (
-                      <span className="text-xs font-bold text-[#173F32]">
-                        · {pricing.discountPercent}% bulk tier applied
-                      </span>
-                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#262D25]">
                     <span>
-                      Final Total ({quantity} × {activeVariant.label}):{' '}
+                      Total ({quantity} × {activeVariant.label}):{' '}
                       <strong className="text-[#173F32] text-sm tabular-nums">
                         {formatPrice(pricing.lineTotalINR)}
                       </strong>
-                      {savingsINR > 0 && (
-                        <span className="text-[#173F32] font-semibold ml-1.5 tabular-nums">
-                          (Save {formatPrice(savingsINR)})
-                        </span>
-                      )}
                     </span>
                     <span className="tabular-nums">
-                      MOQ: {minQty} {minQty === 1 ? 'unit' : 'units'} · {region.currency}
+                      {minQty > 1 ? `MOQ: ${minQty} units · ` : ''}
+                      {region.currency}
                     </span>
                   </div>
                 </div>
@@ -932,8 +922,9 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                           <div className="min-w-0">
                             <span className="block text-xs font-bold truncate">{variant.label}</span>
                             <span className="block text-[11px] text-[#262D25] mt-0.5">
-                              MOQ: {variant.minOrderQty}{' '}
-                              {variant.minOrderQty === 1 ? 'unit' : 'units'}
+                              {variant.minOrderQty > 1
+                                ? `MOQ: ${variant.minOrderQty} units`
+                                : variant.sellingUnit}
                               {!variant.inStock ? ' · Out of stock' : ''}
                             </span>
                           </div>
@@ -945,63 +936,6 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                     })}
                   </div>
                 </div>
-
-                {/* Volume Discount Tiers */}
-                {activeVariant.volumeDiscounts && activeVariant.volumeDiscounts.length > 0 && (
-                  <div className="bg-[#F8F6F1] rounded-xl border border-[#E6E0D4] p-3.5 space-y-2">
-                    <span className="block text-xs font-bold text-[#1F241E]">
-                      Bulk Volume Pricing Tiers (Tap to Apply)
-                    </span>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setQuantity(minQty)}
-                        className={`p-2.5 rounded-lg text-left border text-xs transition-colors cursor-pointer ${
-                          pricing.discountPercent === 0
-                            ? 'border-[#173F32] bg-white'
-                            : 'border-[#E2DCCE] bg-white/70 hover:border-[#173F32]'
-                        }`}
-                      >
-                        <span className="block font-bold text-[#1F241E] tabular-nums">
-                          {minQty}–{Math.max(minQty, activeVariant.volumeDiscounts[0].minQty - 1)} units
-                        </span>
-                        <span className="block text-[11px] text-[#262D25] tabular-nums mt-0.5">
-                          {formatPrice(activeVariant.priceINR)} / unit
-                        </span>
-                      </button>
-
-                      {activeVariant.volumeDiscounts.map((tier) => {
-                        const tierUnitPrice = Math.round(
-                          activeVariant.priceINR * (1 - tier.percentOff / 100),
-                        );
-                        const isActiveTier = pricing.discountPercent === tier.percentOff;
-                        return (
-                          <button
-                            key={tier.minQty}
-                            type="button"
-                            onClick={() => setQuantity(Math.min(maxQty, tier.minQty))}
-                            className={`p-2.5 rounded-lg text-left border text-xs transition-colors cursor-pointer ${
-                              isActiveTier
-                                ? 'border-[#173F32] bg-[#173F32] text-white'
-                                : 'border-[#E2DCCE] bg-white hover:border-[#173F32]'
-                            }`}
-                          >
-                            <span className="block font-bold tabular-nums">
-                              {tier.minQty}+ units · {tier.percentOff}% off
-                            </span>
-                            <span
-                              className={`block text-[11px] tabular-nums mt-0.5 ${
-                                isActiveTier ? 'text-[#F0D89B]' : 'text-[#173F32] font-semibold'
-                              }`}
-                            >
-                              {formatPrice(tierUnitPrice)} / unit
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
 
                 {/* Quantity & Primary Purchase Buttons */}
                 <div className="space-y-3">

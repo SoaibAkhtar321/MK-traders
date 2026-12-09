@@ -2,12 +2,10 @@
 
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BUSINESS_CONFIG,
   DEFAULT_BUSINESS_SETTINGS,
   REGIONS,
   formatMoney,
   getRegionByCurrency,
-  isClientDemoPromosEnabled,
 } from '../config/business';
 import { ASSETS, CATEGORIES } from '../data/categories';
 import { PRODUCTS } from '../data/products';
@@ -448,8 +446,8 @@ export function StoreProvider({
         setCurrency(savedRegion);
       }
 
-      const savedPromo = localStorage.getItem(PROMO_KEY);
-      if (savedPromo) setPromoCode(savedPromo);
+      localStorage.removeItem(PROMO_KEY);
+      setPromoCode(null);
 
       const savedPincode = localStorage.getItem(PINCODE_KEY);
       if (savedPincode) setDeliveryPincodeState(savedPincode);
@@ -774,27 +772,9 @@ export function StoreProvider({
     [reconciledCartItems],
   );
 
-  const volumeSavingsINR = useMemo(
-    () =>
-      reconciledCartItems.reduce(
-        (sum, r) =>
-          sum +
-          (r.isUnavailable
-            ? 0
-            : Math.max(0, (r.item.baseUnitPriceINR - r.item.unitPriceINR) * r.item.quantity)),
-        0,
-      ),
-    [reconciledCartItems],
-  );
-
-  const promoInfo =
-    promoCode && isClientDemoPromosEnabled()
-      ? BUSINESS_CONFIG.demoPromoCodes[promoCode]
-      : undefined;
-  const discountINR = useMemo(() => {
-    if (!promoInfo || subtotalINR === 0) return 0;
-    return Math.round((subtotalINR * promoInfo.percentOff) / 100);
-  }, [promoInfo, subtotalINR]);
+  const volumeSavingsINR = 0;
+  const promoInfo = undefined as { percentOff: number; label: string } | undefined;
+  const discountINR = 0;
 
   const addToCart = useCallback(
     (
@@ -998,20 +978,9 @@ export function StoreProvider({
     setPromoCode(null);
   }, []);
 
-  const applyPromoCode = useCallback((rawCode: string) => {
-    if (!isClientDemoPromosEnabled()) {
-      return { ok: false, message: 'Promotional codes are not currently active.' };
-    }
-    const normalized = rawCode.trim().toUpperCase();
-    if (!normalized) {
-      return { ok: false, message: 'Please enter a promo code.' };
-    }
-    const found = BUSINESS_CONFIG.demoPromoCodes[normalized];
-    if (!found) {
-      return { ok: false, message: 'Promo code not recognized or expired.' };
-    }
-    setPromoCode(normalized);
-    return { ok: true, message: `Applied ${normalized} (${found.label}).` };
+  const applyPromoCode = useCallback((_rawCode: string) => {
+    setPromoCode(null);
+    return { ok: false, message: 'Promotional codes are not currently supported.' };
   }, []);
 
   const removePromoCode = useCallback(() => {

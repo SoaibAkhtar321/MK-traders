@@ -2106,7 +2106,9 @@ export function AdminOrdersTab({ adminToken, onRefresh, refreshing }: AdminOrder
                       <span className="text-[#2E352D]">Shipping</span>
                       <span className="tabular-nums font-semibold">
                         {printModal.order.shippingINR === null
-                          ? 'Quoted Separately'
+                          ? printModal.order.customer.countryCode === 'IN'
+                            ? 'Confirmed on dispatch'
+                            : 'Quoted Separately'
                           : printModal.order.shippingINR === 0
                           ? 'Free'
                           : formatPrice(printModal.order.shippingINR)}

@@ -44,7 +44,7 @@ export const FAQ_GROUPS: FaqGroup[] = [
       {
         id: 'general-retail-and-wholesale',
         q: 'Can individual households and wholesale trade buyers both order here?',
-        a: 'Yes. Households can order individual retail packs directly online, while retailers, wholesalers, contractors, and importers can purchase bulk packs with automatic tiered volume pricing or request custom commercial and export quotations.',
+        a: 'Yes. Households can order individual retail packs directly online, while retailers, wholesalers, contractors, and importers can purchase larger pack sizes or request custom commercial and export quotations via WhatsApp, phone, or our Bulk Orders enquiry form.',
         links: [
           { label: 'Shop All Products', href: '/shop' },
           { label: 'Bulk Orders Guide', href: '/bulk-orders' },
@@ -103,7 +103,7 @@ export const FAQ_GROUPS: FaqGroup[] = [
       {
         id: 'products-pricing-currency',
         q: 'How are product prices and display currencies calculated?',
-        a: 'All product catalog prices are anchored in Indian Rupees (INR). International visitors may switch the display currency for indicative price estimates, while final payable totals, eligible discounts, shipping charges, and applicable GST are calculated and verified authoritatively on our server at checkout.',
+        a: 'All product catalog prices are anchored in Indian Rupees (INR). International visitors may switch the display currency for indicative price estimates, while final payable totals and applicable GST are calculated and confirmed at checkout.',
         links: [
           { label: 'Shop All Products', href: '/shop' },
           { label: 'Terms & Conditions', href: '/terms' },
@@ -126,8 +126,8 @@ export const FAQ_GROUPS: FaqGroup[] = [
       },
       {
         id: 'products-volume-discounts',
-        q: 'Are tiered discounts available on larger pack sizes?',
-        a: 'Yes. Selected bulk packaging variants—such as 25 kg or 50 kg rice sacks, larger honey containers, trade spice bags, wholesale apparel packs, copper & brass dozens, and contractor hardware boxes—apply tiered volume pricing automatically when eligible quantities are added to your cart.',
+        q: 'How can I request wholesale pricing on larger quantities?',
+        a: 'You can order available larger pack sizes directly online, or contact our team via WhatsApp, phone, or the "Interested in Bulk Buying?" section on any product page for tailored wholesale pricing and custom order terms.',
         links: [
           { label: 'Bulk Orders Guide', href: '/bulk-orders' },
           { label: 'Rice & Grains', href: '/category/rice' },
@@ -201,7 +201,7 @@ export const FAQ_GROUPS: FaqGroup[] = [
       {
         id: 'payments-security',
         q: 'Is my payment information secure? Do you store card or UPI details?',
-        a: 'MK Traders never sees, collects, or stores raw debit/credit card numbers, CVV codes, netbanking passwords, or UPI PINs. When live online payment gateways are enabled, credentials are entered directly in the gateway’s PCI-DSS compliant checkout interface and verified cryptographically on our server.',
+        a: 'MK Traders never sees, collects, or stores raw debit/credit card numbers, CVV codes, netbanking passwords, or UPI PINs. When online payments are enabled, payment details are handled directly through our payment partner’s secure checkout.',
         links: [{ label: 'Privacy Policy', href: '/privacy-policy' }],
       },
       {
@@ -228,8 +228,8 @@ export const FAQ_GROUPS: FaqGroup[] = [
       },
       {
         id: 'shipping-domestic-charges',
-        q: 'How are domestic shipping charges and free shipping thresholds applied?',
-        a: 'Domestic shipping charges are calculated dynamically at checkout based on order value and your selected service level (Standard or Express). Free standard domestic shipping applies automatically when your order meets the active store threshold shown at checkout.',
+        q: 'How are domestic shipping arrangements and charges handled?',
+        a: 'Domestic dispatch arrangements and any applicable delivery charges are confirmed by MK Traders upon packing and dispatch based on order weight and destination.',
         links: [{ label: 'Shipping Policy', href: '/shipping-policy' }],
       },
       {
@@ -294,7 +294,7 @@ export const FAQ_GROUPS: FaqGroup[] = [
       {
         id: 'bulk-how-to-quote',
         q: 'How do wholesalers, retailers, contractors, and importers request bulk pricing?',
-        a: 'You can purchase eligible bulk pack sizes directly online for automatic volume discounts, or submit your product list, estimated quantity, and destination through the Bulk Orders page, the "Interested in Bulk Buying?" section on any product page, or our Contact desk to receive a tailored commercial quotation.',
+        a: 'Submit your product list, estimated quantity, and destination through the Bulk Orders page, the "Interested in Bulk Buying?" WhatsApp/phone enquiry section on any product page, or our Contact desk to receive a tailored commercial quotation.',
         links: [
           { label: 'Bulk Orders Guide', href: '/bulk-orders' },
           { label: 'Contact Us', href: '/contact' },
@@ -328,7 +328,7 @@ export const FAQ_GROUPS: FaqGroup[] = [
       {
         id: 'privacy-data-protection',
         q: 'How does MK Traders protect my personal information?',
-        a: 'We align our practices with India’s Digital Personal Data Protection (DPDP) Act, 2023 and collect only data needed to operate accounts, fulfil orders, respond to enquiries, and meet statutory requirements. Technical safeguards include HTTPS/TLS encryption, server-derived authentication, PostgreSQL Row Level Security (RLS), rate limiting, and hashed guest order tokens. We never sell personal data.',
+        a: 'We align our practices with India’s Digital Personal Data Protection (DPDP) Act, 2023 and collect only data needed to operate accounts, fulfil orders, respond to enquiries, and meet statutory requirements. We protect your information with encrypted connections, secure account sign-in, strict access controls, and private order tracking codes. We never sell personal data.',
         links: [{ label: 'Privacy Policy', href: '/privacy-policy' }],
       },
       {

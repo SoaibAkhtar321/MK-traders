@@ -24,7 +24,6 @@ import {
 import {
   BUSINESS_CONFIG,
   areBankTransferDetailsConfigured,
-  isClientDemoPromosEnabled,
 } from '../config/business';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
@@ -33,6 +32,7 @@ import { formatCurrencyMinorUnits } from '../config/currency';
 import { LEGAL_POLICY_VERSION } from '../config/legal';
 import {
   DEFAULT_PAYMENT_CONFIG,
+  buildOrderQuoteCacheKey,
   createPaymentOrder,
   fetchAuthoritativeOrderQuote,
   fetchPaymentGatewayConfig,
@@ -91,8 +91,6 @@ export function PaymentPage() {
     reconciledCartItems,
     directCheckoutItem,
     subtotalINR,
-    discountINR,
-    promoCode,
     region,
     checkoutDraft,
     setLastOrder,
@@ -123,6 +121,8 @@ export function PaymentPage() {
   } | null>(null);
 
   const paymentIdempotencyKeyRef = useRef<string | null>(null);
+  const lastFetchedQuoteKeyRef = useRef<string | null>(null);
+  const hasAutoSelectedMethodRef = useRef(false);
 
   const bankTransferConfigured =
     areBankTransferDetailsConfigured() || Boolean(gatewayConfig.bankTransferConfigured);
@@ -132,12 +132,16 @@ export function PaymentPage() {
     fetchPaymentGatewayConfig().then((cfg) => {
       if (!active) return;
       setGatewayConfig(cfg);
+      if (hasAutoSelectedMethodRef.current) return;
+      hasAutoSelectedMethodRef.current = true;
+      const bankTransferReady =
+        areBankTransferDetailsConfigured() || Boolean(cfg.bankTransferConfigured);
       if (checkoutDraft?.selectedPaymentMethod) {
         setSelectedMethod(checkoutDraft.selectedPaymentMethod);
         return;
       }
       if (isIndia) {
-        if (cfg.mode !== 'live' && bankTransferConfigured) {
+        if (cfg.mode !== 'live' && bankTransferReady) {
           setSelectedMethod('bank_transfer');
         }
       } else {
@@ -146,7 +150,7 @@ export function PaymentPage() {
           setSelectedMethod('international_card');
         } else if (intlCaps?.paypal) {
           setSelectedMethod('paypal');
-        } else if (intlCaps?.bankTransferSwift || bankTransferConfigured) {
+        } else if (intlCaps?.bankTransferSwift || bankTransferReady) {
           setSelectedMethod('bank_transfer');
         } else {
           setSelectedMethod('international_card');
@@ -156,7 +160,7 @@ export function PaymentPage() {
     return () => {
       active = false;
     };
-  }, [bankTransferConfigured, isIndia, checkoutDraft?.selectedPaymentMethod]);
+  }, [isIndia, checkoutDraft?.selectedPaymentMethod]);
 
   const availableTabs = useMemo(() => {
     const caps = gatewayConfig.capabilities;
@@ -215,24 +219,36 @@ export function PaymentPage() {
     () => reconciledCartItems.filter((r) => !r.isUnavailable).map((r) => r.item),
     [reconciledCartItems],
   );
-  const activeItems = isDirectBuyNow && directCheckoutItem ? [directCheckoutItem] : availableCartItems;
+  const activeItems = useMemo(
+    () => (isDirectBuyNow && directCheckoutItem ? [directCheckoutItem] : availableCartItems),
+    [isDirectBuyNow, directCheckoutItem, availableCartItems],
+  );
   const activeSubtotalINR =
     isDirectBuyNow && directCheckoutItem
       ? directCheckoutItem.unitPriceINR * directCheckoutItem.quantity
       : subtotalINR;
 
-  const promoInfo =
-    promoCode && isClientDemoPromosEnabled()
-      ? BUSINESS_CONFIG.demoPromoCodes[promoCode]
-      : undefined;
-  const activeDiscountINR =
-    isDirectBuyNow && directCheckoutItem
-      ? promoInfo
-        ? Math.round((activeSubtotalINR * promoInfo.percentOff) / 100)
-        : 0
-      : discountINR;
-
   const checkoutPath = isDirectBuyNow ? '/checkout?mode=buy-now' : '/checkout';
+
+  const normalizedShippingMethod = isIndia ? 'domestic_standard' : 'international_quote';
+  const normalizedCountryCode = (checkoutDraft?.customer.countryCode || 'IN').trim().toUpperCase();
+  const normalizedQuoteCurrency = isIndia ? 'INR' : region.currency;
+
+  const quotePayloadKey = useMemo(() => {
+    if (!checkoutDraft || activeItems.length === 0) return '';
+    return buildOrderQuoteCacheKey({
+      items: activeItems,
+      shippingMethod: normalizedShippingMethod,
+      countryCode: normalizedCountryCode,
+      currency: normalizedQuoteCurrency,
+    });
+  }, [
+    checkoutDraft,
+    activeItems,
+    normalizedShippingMethod,
+    normalizedCountryCode,
+    normalizedQuoteCurrency,
+  ]);
 
   const paymentAttemptFingerprint = JSON.stringify({
     items: activeItems.map((i) => [
@@ -243,9 +259,8 @@ export function PaymentPage() {
       i.selectedColor || '',
     ]),
     method: selectedMethod,
-    currency: isIndia ? 'INR' : region.currency,
-    shippingMethod: checkoutDraft?.shippingMethod || '',
-    promoCode: promoCode || '',
+    currency: normalizedQuoteCurrency,
+    shippingMethod: normalizedShippingMethod,
     postalCode: checkoutDraft?.customer.postalCode || '',
   });
 
@@ -271,32 +286,49 @@ export function PaymentPage() {
   };
 
   useEffect(() => {
-    if (!checkoutDraft || activeItems.length === 0) {
+    if (!quotePayloadKey) {
+      lastFetchedQuoteKeyRef.current = null;
       setServerQuote(null);
       return;
     }
+    if (lastFetchedQuoteKeyRef.current === quotePayloadKey) {
+      return;
+    }
+
+    const controller = new AbortController();
     let active = true;
-    fetchAuthoritativeOrderQuote({
-      items: activeItems.map((i) => ({
-        productId: i.productId,
-        variantId: i.variantId,
-        quantity: i.quantity,
-        selectedSize: i.selectedSize,
-        selectedColor: i.selectedColor,
-      })),
-      shippingMethod: isIndia ? checkoutDraft.shippingMethod : 'international_quote',
-      countryCode: checkoutDraft.customer.countryCode || 'IN',
-      currency: isIndia ? 'INR' : region.currency,
-      promoCode,
-    }).then((res) => {
-      if (active && res.ok) {
+
+    fetchAuthoritativeOrderQuote(
+      {
+        items: activeItems.map((i) => ({
+          productId: i.productId,
+          variantId: i.variantId,
+          quantity: i.quantity,
+          selectedSize: i.selectedSize,
+          selectedColor: i.selectedColor,
+        })),
+        shippingMethod: normalizedShippingMethod,
+        countryCode: normalizedCountryCode,
+        currency: normalizedQuoteCurrency,
+      },
+      { signal: controller.signal },
+    ).then((res) => {
+      if (!active || (!res.ok && res.aborted)) return;
+      if (res.ok) {
+        lastFetchedQuoteKeyRef.current = quotePayloadKey;
         setServerQuote(res.data);
+      } else if (res.status === 429) {
+        setErrorBanner(res.error);
       }
     });
+
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [checkoutDraft, activeItems, isIndia, region.currency, promoCode]);
+    // Intentionally keyed on canonical quotePayloadKey to prevent duplicate quote loops
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quotePayloadKey]);
 
   // Handle PayPal approval redirect return (?paypal_return=1&token=<PAYPAL_ORDER_ID>)
   useEffect(() => {
@@ -397,26 +429,15 @@ export function PaymentPage() {
     );
   }
 
-  const discountedSubtotalINR = Math.max(0, activeSubtotalINR - activeDiscountINR);
-  const shippingINR: number | null = isIndia
-    ? paymentSandboxService.calculateDomesticShipping(
-        activeSubtotalINR,
-        checkoutDraft.shippingMethod === 'domestic_express'
-          ? 'domestic_express'
-          : 'domestic_standard',
-      )
-    : null;
+  const shippingINR: number | null = null;
   const gstPercent = BUSINESS_CONFIG.domesticShipping.estimatedGstPercent;
-  const taxINR = isIndia ? Math.round((discountedSubtotalINR * gstPercent) / 100) : 0;
-  const finalPayableINR = discountedSubtotalINR + (shippingINR ?? 0) + taxINR;
+  const taxINR = isIndia ? Math.round((activeSubtotalINR * gstPercent) / 100) : 0;
+  const finalPayableINR = activeSubtotalINR + taxINR;
   const activeTabInfo = availableTabs.find((t) => t.id === selectedMethod) || availableTabs[0];
 
-  const shippingLabel =
-    checkoutDraft.shippingMethod === 'domestic_express'
-      ? 'Priority Express Parcel (India)'
-      : checkoutDraft.shippingMethod === 'domestic_standard'
-      ? 'Standard Domestic Courier (India)'
-      : 'International Export Freight (Quoted Separately)';
+  const shippingLabel = isIndia
+    ? 'Domestic Delivery (India)'
+    : 'International Export Freight (Quoted Separately)';
 
   const intlCaps = gatewayConfig.capabilities?.international;
   const isDomesticOnlineLive = gatewayConfig.mode === 'live';
@@ -460,7 +481,7 @@ export function PaymentPage() {
     if (!pendingRazorpayVerification) return;
     setErrorBanner(null);
     setIsProcessing(true);
-    setStatusMessage('Re-verifying your captured Razorpay payment with server...');
+    setStatusMessage('Confirming your Razorpay payment...');
     const verifyRes = await verifyPaymentOrder(pendingRazorpayVerification, accessToken);
     setIsProcessing(false);
     setStatusMessage(null);
@@ -519,20 +540,20 @@ export function PaymentPage() {
         customer: checkoutDraft.customer,
         billingAddress: checkoutDraft.billingAddress ?? null,
         currency: requestedCurrency,
-        shippingMethod: checkoutDraft.shippingMethod,
+        shippingMethod: normalizedShippingMethod,
         shippingLabel,
         paymentMethod: selectedMethod,
         paymentLabel: activeTabInfo.label,
         orderNotes: checkoutDraft.orderNotes,
-        discountINR: activeDiscountINR,
-        promoCode: activeDiscountINR > 0 ? promoCode : null,
-        shippingINR,
+        discountINR: 0,
+        promoCode: null,
+        shippingINR: null,
         taxINR,
         isGuestOrder: !isAuthenticated,
         userId: profile?.id || null,
         turnstileToken: !isAuthenticated ? turnstileToken : undefined,
         acceptedTerms: true,
-        marketingConsent: Boolean(checkoutDraft.marketingConsent),
+        marketingConsent: false,
         policyVersion: checkoutDraft.policyVersion || LEGAL_POLICY_VERSION,
       },
       accessToken,
@@ -608,7 +629,7 @@ export function PaymentPage() {
             razorpay_payment_id: response.razorpay_payment_id,
             razorpay_signature: response.razorpay_signature,
           };
-          setStatusMessage('Verifying payment signature with server...');
+          setStatusMessage('Confirming your payment...');
           const verifyRes = await verifyPaymentOrder(verificationProof, accessToken);
           setIsProcessing(false);
           setStatusMessage(null);
@@ -718,22 +739,22 @@ export function PaymentPage() {
               {isOnlineGatewayLive ? (
                 isIndia ? (
                   <>
-                    <strong>Live Payment Gateway Active ({gatewayConfig.activeProvider}):</strong>{' '}
-                    All payment signatures and INR totals are verified server-side.
+                    <strong>Secure Online Payment Active:</strong>{' '}
+                    Complete your order safely in INR.
                   </>
                 ) : (
                   <>
                     <strong>International Online Checkout Active:</strong>{' '}
-                    Currency ({region.currency}) and amount are locked server-side before gateway authorization.
+                    Your currency ({region.currency}) and final amount are confirmed before payment.
                   </>
                 )
               ) : isIndia ? (
                 <>
-                  <strong>Test / Setup Mode:</strong> Live UPI, Card, and Net Banking keys are not active on the server. Unpaid orders are never marked as paid. Use Cash on Delivery at checkout to complete your order.
+                  <strong>Online Payments Currently Unavailable:</strong> Online UPI, Card, and Net Banking payments are not yet active. Please use Cash on Delivery at checkout to complete your order.
                 </>
               ) : (
                 <>
-                  <strong>International Online Gateway Setup Pending:</strong> Live international card/PayPal merchant activation is not yet enabled on this server. Request an Export Proforma Quotation or use SWIFT Bank Transfer when configured.
+                  <strong>International Online Payments Currently Unavailable:</strong> Online card and PayPal payments are not yet active for international orders. Please request an Export Proforma Quotation or use SWIFT Bank Transfer.
                 </>
               )}
             </p>
@@ -796,8 +817,8 @@ export function PaymentPage() {
                   <p className="text-xs mt-0.5 text-red-900">{errorBanner}</p>
                   <p className="text-[11px] mt-1 text-red-800">
                     {pendingRazorpayVerification
-                      ? `Payment reference ${pendingRazorpayVerification.razorpay_payment_id} is saved locally. Retry verification below instead of starting a duplicate payment.`
-                      : 'No charge is confirmed until verified by the payment gateway. Any temporary stock hold releases automatically if abandoned.'}
+                      ? `Payment reference ${pendingRazorpayVerification.razorpay_payment_id} is saved. Click Retry Confirmation below instead of paying again.`
+                      : 'You are only charged once your payment is confirmed.'}
                   </p>
                 </div>
               </div>
@@ -907,8 +928,8 @@ export function PaymentPage() {
                     </p>
                     <p className="text-xs text-[#4A5248] leading-relaxed">
                       {isIndia
-                        ? 'Live UPI, Credit/Debit Card, and Net Banking processing will become active once merchant credentials are configured on the server. MK Traders never simulates successful online payments.'
-                        : 'Live international card processing (Razorpay International) and PayPal checkout require merchant activation and server credentials. You can submit an Export Proforma Quotation or contact our export desk directly.'}
+                        ? 'Online UPI, Credit/Debit Card, and Net Banking payments are currently being set up and will be available soon.'
+                        : 'Online international card and PayPal payments are currently being set up. You can submit an Export Proforma Quotation or contact our export desk directly.'}
                     </p>
                     <div className="pt-1 flex flex-wrap gap-3">
                       <Link
@@ -1019,8 +1040,8 @@ export function PaymentPage() {
                 ) : selectedMethod === 'paypal' ? (
                   <div className="space-y-3">
                     <p className="p-4 bg-[#F4F8F5] border border-[#C6E2CE] rounded-lg text-xs text-[#173F32] leading-relaxed">
-                      Clicking Pay with PayPal redirects you to PayPal&apos;s hosted checkout in{' '}
-                      <strong>{region.currency}</strong>. Your order is only marked paid after server-side PayPal capture and verification.
+                      Clicking Continue to PayPal redirects you to PayPal&apos;s secure checkout in{' '}
+                      <strong>{region.currency}</strong>. Your order is confirmed as soon as payment completes.
                     </p>
                     <p className="text-[11px] text-[#4A5248] leading-relaxed">
                       PayPal availability applies to international (non-INR) orders only. Your card issuer or PayPal may apply currency conversion fees.
@@ -1029,16 +1050,16 @@ export function PaymentPage() {
                 ) : selectedMethod === 'international_card' ? (
                   <div className="space-y-3">
                     <p className="p-4 bg-[#F4F8F5] border border-[#C6E2CE] rounded-lg text-xs text-[#173F32] leading-relaxed">
-                      Clicking Pay Securely opens Razorpay&apos;s hosted international card checkout in{' '}
-                      <strong>{region.currency}</strong> ({intlCaps?.enabledCardNetworks?.join(', ') || 'Visa, Mastercard'}). Card credentials are entered exclusively inside Razorpay&apos;s PCI-DSS checkout modal with 3D Secure 2 (3DS2) authentication where required.
+                      Clicking Pay Securely opens Razorpay&apos;s secure international card checkout in{' '}
+                      <strong>{region.currency}</strong> ({intlCaps?.enabledCardNetworks?.join(', ') || 'Visa, Mastercard'}). Your card details are entered directly in Razorpay&apos;s secure checkout window.
                     </p>
                     <p className="text-[11px] text-[#4A5248] leading-relaxed">
-                      Storefront display amounts are indicative until locked by the server when your payment session begins. Your issuing bank may apply foreign transaction fees. Destination import duties and VAT/GST are borne by the buyer unless stated on an export proforma invoice.
+                      Display amounts are indicative until confirmed when payment begins. Your issuing bank may apply foreign transaction fees, and destination import duties or VAT/GST are borne by the buyer unless stated on an export proforma invoice.
                     </p>
                   </div>
                 ) : (
                   <p className="p-4 bg-[#F4F8F5] border border-[#C6E2CE] rounded-lg text-xs text-[#173F32] leading-relaxed">
-                    Clicking Pay Securely opens the live hosted {gatewayConfig.activeProvider.toUpperCase()} checkout modal in INR. Card and UPI credentials are entered exclusively inside the gateway popup.
+                    Clicking Pay Securely opens the secure checkout window in INR. Card and UPI details are entered directly inside the payment window.
                   </p>
                 )}
 
@@ -1121,23 +1142,10 @@ export function PaymentPage() {
                   </dd>
                 </div>
 
-                {(serverQuote?.pricing.discountINR ?? activeDiscountINR) > 0 && (
-                  <div className="flex justify-between text-[#173F32]">
-                    <dt className="font-medium">Discount ({promoCode})</dt>
-                    <dd className="tabular-nums font-semibold">
-                      -{formatPrice(serverQuote?.pricing.discountINR ?? activeDiscountINR)}
-                    </dd>
-                  </div>
-                )}
-
                 <div className="flex justify-between">
                   <dt className="text-[#2E352D]">Shipping</dt>
                   <dd className="tabular-nums font-semibold text-[#141914]">
-                    {shippingINR === null
-                      ? 'Quoted Separately'
-                      : shippingINR === 0
-                      ? 'Free'
-                      : formatPrice(shippingINR)}
+                    {isIndia ? 'Confirmed on dispatch' : 'Quoted Separately'}
                   </dd>
                 </div>
 
@@ -1160,8 +1168,7 @@ export function PaymentPage() {
                       serverQuote?.pricing.presentmentCurrency &&
                       serverQuote.pricing.presentmentCurrency !== 'INR' && (
                         <span className="block text-[11px] text-[#4A5248] mt-0.5">
-                          Base INR {(serverQuote.pricing.totalINR ?? finalPayableINR).toLocaleString('en-IN')} ·{' '}
-                          {serverQuote.pricing.fxRateSource || 'server-fx'}
+                          Base INR {(serverQuote.pricing.totalINR ?? finalPayableINR).toLocaleString('en-IN')}
                         </span>
                       )}
                   </dd>

@@ -281,7 +281,7 @@ export function PushNotificationsCard({
         if (!ok) {
           errText =
             getPendingPushRelinquishment()?.lastError ||
-            'Could not complete server cleanup for the previous account. Please try again.';
+            'Could not finish clearing notifications for the previous account. Please try again.';
         }
       } else {
         const res = await retryPendingPushRelinquishment({ accessToken });
@@ -292,7 +292,7 @@ export function PushNotificationsCard({
       if (ok) {
         setFeedback({
           type: 'success',
-          text: 'Previous account push notification cleanup completed on the server.',
+          text: 'Previous account notifications have been cleared for this browser.',
         });
         await loadState();
       } else {
@@ -300,7 +300,7 @@ export function PushNotificationsCard({
           type: 'error',
           text:
             errText ||
-            'Could not complete server cleanup for the previous account. Please try again.',
+            'Could not finish clearing notifications for the previous account. Please try again.',
         });
       }
     } finally {
@@ -312,7 +312,7 @@ export function PushNotificationsCard({
     optionalAuth?.pushCleanupError ||
     (pendingCleanup
       ? pendingCleanup.lastError ||
-        'Previous account push notification cleanup did not complete on the server. Retry cleanup to ensure the prior account is detached from this browser.'
+        'Previous account notification cleanup did not finish. Click Retry to detach the prior account from this browser.'
       : null);
 
   const heading =
@@ -404,7 +404,7 @@ export function PushNotificationsCard({
         <div className="p-3 rounded-lg bg-[#FBF5E8] border border-[#E5D2A8] text-xs text-[#594318] flex items-start gap-2">
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>
-            Browser push delivery is awaiting server VAPID key configuration. Email notifications continue working normally.
+            Browser notifications are currently unavailable. Email notifications continue working normally.
           </span>
         </div>
       )}

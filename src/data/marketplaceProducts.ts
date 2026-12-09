@@ -1,20 +1,5 @@
-import { Product, VolumeDiscountTier } from '../types/store';
+import { Product } from '../types/store';
 import { ASSETS } from './categories';
-
-const CLOTHING_TIERS: VolumeDiscountTier[] = [
-  { minQty: 3, percentOff: 5, label: '3+ units (5% off)' },
-  { minQty: 10, percentOff: 10, label: '10+ units (10% off)' },
-];
-
-const UTENSIL_TIERS: VolumeDiscountTier[] = [
-  { minQty: 4, percentOff: 5, label: '4+ units (5% off)' },
-  { minQty: 10, percentOff: 10, label: '10+ units (10% off)' },
-];
-
-const HARDWARE_TIERS: VolumeDiscountTier[] = [
-  { minQty: 6, percentOff: 5, label: '6+ units (5% off)' },
-  { minQty: 20, percentOff: 10, label: '20+ units (10% off)' },
-];
 
 /**
  * Curated Marketplace Products across Clothing, Copper & Brass Utensils, and Gate Hardware:
@@ -80,7 +65,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 1090,
         sku: 'MKT-CL-KRT-01',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         inStock: true,
       },
       {
@@ -91,7 +75,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 4650,
         sku: 'MKT-CL-KRT-06',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -164,7 +147,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 1150,
         sku: 'MKT-CL-SHR-01',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         inStock: true,
       },
       {
@@ -175,7 +157,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 4200,
         sku: 'MKT-CL-SHR-05',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -247,7 +228,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 1550,
         sku: 'MKT-CL-EMB-01',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         inStock: true,
       },
       {
@@ -258,7 +238,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 6850,
         sku: 'MKT-CL-EMB-06',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -328,7 +307,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 840,
         sku: 'MKT-CL-IND-01',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         inStock: true,
       },
       {
@@ -339,7 +317,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 4450,
         sku: 'MKT-CL-IND-06',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -409,7 +386,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 590,
         sku: 'MKT-CL-STL-01',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         inStock: true,
       },
       {
@@ -420,7 +396,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 4950,
         sku: 'MKT-CL-STL-12',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -491,7 +466,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 2670,
         sku: 'MKT-CL-TRI-03',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         inStock: true,
       },
       {
@@ -502,7 +476,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 8400,
         sku: 'MKT-CL-TRI-12',
         minOrderQty: 1,
-        volumeDiscounts: CLOTHING_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -572,7 +545,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 2890,
         sku: 'MKT-CB-CJG-01',
         minOrderQty: 1,
-        volumeDiscounts: UTENSIL_TIERS,
         inStock: true,
       },
       {
@@ -583,7 +555,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 13200,
         sku: 'MKT-CB-CJG-06',
         minOrderQty: 1,
-        volumeDiscounts: UTENSIL_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -651,7 +622,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 950,
         sku: 'MKT-CB-CBT-01',
         minOrderQty: 1,
-        volumeDiscounts: UTENSIL_TIERS,
         inStock: true,
       },
       {
@@ -662,7 +632,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 8100,
         sku: 'MKT-CB-CBT-12',
         minOrderQty: 1,
-        volumeDiscounts: UTENSIL_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -727,7 +696,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 1180,
         sku: 'MKT-CB-CTM-04',
         minOrderQty: 1,
-        volumeDiscounts: UTENSIL_TIERS,
         inStock: true,
       },
       {
@@ -738,7 +706,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 6200,
         sku: 'MKT-CB-CTM-24',
         minOrderQty: 1,
-        volumeDiscounts: UTENSIL_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -810,7 +777,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 420,
         sku: 'MKT-HW-KND-01',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         inStock: true,
       },
       {
@@ -821,7 +787,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 5800,
         sku: 'MKT-HW-KND-20',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -887,7 +852,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 420,
         sku: 'MKT-HW-ANG-04',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         inStock: true,
       },
       {
@@ -898,7 +862,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 3650,
         sku: 'MKT-HW-ANG-40',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -965,7 +928,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 560,
         sku: 'MKT-HW-HNG-02',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         inStock: true,
       },
       {
@@ -976,7 +938,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 5100,
         sku: 'MKT-HW-HNG-24',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -1041,7 +1002,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 260,
         sku: 'MKT-HW-BLT-01',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         inStock: true,
       },
       {
@@ -1052,7 +1012,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 4550,
         sku: 'MKT-HW-BLT-20',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -1117,7 +1076,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 390,
         sku: 'MKT-HW-SSH-02',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         inStock: true,
       },
       {
@@ -1128,7 +1086,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 5150,
         sku: 'MKT-HW-SSH-30',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         isBulkPack: true,
         inStock: true,
       },
@@ -1194,7 +1151,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         compareAtPriceINR: 540,
         sku: 'MKT-HW-SWV-01',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         inStock: true,
       },
       {
@@ -1205,7 +1161,6 @@ export const EXPANDED_MARKETPLACE_PRODUCTS: Product[] = [
         priceINR: 4750,
         sku: 'MKT-HW-SWV-12',
         minOrderQty: 1,
-        volumeDiscounts: HARDWARE_TIERS,
         isBulkPack: true,
         inStock: true,
       },
