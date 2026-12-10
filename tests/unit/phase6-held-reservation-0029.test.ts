@@ -4,7 +4,7 @@ import { join } from 'node:path';
 
 const dir = join(process.cwd(), 'supabase', 'migrations');
 const file = readdirSync(dir).find((f) => f.startsWith('0029_'))!;
-const sql = readFileSync(join(dir, file), 'utf8');
+const sql = readFileSync(join(dir, file), 'utf8').replace(/\r\n/g, '\n');
 
 describe('migration 0029 (Phase 6: held refund reservation lifecycle) static contract', () => {
   it('immediately follows migration 0028 without renaming historical migrations', () => {

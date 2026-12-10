@@ -422,7 +422,7 @@ describe('MK Traders Branding, About Us, Legal Pages & Customer Consent', () => 
 
     it('migration 0032 defines append-only public.consent_records with RLS and immutability triggers', () => {
       const sql = readFileSync(
-        join(ROOT, 'supabase/migrations/0032_customer_consent_records.sql'),
+        join(ROOT, 'supabase/migrations/0033_customer_consent_records.sql'),
         'utf8',
       );
       expect(sql).toContain('create table if not exists public.consent_records');

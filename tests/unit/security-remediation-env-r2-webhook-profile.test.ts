@@ -184,18 +184,18 @@ describe('MK-02 R2 orphan cleanup fails closed', () => {
 describe('Profile permissions and consent migrations', () => {
   const sql = (f: string) => readFileSync(`supabase/migrations/${f}`, 'utf8');
   it('profiles: clients keep SELECT only', () => {
-    const s = sql('0033_profiles_least_privilege.sql');
+    const s = sql('0034_profiles_least_privilege.sql');
     expect(s).toMatch(/revoke all on table public\.profiles from anon/);
     expect(s).toMatch(/grant select on table public\.profiles to authenticated/);
     expect(s).not.toMatch(/grant (insert|update|delete|truncate)/i);
   });
   it('consent: only user_id anonymisation after auth deletion may update; delete still blocked', () => {
-    const s = sql('0034_consent_records_deletion_safe.sql');
+    const s = sql('0035_consent_records_deletion_safe.sql');
     expect(s).toMatch(/new\.user_id is null/);
     expect(s).toMatch(/not exists \(select 1 from auth\.users/);
     expect(s).toMatch(/grant select, insert on table public\.consent_records to service_role/);
     expect(s).not.toMatch(/grant [^;]*(update|delete)[^;]*to (anon|authenticated|service_role)/i);
-    expect(sql('0032_customer_consent_records.sql')).toMatch(/before delete on public\.consent_records/);
+    expect(sql('0033_customer_consent_records.sql')).toMatch(/before delete on public\.consent_records/);
   });
 });
 
