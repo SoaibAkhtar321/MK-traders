@@ -51,7 +51,10 @@ export interface CreatePaymentOrderPayload {
 }
 
 export interface CreatePaymentOrderResponse {
-  mode: 'live' | 'sandbox';
+  mode: 'live' | 'test' | 'sandbox';
+  paymentEnvironment?: 'live' | 'test' | 'disabled' | 'misconfigured';
+  livePaymentsEnabled?: boolean;
+  testCheckoutAllowed?: boolean;
   provider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'bank_transfer' | 'sandbox';
   orderNumber: string;
   gatewayOrderId: string;
@@ -135,9 +138,15 @@ export interface AuthoritativeOrderQuoteResponse {
     codAvailableForOrder: boolean;
     codUnavailableReason: string | null;
     codMaxOrderINR: number;
+    paymentMode?: 'test' | 'live' | 'disabled';
+    paymentEnvironment?: 'live' | 'test' | 'disabled' | 'misconfigured';
+    livePaymentsEnabled?: boolean;
+    testCheckoutAllowed?: boolean;
     onlinePaymentsConfigured: boolean;
+    onlinePaymentsAvailable?: boolean;
     internationalOnlinePaymentsConfigured?: boolean;
     activeOnlineProvider: string | null;
+    configError?: string | null;
     capabilities?: PaymentGatewayPublicConfig['capabilities'];
   };
 }
@@ -214,6 +223,13 @@ export interface TrackedOrderDetails {
 
 export const DEFAULT_PAYMENT_CONFIG: PaymentGatewayPublicConfig = {
   mode: 'sandbox',
+  paymentMode: 'disabled',
+  paymentEnvironment: 'disabled',
+  livePaymentsEnabled: false,
+  testCheckoutAllowed: false,
+  onlinePaymentsAvailable: false,
+  configError: null,
+  configErrorCode: null,
   activeProvider: 'sandbox',
   preferredProvider: 'auto',
   codEnabled: true,
@@ -247,10 +263,43 @@ export const DEFAULT_PAYMENT_CONFIG: PaymentGatewayPublicConfig = {
     },
   },
   providers: {
-    razorpay: { configured: false, internationalEnabled: false, supportedCurrencies: ['INR'], keyId: null, webhookConfigured: false },
-    paypal: { configured: false, clientId: null, env: 'sandbox', supportedCurrencies: [], webhookConfigured: false },
-    stripe: { configured: false, indiaEligible: false, publishableKey: null, webhookConfigured: false },
-    cashfree: { configured: false, env: 'sandbox', webhookConfigured: false },
+    razorpay: {
+      configured: false,
+      available: false,
+      environment: 'unconfigured',
+      configError: null,
+      internationalEnabled: false,
+      supportedCurrencies: ['INR'],
+      keyId: null,
+      webhookConfigured: false,
+    },
+    paypal: {
+      configured: false,
+      available: false,
+      environment: 'unconfigured',
+      configError: null,
+      clientId: null,
+      env: 'sandbox',
+      supportedCurrencies: [],
+      webhookConfigured: false,
+    },
+    stripe: {
+      configured: false,
+      available: false,
+      environment: 'unconfigured',
+      configError: null,
+      indiaEligible: false,
+      publishableKey: null,
+      webhookConfigured: false,
+    },
+    cashfree: {
+      configured: false,
+      available: false,
+      environment: 'unconfigured',
+      configError: null,
+      env: 'sandbox',
+      webhookConfigured: false,
+    },
   },
   enabledMethods: {
     cod: true,

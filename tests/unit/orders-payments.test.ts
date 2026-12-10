@@ -164,12 +164,13 @@ describe('authoritative order pricing and request hashing', () => {
   it('uses authoritative Supabase prices (overriding client/static prices) and never backfills missing DB products', async () => {
     const prodWithDb = makeEnv({
       APP_ENV: 'production',
+      PAYMENT_MODE: 'live',
       SESSION_SECRET: 'prod-session-secret-0123456789abcdef',
       TURNSTILE_SECRET_KEY: 'turnstile-test-secret',
       SUPABASE_URL: 'https://test.supabase.co',
       SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
-      RAZORPAY_KEY_ID: 'rzp_test_key',
-      RAZORPAY_KEY_SECRET: 'rzp_test_secret',
+      RAZORPAY_KEY_ID: 'rzp_live_key',
+      RAZORPAY_KEY_SECRET: 'rzp_live_secret',
     });
     const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121')!;
     const dbOverriddenProduct = {

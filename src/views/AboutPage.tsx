@@ -22,9 +22,9 @@ import { useStore } from '../context/StoreContext';
 import { CATEGORIES } from '../data/categories';
 
 const STOREFRONT_HERO_IMAGE =
-  '/assets/aistudio/MK_Traders_Storefront_Under_Blue_Skies_f1e58abb.png';
+  '/assets/images/storefront_proprietor_logo_1796863099563.jpg';
 const SHOP_INTERIOR_AUTHENTIC_IMAGE =
-  '/assets/aistudio/shop_brassware_separate__1__e0809f6e.jpg';
+  '/assets/images/brassware_shop_solo_1796863093649.jpg';
 const SHOP_PEOPLE_TRUST_IMAGE =
   '/assets/aistudio/file_000000005a70821186d75ce9120b30ab_c1dff3cc.png';
 
@@ -125,8 +125,9 @@ export function AboutPage() {
             <div className="rounded-2xl overflow-hidden border border-[#C4A46A]/35 bg-[#0C211B] shadow-2xl">
               <img
                 src={STOREFRONT_HERO_IMAGE}
-                alt="MK Traders storefront visual featuring the forest-green and gold signboard, official MK emblem, six product categories, and blue-shuttered trading bays"
+                alt="MK Traders storefront featuring the forest-green and gold signboard with the proprietor portrait emblem, six product categories, and blue-shuttered trading bays"
                 className="w-full h-auto block object-cover"
+                referrerPolicy="no-referrer"
               />
             </div>
             <figcaption className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#C7D7CE]">
@@ -150,8 +151,9 @@ export function AboutPage() {
               <figure className="rounded-2xl overflow-hidden bg-white border border-[#E5DEC9] shadow-sm">
                 <img
                   src={SHOP_INTERIOR_AUTHENTIC_IMAGE}
-                  alt="Inside the MK Traders shop with two shopkeepers seated on a traditional rug in front of shelves stocked with brass and copper vessels"
+                  alt="Inside the MK Traders shop with the proprietor seated on a traditional striped rug in front of shelves stocked with brass and copper vessels"
                   className="w-full h-auto block"
+                  referrerPolicy="no-referrer"
                 />
                 <figcaption className="px-4 py-3 text-xs text-[#4A554E] bg-[#FAF8F4] border-t border-[#EFEAE0]">
                   Inside our physical shop in Rampur — authentic brass and copper utensils stocked

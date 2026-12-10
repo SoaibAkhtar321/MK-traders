@@ -20,7 +20,16 @@ import {
   sha256Hex,
   timingSafeEqualString,
 } from '../lib/crypto';
-import { assertProductionPersistence, isProductionEnv, validateWorkerEnv } from '../lib/env';
+import {
+  assertProductionPersistence,
+  detectCashfreeCredentials,
+  detectRazorpayCredentials,
+  detectStripeCredentials,
+  evaluateProviderForPaymentMode,
+  isProductionEnv,
+  resolvePaymentModePolicy,
+  validateWorkerEnv,
+} from '../lib/env';
 import { resolveServerFxRateTable } from '../lib/fxRates';
 import { attachBaseline } from '../lib/orderConcurrency';
 import {
@@ -162,17 +171,11 @@ export function buildPublicTrackingUrl(env: Env, orderNumber: string): string | 
 
 export function detectGatewayConfig(env: Env) {
   const caps = resolveProviderCapabilities(env);
-  const razorpayKeyId = env.RAZORPAY_KEY_ID?.trim() || null;
-  const razorpayReady = caps.razorpayConfigured;
-
-  const paypalClientId = env.PAYPAL_CLIENT_ID?.trim() || null;
-  const paypalReady = caps.paypalConfigured;
-
-  const stripePublishable = env.STRIPE_PUBLISHABLE_KEY?.trim() || null;
+  const policy = caps.policy;
+  const razorpayReady = caps.razorpayAvailable;
+  const paypalReady = caps.paypalAvailable;
   const stripeReady = caps.stripeActive;
-
-  const cashfreeReady = caps.cashfreeConfigured;
-  const cashfreeEnv = env.CASHFREE_ENV === 'production' ? 'production' : 'sandbox';
+  const cashfreeReady = caps.cashfreeAvailable;
 
   const envPreferred = (env.PAYMENT_PROVIDER || '').trim().toLowerCase();
   const preferred =
@@ -203,8 +206,76 @@ export function detectGatewayConfig(env: Env) {
   const demoPromosEnabled = isDemoPromosEnabled(env.ENABLE_DEMO_PROMOS, isProductionEnv(env));
   const currencySummary = getEnabledProviderCurrenciesSummary(env);
 
+  const livePaymentsEnabled =
+    policy.valid &&
+    !policy.blocksOnlinePayments &&
+    policy.paymentMode === 'live' &&
+    onlinePaymentsConfigured;
+  const testCheckoutAllowed =
+    !policy.isProduction &&
+    policy.valid &&
+    !policy.blocksOnlinePayments &&
+    policy.paymentMode === 'test' &&
+    onlinePaymentsConfigured;
+
+  // Determine the most relevant non-secret configuration error if online payments are blocked
+  const preferredProviderAccess =
+    preferred === 'razorpay'
+      ? caps.razorpayAccess
+      : preferred === 'paypal'
+      ? caps.paypalAccess
+      : preferred === 'stripe'
+      ? caps.stripeAccess
+      : preferred === 'cashfree'
+      ? caps.cashfreeAccess
+      : null;
+
+  const firstMisconfiguredAccess =
+    preferredProviderAccess && !preferredProviderAccess.available && preferredProviderAccess.error
+      ? preferredProviderAccess
+      : [
+          caps.razorpayAccess,
+          caps.paypalAccess,
+          caps.stripeIndiaEligible ? caps.stripeAccess : null,
+          caps.cashfreeAccess,
+        ].find((a) => a && !a.available && a.error) || null;
+
+  const configError: string | null = !policy.valid
+    ? policy.error
+    : onlinePaymentsConfigured
+    ? null
+    : firstMisconfiguredAccess?.error || policy.error || null;
+  const configErrorCode: string | null = !policy.valid
+    ? policy.code
+    : onlinePaymentsConfigured
+    ? null
+    : firstMisconfiguredAccess?.code || policy.code || null;
+
+  const paymentEnvironment: 'live' | 'test' | 'disabled' | 'misconfigured' = !policy.valid
+    ? 'misconfigured'
+    : livePaymentsEnabled
+    ? 'live'
+    : testCheckoutAllowed
+    ? 'test'
+    : configError
+    ? 'misconfigured'
+    : 'disabled';
+
+  const mode: 'live' | 'test' | 'sandbox' = livePaymentsEnabled
+    ? 'live'
+    : testCheckoutAllowed
+    ? 'test'
+    : 'sandbox';
+
   return {
-    mode: onlinePaymentsConfigured ? ('live' as const) : ('sandbox' as const),
+    mode,
+    paymentMode: policy.paymentMode,
+    paymentEnvironment,
+    livePaymentsEnabled,
+    testCheckoutAllowed,
+    onlinePaymentsAvailable: onlinePaymentsConfigured,
+    configError,
+    configErrorCode,
     activeProvider,
     preferredProvider: runtimeState.gatewayPrefs.preferredProvider,
     codEnabled,
@@ -243,27 +314,39 @@ export function detectGatewayConfig(env: Env) {
     providers: {
       razorpay: {
         configured: razorpayReady,
+        available: razorpayReady,
+        environment: caps.razorpayEnvironment,
+        configError: caps.razorpayAccess.error,
         internationalEnabled: caps.razorpayInternationalEnabled,
         supportedCurrencies: caps.razorpayCurrencies,
-        keyId: razorpayReady ? razorpayKeyId : null,
+        keyId: caps.razorpayKeyId,
         webhookConfigured: Boolean(env.RAZORPAY_WEBHOOK_SECRET?.trim()),
       },
       paypal: {
         configured: paypalReady,
-        clientId: paypalReady ? paypalClientId : null,
+        available: paypalReady,
+        environment: caps.paypalEnvironment,
+        configError: caps.paypalAccess.error,
+        clientId: caps.paypalClientId,
         env: caps.paypalEnv,
         supportedCurrencies: caps.paypalCurrencies,
         webhookConfigured: Boolean(env.PAYPAL_WEBHOOK_ID?.trim()),
       },
       stripe: {
         configured: stripeReady,
+        available: stripeReady,
+        environment: caps.stripeEnvironment,
+        configError: caps.stripeAccess.error,
         indiaEligible: caps.stripeIndiaEligible,
-        publishableKey: stripeReady ? stripePublishable : null,
+        publishableKey: caps.stripePublishableKey,
         webhookConfigured: Boolean(env.STRIPE_WEBHOOK_SECRET?.trim()),
       },
       cashfree: {
         configured: cashfreeReady,
-        env: cashfreeEnv as 'sandbox' | 'production',
+        available: cashfreeReady,
+        environment: caps.cashfreeEnvironment,
+        configError: caps.cashfreeAccess.error,
+        env: caps.cashfreeEnv,
         webhookConfigured: Boolean(env.CASHFREE_WEBHOOK_SECRET?.trim()),
       },
     },
@@ -568,9 +651,18 @@ export async function releaseStockReservationForPayment(
 export function buildPaymentSetupChecklist(env: Env) {
   const envReport = validateWorkerEnv(env);
   const cfg = detectGatewayConfig(env);
+  const policy = resolvePaymentModePolicy(env);
+  const rzpCred = detectRazorpayCredentials(env);
+  const stripeCred = detectStripeCredentials(env);
   return {
     environment: envReport.environment,
     mode: cfg.mode,
+    paymentMode: cfg.paymentMode,
+    paymentEnvironment: cfg.paymentEnvironment,
+    livePaymentsEnabled: cfg.livePaymentsEnabled,
+    testCheckoutAllowed: cfg.testCheckoutAllowed,
+    configError: cfg.configError,
+    providerEnvironments: envReport.providerEnvironments,
     activeProvider: cfg.activeProvider,
     checks: {
       supabaseConfigured: envReport.configured.supabase,
@@ -578,16 +670,24 @@ export function buildPaymentSetupChecklist(env: Env) {
       turnstileConfigured: envReport.configured.turnstile,
       emailConfigured: isEmailConfigured(env),
       cronReconcileConfigured: true,
+      paymentModeValid: policy.valid,
+      r2BindingConfigured: envReport.configured.r2Binding,
+      r2PublicBaseUrlConfigured: envReport.configured.r2PublicBaseUrl,
+      r2Activated: envReport.configured.r2Activated,
       razorpayKeyId: Boolean(env.RAZORPAY_KEY_ID?.trim()),
       razorpayKeySecret: Boolean(env.RAZORPAY_KEY_SECRET?.trim()),
+      razorpayValidKeyPrefix: rzpCred.environment === 'live' || rzpCred.environment === 'test',
+      razorpayLiveCredentials: rzpCred.environment === 'live',
       razorpayWebhookSecret: Boolean(env.RAZORPAY_WEBHOOK_SECRET?.trim()),
       stripePublishableKey: Boolean(env.STRIPE_PUBLISHABLE_KEY?.trim()),
       stripeSecretKey: Boolean(env.STRIPE_SECRET_KEY?.trim()),
+      stripeValidKeyPair: stripeCred.environment === 'live' || stripeCred.environment === 'test',
       stripeWebhookSecret: Boolean(env.STRIPE_WEBHOOK_SECRET?.trim()),
       cashfreeClientId: Boolean(env.CASHFREE_CLIENT_ID?.trim()),
       cashfreeClientSecret: Boolean(env.CASHFREE_CLIENT_SECRET?.trim()),
       cashfreeWebhookSecret: Boolean(env.CASHFREE_WEBHOOK_SECRET?.trim()),
       cashfreeProductionMode: env.CASHFREE_ENV === 'production',
+      paypalLiveMode: (env.PAYPAL_ENV || '').trim().toLowerCase() === 'live',
     },
   };
 }
@@ -7655,57 +7755,74 @@ export async function handlePaymentRoutes(
       );
     }
 
-    // Resolve target payment provider strictly server-side
+    // Resolve target payment provider strictly server-side with PAYMENT_MODE guard
     const caps = resolveProviderCapabilities(env);
     let targetProvider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'bank_transfer' | 'sandbox';
     if (method === 'bank_transfer') {
       targetProvider = 'bank_transfer';
-    } else if (method === 'paypal') {
-      if (!caps.paypalConfigured) {
-        return jsonError(
-          'PayPal checkout is not configured yet. Please select another payment method.',
-          503,
-          'PAYPAL_NOT_CONFIGURED',
-        );
-      }
-      targetProvider = 'paypal';
-    } else if (method === 'international_card') {
-      if (caps.razorpayInternationalEnabled) {
-        targetProvider = 'razorpay';
-      } else if (caps.stripeActive) {
-        targetProvider = 'stripe';
-      } else if (caps.razorpayConfigured) {
-        // Let resolveServerPaymentCurrency return precise INTERNATIONAL_CURRENCY_NOT_ACTIVATED when foreign currency requested
-        targetProvider = 'razorpay';
-      } else {
-        return jsonError(
-          'International card payments require Razorpay International activation or eligible international gateway credentials.',
-          503,
-          'INTERNATIONAL_PAYMENT_SETUP_PENDING',
-        );
-      }
     } else {
-      if (!config.onlinePaymentsConfigured || config.activeProvider === 'sandbox') {
-        return jsonError(
-          'Online payment gateway setup is pending. Please use Cash on Delivery at checkout or configure live Razorpay, PayPal, Stripe, or Cashfree keys.',
-          503,
-          'PAYMENT_SETUP_PENDING',
-        );
+      // Enforce server-side PAYMENT_MODE safety guard before any online gateway routing
+      if (!caps.policy.valid || caps.policy.blocksOnlinePayments) {
+        const safeMessage = isProductionEnv(env)
+          ? 'Online payments are currently unavailable. Please use Cash on Delivery at checkout or contact MK Traders.'
+          : caps.policy.error || 'Online payments are currently disabled by PAYMENT_MODE.';
+        return jsonError(safeMessage, 503, caps.policy.code || 'PAYMENT_MODE_DISABLED');
       }
-      // Domestic methods (upi/card/netbanking) must never accidentally route to PayPal
-      if (config.activeProvider === 'paypal') {
-        if (caps.razorpayConfigured) targetProvider = 'razorpay';
-        else if (caps.cashfreeConfigured) targetProvider = 'cashfree';
-        else if (caps.stripeActive) targetProvider = 'stripe';
-        else {
-          return jsonError(
-            'Domestic Indian payment gateway is not configured.',
-            503,
-            'PAYMENT_SETUP_PENDING',
-          );
+
+      if (method === 'paypal') {
+        if (!caps.paypalAvailable) {
+          const ppCode = caps.paypalAccess.code || 'PAYPAL_NOT_CONFIGURED';
+          const ppMessage = isProductionEnv(env)
+            ? 'PayPal checkout is currently unavailable. Please select another payment method.'
+            : caps.paypalAccess.error ||
+              'PayPal checkout is not configured yet. Please select another payment method.';
+          return jsonError(ppMessage, 503, ppCode);
+        }
+        targetProvider = 'paypal';
+      } else if (method === 'international_card') {
+        if (caps.razorpayInternationalEnabled) {
+          targetProvider = 'razorpay';
+        } else if (caps.stripeActive) {
+          targetProvider = 'stripe';
+        } else if (caps.razorpayAvailable) {
+          // Let resolveServerPaymentCurrency return precise INTERNATIONAL_CURRENCY_NOT_ACTIVATED when foreign currency requested
+          targetProvider = 'razorpay';
+        } else {
+          const intlErrCode =
+            caps.razorpayAccess.code ||
+            (caps.stripeIndiaEligible ? caps.stripeAccess.code : null) ||
+            'INTERNATIONAL_PAYMENT_SETUP_PENDING';
+          const intlErrMessage = isProductionEnv(env)
+            ? 'International online card payments are currently unavailable. Please request an export quotation or use SWIFT bank transfer.'
+            : caps.razorpayAccess.error ||
+              (caps.stripeIndiaEligible ? caps.stripeAccess.error : null) ||
+              'International card payments require Razorpay International activation or eligible international gateway credentials.';
+          return jsonError(intlErrMessage, 503, intlErrCode);
         }
       } else {
-        targetProvider = config.activeProvider;
+        if (!config.onlinePaymentsConfigured || config.activeProvider === 'sandbox') {
+          const domesticErrCode = config.configErrorCode || 'PAYMENT_SETUP_PENDING';
+          const domesticErrMsg = isProductionEnv(env)
+            ? 'Online payments are currently unavailable. Please use Cash on Delivery at checkout.'
+            : config.configError ||
+              'Online payment gateway setup is pending. Please use Cash on Delivery at checkout or configure Razorpay, PayPal, Stripe, or Cashfree keys matching PAYMENT_MODE.';
+          return jsonError(domesticErrMsg, 503, domesticErrCode);
+        }
+        // Domestic methods (upi/card/netbanking) must never accidentally route to PayPal
+        if (config.activeProvider === 'paypal') {
+          if (caps.razorpayAvailable) targetProvider = 'razorpay';
+          else if (caps.cashfreeAvailable) targetProvider = 'cashfree';
+          else if (caps.stripeActive) targetProvider = 'stripe';
+          else {
+            return jsonError(
+              'Domestic Indian payment gateway is not configured.',
+              503,
+              config.configErrorCode || 'PAYMENT_SETUP_PENDING',
+            );
+          }
+        } else {
+          targetProvider = config.activeProvider;
+        }
       }
     }
 
@@ -7943,8 +8060,11 @@ export async function handlePaymentRoutes(
         return jsonResponse(payloadObj);
       };
 
+      const sessionPaymentEnv: 'live' | 'test' = config.livePaymentsEnabled ? 'live' : 'test';
+
       try {
-        // 1. Live Razorpay Order Creation (Domestic INR + Multi-Currency International when activated)
+        // 1. Razorpay Order Creation (Domestic INR + Multi-Currency International when activated)
+        // Uses https://api.razorpay.com/v1/orders for both test (rzp_test_) and live (rzp_live_) credentials.
         if (targetProvider === 'razorpay') {
           const keyId = env.RAZORPAY_KEY_ID!.trim();
           const keySecret = env.RAZORPAY_KEY_SECRET!.trim();
@@ -7969,6 +8089,7 @@ export async function handlePaymentRoutes(
                 payment_currency: paymentCurrency,
                 fx_rate: String(fxQuote.rate),
                 fx_source: fxQuote.source,
+                payment_environment: sessionPaymentEnv,
               },
             }),
           });
@@ -7999,6 +8120,7 @@ export async function handlePaymentRoutes(
             status: 'initiated',
             rawMeta: {
               method,
+              paymentEnvironment: sessionPaymentEnv,
               paymentCurrency,
               providerCurrency,
               settlementCurrency: 'INR',
@@ -8018,6 +8140,7 @@ export async function handlePaymentRoutes(
           const saved = await savePendingPaymentSession(env, {
             orderNumber,
             provider: 'razorpay',
+            paymentEnvironment: sessionPaymentEnv,
             gatewayOrderId: rzpData.id,
             amountSubunits: providerAmountSubunits,
             currency: providerCurrency,
@@ -8039,7 +8162,10 @@ export async function handlePaymentRoutes(
           }
 
           return rememberIdempotentResponse({
-            mode: 'live',
+            mode: sessionPaymentEnv,
+            paymentEnvironment: sessionPaymentEnv,
+            livePaymentsEnabled: config.livePaymentsEnabled,
+            testCheckoutAllowed: config.testCheckoutAllowed,
             provider: 'razorpay',
             orderNumber,
             gatewayOrderId: rzpData.id,
@@ -8103,6 +8229,7 @@ export async function handlePaymentRoutes(
           const saved = await savePendingPaymentSession(env, {
             orderNumber,
             provider: 'paypal',
+            paymentEnvironment: sessionPaymentEnv,
             gatewayOrderId: ppOrder.gatewayOrderId,
             amountSubunits: providerAmountSubunits,
             currency: providerCurrency,
@@ -8124,7 +8251,10 @@ export async function handlePaymentRoutes(
           }
 
           return rememberIdempotentResponse({
-            mode: 'live',
+            mode: sessionPaymentEnv,
+            paymentEnvironment: sessionPaymentEnv,
+            livePaymentsEnabled: config.livePaymentsEnabled,
+            testCheckoutAllowed: config.testCheckoutAllowed,
             provider: 'paypal',
             orderNumber,
             gatewayOrderId: ppOrder.gatewayOrderId,
@@ -8200,6 +8330,7 @@ export async function handlePaymentRoutes(
           const saved = await savePendingPaymentSession(env, {
             orderNumber,
             provider: 'stripe',
+            paymentEnvironment: sessionPaymentEnv,
             gatewayOrderId: stripeData.id,
             amountSubunits: providerAmountSubunits,
             currency: providerCurrency,
@@ -8221,7 +8352,10 @@ export async function handlePaymentRoutes(
           }
 
           return rememberIdempotentResponse({
-            mode: 'live',
+            mode: sessionPaymentEnv,
+            paymentEnvironment: sessionPaymentEnv,
+            livePaymentsEnabled: config.livePaymentsEnabled,
+            testCheckoutAllowed: config.testCheckoutAllowed,
             provider: 'stripe',
             orderNumber,
             gatewayOrderId: stripeData.id,
@@ -8307,6 +8441,7 @@ export async function handlePaymentRoutes(
           const saved = await savePendingPaymentSession(env, {
             orderNumber,
             provider: 'cashfree',
+            paymentEnvironment: sessionPaymentEnv,
             gatewayOrderId: orderNumber,
             amountSubunits: providerAmountSubunits,
             currency: 'INR',
@@ -8328,7 +8463,10 @@ export async function handlePaymentRoutes(
           }
 
           return rememberIdempotentResponse({
-            mode: 'live',
+            mode: sessionPaymentEnv,
+            paymentEnvironment: sessionPaymentEnv,
+            livePaymentsEnabled: config.livePaymentsEnabled,
+            testCheckoutAllowed: config.testCheckoutAllowed,
             provider: 'cashfree',
             orderNumber,
             gatewayOrderId: orderNumber,
@@ -8525,7 +8663,7 @@ export async function handlePaymentRoutes(
     const trackingUrl = buildPublicTrackingUrl(env, session.orderNumber);
     const verifiedTotalINR = Number(session.draftOrder.totalINR) || 0;
 
-    // Razorpay HMAC-SHA256 + Server API Verification
+    // Razorpay HMAC-SHA256 + Strict Server API Verification (fail-closed)
     if (session.provider === 'razorpay') {
       const paymentId =
         typeof body.razorpay_payment_id === 'string' ? body.razorpay_payment_id.trim() : '';
@@ -8533,10 +8671,38 @@ export async function handlePaymentRoutes(
         typeof body.razorpay_order_id === 'string' ? body.razorpay_order_id.trim() : '';
       const signature =
         typeof body.razorpay_signature === 'string' ? body.razorpay_signature.trim() : '';
-      const keyId = env.RAZORPAY_KEY_ID?.trim() || '';
+
+      const rzpPolicy = resolvePaymentModePolicy(env);
+      const rzpCred = detectRazorpayCredentials(env);
+      const rzpAccess = evaluateProviderForPaymentMode('Razorpay', rzpCred, rzpPolicy);
+      const keyId = rzpCred.keyId || '';
       const secret = env.RAZORPAY_KEY_SECRET?.trim() || '';
 
-      if (!paymentId || !orderId || !signature || orderId !== session.gatewayOrderId) {
+      if (!rzpAccess.available || !keyId || !secret) {
+        return jsonError(
+          isProductionEnv(env)
+            ? 'Payment verification is currently unavailable. Please contact support with your order number.'
+            : rzpAccess.error || 'Razorpay verification credentials are not configured.',
+          503,
+          rzpAccess.code || 'RAZORPAY_VERIFY_MISCONFIGURED',
+        );
+      }
+
+      if (session.paymentEnvironment && session.paymentEnvironment !== rzpCred.environment) {
+        return jsonError(
+          'Razorpay credential environment does not match the payment session environment.',
+          503,
+          'PAYMENT_ENV_MISMATCH',
+        );
+      }
+
+      if (
+        !paymentId ||
+        !/^[a-zA-Z0-9_-]{4,100}$/.test(paymentId) ||
+        !orderId ||
+        !signature ||
+        orderId !== session.gatewayOrderId
+      ) {
         return jsonError(
           'Missing or mismatched Razorpay payment verification parameters.',
           400,
@@ -8565,140 +8731,264 @@ export async function handlePaymentRoutes(
         );
       }
 
-      // Verify captured payment status, order_id, amount, and currency directly against Razorpay API
+      // Unconditionally verify payment ID, order_id, amount, currency, and status directly against Razorpay API
       const expectedCurrency = String(session.providerCurrency || session.currency || 'INR').toUpperCase();
-      if (keyId && secret) {
-        const auth = btoa(`${keyId}:${secret}`);
-        let rzpPayRes: Response;
+      const auth = btoa(`${keyId}:${secret}`);
+      let rzpPayRes: Response;
+      try {
+        rzpPayRes = await fetch(
+          `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
+          { headers: { Authorization: `Basic ${auth}` } },
+        );
+      } catch {
+        return jsonError(
+          'Unable to confirm Razorpay payment status right now. Please retry verification.',
+          502,
+          'RAZORPAY_VERIFY_UNAVAILABLE',
+        );
+      }
+
+      if (!rzpPayRes.ok) {
+        return jsonError(
+          'Could not verify Razorpay payment record with gateway. Please retry verification.',
+          502,
+          'RAZORPAY_VERIFY_FAILED',
+        );
+      }
+
+      const rzpPayRaw = await rzpPayRes.json().catch(() => null);
+      if (!rzpPayRaw || typeof rzpPayRaw !== 'object' || Array.isArray(rzpPayRaw)) {
+        return jsonError(
+          'Razorpay returned an invalid payment verification response.',
+          502,
+          'INVALID_GATEWAY_RESPONSE',
+        );
+      }
+      const rzpPay = rzpPayRaw as {
+        id?: unknown;
+        order_id?: unknown;
+        status?: unknown;
+        amount?: unknown;
+        currency?: unknown;
+      };
+
+      const verifiedPayId = typeof rzpPay.id === 'string' ? rzpPay.id.trim() : '';
+      const verifiedOrderId = typeof rzpPay.order_id === 'string' ? rzpPay.order_id.trim() : '';
+      const verifiedAmount =
+        typeof rzpPay.amount === 'number' && Number.isInteger(rzpPay.amount) && rzpPay.amount > 0
+          ? rzpPay.amount
+          : null;
+      const verifiedCurrency =
+        typeof rzpPay.currency === 'string' ? rzpPay.currency.trim().toUpperCase() : '';
+      const verifiedStatus =
+        typeof rzpPay.status === 'string' ? rzpPay.status.trim().toLowerCase() : '';
+
+      if (!verifiedPayId || !verifiedOrderId || verifiedAmount === null || !verifiedCurrency || !verifiedStatus) {
+        return jsonError(
+          'Razorpay verification response is missing required payment fields.',
+          502,
+          'INVALID_GATEWAY_RESPONSE',
+        );
+      }
+
+      if (verifiedPayId !== paymentId) {
+        return jsonError(
+          'Verified Razorpay payment ID does not match submitted payment ID.',
+          400,
+          'PAYMENT_ID_MISMATCH',
+        );
+      }
+      if (verifiedOrderId !== orderId) {
+        return jsonError(
+          'Razorpay payment does not belong to this order.',
+          400,
+          'ORDER_MISMATCH',
+        );
+      }
+      if (verifiedAmount !== session.amountSubunits) {
+        return jsonError(
+          'Verified Razorpay payment amount does not match order total.',
+          400,
+          'AMOUNT_MISMATCH',
+        );
+      }
+      if (verifiedCurrency !== expectedCurrency) {
+        return jsonError(
+          'Verified Razorpay payment currency does not match order currency.',
+          400,
+          'CURRENCY_MISMATCH',
+        );
+      }
+
+      // Idempotent short-circuit if this order was already confirmed paid/refunded in DB
+      const existingInDb = await findOrderByNumber(env, session.orderNumber);
+      if (
+        existingInDb &&
+        PAID_OR_REFUNDED_ORDER_STATUSES.has(String(existingInDb.paymentStatus || ''))
+      ) {
+        await commitStockWithAudit(session.orderNumber, 'razorpay', gatewayOrderId);
+        await deletePendingPaymentSession(env, gatewayOrderId);
+        return jsonResponse({
+          verified: true,
+          alreadyVerified: true,
+          transactionRef: paymentId,
+          guestAccessToken: session.guestAccessToken,
+          notificationSent: false,
+          order: {
+            ...stripSensitiveOrderFields(existingInDb),
+            guestAccessToken: session.guestAccessToken,
+          },
+        });
+      }
+
+      let paymentStatusFromGateway = verifiedStatus;
+      if (paymentStatusFromGateway === 'authorized') {
         try {
-          rzpPayRes = await fetch(
-            `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
-            { headers: { Authorization: `Basic ${auth}` } },
-          );
-        } catch {
-          return jsonError(
-            'Unable to confirm Razorpay payment status right now. Please retry verification.',
-            502,
-            'RAZORPAY_VERIFY_UNAVAILABLE',
-          );
-        }
-
-        if (!rzpPayRes.ok) {
-          return jsonError(
-            'Could not verify Razorpay payment record with gateway. Please retry verification.',
-            502,
-            'RAZORPAY_VERIFY_FAILED',
-          );
-        }
-
-        const rzpPay = (await rzpPayRes.json().catch(() => ({}))) as {
-          id?: string;
-          order_id?: string;
-          status?: string;
-          amount?: number;
-          currency?: string;
-        };
-
-        if (rzpPay.order_id && rzpPay.order_id !== orderId) {
-          return jsonError(
-            'Razorpay payment does not belong to this order.',
-            400,
-            'ORDER_MISMATCH',
-          );
-        }
-        if (typeof rzpPay.amount === 'number' && rzpPay.amount !== session.amountSubunits) {
-          return jsonError(
-            'Verified Razorpay payment amount does not match order total.',
-            400,
-            'AMOUNT_MISMATCH',
-          );
-        }
-        if (rzpPay.currency && rzpPay.currency.toUpperCase() !== expectedCurrency) {
-          return jsonError(
-            'Verified Razorpay payment currency does not match order currency.',
-            400,
-            'CURRENCY_MISMATCH',
-          );
-        }
-
-        let paymentStatusFromGateway = String(rzpPay.status || '').toLowerCase();
-        if (paymentStatusFromGateway === 'authorized') {
-          try {
-            const capRes = await fetch(
-              `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/capture`,
-              {
-                method: 'POST',
-                headers: {
-                  Authorization: `Basic ${auth}`,
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                  amount: session.amountSubunits,
-                  currency: expectedCurrency,
-                }),
+          const capRes = await fetch(
+            `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/capture`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Basic ${auth}`,
+                'Content-Type': 'application/json',
               },
-            );
-            if (capRes.ok) {
-              const capData = (await capRes.json().catch(() => ({}))) as { status?: string };
-              paymentStatusFromGateway = String(capData.status || 'captured').toLowerCase();
-            } else {
-              return jsonError(
-                'Razorpay payment is authorized but capture is still pending. Please wait a moment and retry verification.',
-                409,
-                'PAYMENT_PENDING_CAPTURE',
-              );
-            }
-          } catch {
+              body: JSON.stringify({
+                amount: session.amountSubunits,
+                currency: expectedCurrency,
+              }),
+            },
+          );
+          if (!capRes.ok) {
+            await upsertPaymentLedger(env, {
+              orderId: typeof session.draftOrder.id === 'string' ? session.draftOrder.id : null,
+              orderNumber: session.orderNumber,
+              provider: 'razorpay',
+              gatewayOrderId: orderId,
+              gatewayPaymentId: paymentId,
+              amountSubunits: session.amountSubunits,
+              currency: expectedCurrency,
+              status: 'authorized',
+              failureCode: 'PAYMENT_PENDING_CAPTURE',
+              failureReason: `Razorpay capture request returned HTTP ${capRes.status}`,
+            });
             return jsonError(
-              'Razorpay payment capture confirmation failed temporarily. Please retry verification.',
-              502,
-              'RAZORPAY_CAPTURE_UNAVAILABLE',
+              'Razorpay payment is authorized but capture is still pending. Please wait a moment and retry verification.',
+              409,
+              'PAYMENT_PENDING_CAPTURE',
             );
           }
-        }
 
-        if (paymentStatusFromGateway !== 'captured' && paymentStatusFromGateway !== 'refunded') {
-          await upsertPaymentLedger(env, {
-            orderId: typeof session.draftOrder.id === 'string' ? session.draftOrder.id : null,
-            orderNumber: session.orderNumber,
-            provider: 'razorpay',
-            gatewayOrderId: orderId,
-            gatewayPaymentId: paymentId,
-            amountSubunits: session.amountSubunits,
-            currency: expectedCurrency,
-            status: 'failed',
-            failureCode: 'RAZORPAY_NOT_CAPTURED',
-            failureReason: `Razorpay payment status is "${paymentStatusFromGateway || 'unknown'}"`,
-          });
+          const capRaw = await capRes.json().catch(() => null);
+          if (!capRaw || typeof capRaw !== 'object' || Array.isArray(capRaw)) {
+            return jsonError(
+              'Razorpay capture returned an invalid response. Please retry verification.',
+              502,
+              'INVALID_CAPTURE_RESPONSE',
+            );
+          }
+          const capData = capRaw as {
+            id?: unknown;
+            status?: unknown;
+            amount?: unknown;
+            currency?: unknown;
+          };
+          const capStatus =
+            typeof capData.status === 'string' ? capData.status.trim().toLowerCase() : '';
+          if (typeof capData.id === 'string' && capData.id.trim() && capData.id.trim() !== paymentId) {
+            return jsonError(
+              'Razorpay capture payment ID does not match submitted payment ID.',
+              400,
+              'PAYMENT_ID_MISMATCH',
+            );
+          }
+          if (typeof capData.amount === 'number' && capData.amount !== session.amountSubunits) {
+            return jsonError(
+              'Razorpay capture amount does not match order total.',
+              400,
+              'AMOUNT_MISMATCH',
+            );
+          }
+          if (
+            typeof capData.currency === 'string' &&
+            capData.currency.trim() &&
+            capData.currency.trim().toUpperCase() !== expectedCurrency
+          ) {
+            return jsonError(
+              'Razorpay capture currency does not match order currency.',
+              400,
+              'CURRENCY_MISMATCH',
+            );
+          }
+          if (capStatus !== 'captured') {
+            await upsertPaymentLedger(env, {
+              orderId: typeof session.draftOrder.id === 'string' ? session.draftOrder.id : null,
+              orderNumber: session.orderNumber,
+              provider: 'razorpay',
+              gatewayOrderId: orderId,
+              gatewayPaymentId: paymentId,
+              amountSubunits: session.amountSubunits,
+              currency: expectedCurrency,
+              status: capStatus === 'authorized' ? 'authorized' : 'failed',
+              failureCode: 'PAYMENT_PENDING_CAPTURE',
+              failureReason: `Razorpay capture status is "${capStatus || 'missing'}"`,
+            });
+            return jsonError(
+              `Razorpay payment capture did not complete (status: ${capStatus || 'unverified'}). Please retry verification.`,
+              409,
+              'PAYMENT_PENDING_CAPTURE',
+            );
+          }
+          paymentStatusFromGateway = capStatus;
+        } catch {
           return jsonError(
-            `Razorpay payment is not captured (status: ${paymentStatusFromGateway || 'unverified'}).`,
-            400,
-            'RAZORPAY_NOT_CAPTURED',
+            'Razorpay payment capture confirmation failed temporarily. Please retry verification.',
+            502,
+            'RAZORPAY_CAPTURE_UNAVAILABLE',
           );
         }
       }
 
-      try {
-        const existingInDb = await findOrderByNumber(env, session.orderNumber);
-        if (
-          existingInDb &&
-          PAID_OR_REFUNDED_ORDER_STATUSES.has(String(existingInDb.paymentStatus || ''))
-        ) {
-          await commitStockWithAudit(session.orderNumber, 'razorpay', gatewayOrderId);
-          await deletePendingPaymentSession(env, gatewayOrderId);
-          return jsonResponse({
-            verified: true,
-            alreadyVerified: true,
-            transactionRef: paymentId,
-            guestAccessToken: session.guestAccessToken,
-            notificationSent: false,
-            order: {
-              ...stripSensitiveOrderFields(existingInDb),
-              guestAccessToken: session.guestAccessToken,
-            },
-          });
-        }
+      if (paymentStatusFromGateway === 'refunded') {
+        await upsertPaymentLedger(env, {
+          orderId: typeof session.draftOrder.id === 'string' ? session.draftOrder.id : null,
+          orderNumber: session.orderNumber,
+          provider: 'razorpay',
+          gatewayOrderId: orderId,
+          gatewayPaymentId: paymentId,
+          amountSubunits: session.amountSubunits,
+          currency: expectedCurrency,
+          status: 'refunded',
+          failureCode: 'PAYMENT_ALREADY_REFUNDED',
+          failureReason: 'Razorpay payment was already refunded before order confirmation',
+        });
+        return jsonError(
+          'This Razorpay payment has already been refunded and cannot confirm an unpaid order.',
+          400,
+          'PAYMENT_ALREADY_REFUNDED',
+        );
+      }
 
+      if (paymentStatusFromGateway !== 'captured') {
+        await upsertPaymentLedger(env, {
+          orderId: typeof session.draftOrder.id === 'string' ? session.draftOrder.id : null,
+          orderNumber: session.orderNumber,
+          provider: 'razorpay',
+          gatewayOrderId: orderId,
+          gatewayPaymentId: paymentId,
+          amountSubunits: session.amountSubunits,
+          currency: expectedCurrency,
+          status: 'failed',
+          failureCode: 'RAZORPAY_NOT_CAPTURED',
+          failureReason: `Razorpay payment status is "${paymentStatusFromGateway || 'unknown'}"`,
+        });
+        return jsonError(
+          `Razorpay payment is not captured (status: ${paymentStatusFromGateway || 'unverified'}).`,
+          400,
+          'RAZORPAY_NOT_CAPTURED',
+        );
+      }
+
+      try {
         const finalizedOrder = {
           ...session.draftOrder,
           status: 'confirmed_live',
@@ -8726,7 +9016,10 @@ export async function handlePaymentRoutes(
           amountSubunits: session.amountSubunits,
           currency: expectedCurrency,
           status: 'captured',
-          rawMeta: { verifiedVia: 'client_verify_hmac_and_api' },
+          rawMeta: {
+            verifiedVia: 'client_verify_hmac_and_api',
+            paymentEnvironment: rzpCred.environment,
+          },
         });
         if (!ledger.ok) {
           throw new Error(ledger.error || 'Failed to record payment ledger entry');
@@ -8990,9 +9283,19 @@ export async function handlePaymentRoutes(
       }
     }
 
-    // Stripe Server-Side PaymentIntent Verification
+    // Stripe Server-Side PaymentIntent Verification (fail-closed)
     if (session.provider === 'stripe') {
+      const stripePolicy = resolvePaymentModePolicy(env);
+      const stripeCred = detectStripeCredentials(env);
+      const stripeAccess = evaluateProviderForPaymentMode('Stripe', stripeCred, stripePolicy);
       const stripeSecret = env.STRIPE_SECRET_KEY?.trim() || '';
+      if (!stripeAccess.available || !stripeSecret) {
+        return jsonError(
+          stripeAccess.error || 'Stripe verification credentials are not configured.',
+          503,
+          stripeAccess.code || 'STRIPE_VERIFY_MISCONFIGURED',
+        );
+      }
       try {
         const stripeRes = await fetch(
           `https://api.stripe.com/v1/payment_intents/${encodeURIComponent(session.gatewayOrderId)}`,
@@ -9011,15 +9314,15 @@ export async function handlePaymentRoutes(
             'STRIPE_NOT_SUCCEEDED',
           );
         }
-        if (
-          typeof intent.amount === 'number' &&
-          intent.amount !== session.amountSubunits
-        ) {
+        if (typeof intent.id !== 'string' || intent.id.trim() !== session.gatewayOrderId) {
+          return jsonError('Verified Stripe PaymentIntent ID does not match order.', 400, 'ORDER_MISMATCH');
+        }
+        if (typeof intent.amount !== 'number' || !Number.isInteger(intent.amount) || intent.amount !== session.amountSubunits) {
           return jsonError('Verified Stripe amount does not match order total.', 400, 'AMOUNT_MISMATCH');
         }
         if (
-          intent.currency &&
-          intent.currency.toUpperCase() !== session.currency.toUpperCase()
+          typeof intent.currency !== 'string' ||
+          intent.currency.trim().toUpperCase() !== session.currency.toUpperCase()
         ) {
           return jsonError('Verified Stripe currency does not match order currency.', 400, 'CURRENCY_MISMATCH');
         }
@@ -9124,12 +9427,22 @@ export async function handlePaymentRoutes(
       }
     }
 
-    // Cashfree Server-Side Order Verification
+    // Cashfree Server-Side Order Verification (fail-closed)
     if (session.provider === 'cashfree') {
+      const cfPolicy = resolvePaymentModePolicy(env);
+      const cfCred = detectCashfreeCredentials(env);
+      const cfAccess = evaluateProviderForPaymentMode('Cashfree', cfCred, cfPolicy);
       const cfId = env.CASHFREE_CLIENT_ID?.trim() || '';
       const cfSecret = env.CASHFREE_CLIENT_SECRET?.trim() || '';
+      if (!cfAccess.available || !cfId || !cfSecret) {
+        return jsonError(
+          cfAccess.error || 'Cashfree verification credentials are not configured.',
+          503,
+          cfAccess.code || 'CASHFREE_VERIFY_MISCONFIGURED',
+        );
+      }
       const cfBase =
-        env.CASHFREE_ENV === 'production'
+        cfCred.cashfreeEnv === 'production'
           ? 'https://api.cashfree.com/pg/orders'
           : 'https://sandbox.cashfree.com/pg/orders';
       try {
@@ -9155,25 +9468,33 @@ export async function handlePaymentRoutes(
         }
 
         const expectedCurrency = String(session.providerCurrency || session.currency || 'INR').toUpperCase();
-        if (cfData.order_currency && cfData.order_currency.toUpperCase() !== expectedCurrency) {
+        if (
+          typeof cfData.order_currency !== 'string' ||
+          cfData.order_currency.trim().toUpperCase() !== expectedCurrency
+        ) {
           return jsonError(
             'Verified Cashfree currency does not match order currency.',
             400,
             'CURRENCY_MISMATCH',
           );
         }
-        if (typeof cfData.order_amount === 'number' && Number.isFinite(cfData.order_amount)) {
-          const cfSubunits = majorToMinorUnits(
-            cfData.order_amount,
-            isSupportedCurrency(expectedCurrency) ? expectedCurrency : 'INR',
+        if (typeof cfData.order_amount !== 'number' || !Number.isFinite(cfData.order_amount)) {
+          return jsonError(
+            'Verified Cashfree order response is missing order amount.',
+            502,
+            'INVALID_GATEWAY_RESPONSE',
           );
-          if (cfSubunits !== session.amountSubunits) {
-            return jsonError(
-              'Verified Cashfree amount does not match order total.',
-              400,
-              'AMOUNT_MISMATCH',
-            );
-          }
+        }
+        const cfSubunits = majorToMinorUnits(
+          cfData.order_amount,
+          isSupportedCurrency(expectedCurrency) ? expectedCurrency : 'INR',
+        );
+        if (cfSubunits !== session.amountSubunits) {
+          return jsonError(
+            'Verified Cashfree amount does not match order total.',
+            400,
+            'AMOUNT_MISMATCH',
+          );
         }
 
         const txRef = cfData.cf_order_id || session.gatewayOrderId;

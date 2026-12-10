@@ -410,8 +410,19 @@ export interface TradeEnquiryRecord {
   };
 }
 
+export type PaymentModeSetting = 'test' | 'live' | 'disabled';
+export type ProviderCredentialEnvironment = 'live' | 'test' | 'invalid' | 'unconfigured';
+export type PaymentEnvironmentStatus = 'live' | 'test' | 'disabled' | 'misconfigured';
+
 export interface PaymentGatewayPublicConfig {
-  mode: 'live' | 'sandbox';
+  mode: 'live' | 'test' | 'sandbox';
+  paymentMode?: PaymentModeSetting;
+  paymentEnvironment?: PaymentEnvironmentStatus;
+  livePaymentsEnabled?: boolean;
+  testCheckoutAllowed?: boolean;
+  onlinePaymentsAvailable?: boolean;
+  configError?: string | null;
+  configErrorCode?: string | null;
   activeProvider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'sandbox';
   preferredProvider: 'auto' | 'razorpay' | 'paypal' | 'stripe' | 'cashfree';
   codEnabled?: boolean;
@@ -453,6 +464,9 @@ export interface PaymentGatewayPublicConfig {
   providers: {
     razorpay: {
       configured: boolean;
+      available?: boolean;
+      environment?: ProviderCredentialEnvironment;
+      configError?: string | null;
       internationalEnabled?: boolean;
       supportedCurrencies?: CurrencyCode[];
       keyId: string | null;
@@ -460,6 +474,9 @@ export interface PaymentGatewayPublicConfig {
     };
     paypal?: {
       configured: boolean;
+      available?: boolean;
+      environment?: ProviderCredentialEnvironment;
+      configError?: string | null;
       clientId: string | null;
       env: 'sandbox' | 'live';
       supportedCurrencies: CurrencyCode[];
@@ -467,11 +484,21 @@ export interface PaymentGatewayPublicConfig {
     };
     stripe: {
       configured: boolean;
+      available?: boolean;
+      environment?: ProviderCredentialEnvironment;
+      configError?: string | null;
       indiaEligible?: boolean;
       publishableKey: string | null;
       webhookConfigured: boolean;
     };
-    cashfree: { configured: boolean; env: 'sandbox' | 'production'; webhookConfigured: boolean };
+    cashfree: {
+      configured: boolean;
+      available?: boolean;
+      environment?: ProviderCredentialEnvironment;
+      configError?: string | null;
+      env: 'sandbox' | 'production';
+      webhookConfigured: boolean;
+    };
   };
   enabledMethods: Record<PaymentMethodId, boolean>;
   webhookPaths: {
@@ -686,7 +713,18 @@ export interface PaymentDisputeRecord {
 
 export interface PaymentSetupChecklist {
   environment: string;
-  mode: 'live' | 'sandbox';
+  mode: 'live' | 'test' | 'sandbox';
+  paymentMode?: PaymentModeSetting;
+  paymentEnvironment?: PaymentEnvironmentStatus;
+  livePaymentsEnabled?: boolean;
+  testCheckoutAllowed?: boolean;
+  configError?: string | null;
+  providerEnvironments?: {
+    razorpay: ProviderCredentialEnvironment;
+    paypal: ProviderCredentialEnvironment;
+    stripe: ProviderCredentialEnvironment;
+    cashfree: ProviderCredentialEnvironment;
+  };
   activeProvider: string;
   checks: {
     supabaseConfigured: boolean;
@@ -694,15 +732,23 @@ export interface PaymentSetupChecklist {
     turnstileConfigured: boolean;
     emailConfigured: boolean;
     cronReconcileConfigured: boolean;
+    paymentModeValid?: boolean;
+    r2BindingConfigured?: boolean;
+    r2PublicBaseUrlConfigured?: boolean;
+    r2Activated?: boolean;
     razorpayKeyId: boolean;
     razorpayKeySecret: boolean;
+    razorpayValidKeyPrefix?: boolean;
+    razorpayLiveCredentials?: boolean;
     razorpayWebhookSecret: boolean;
     razorpayInternationalEnabled?: boolean;
     paypalClientId?: boolean;
     paypalClientSecret?: boolean;
     paypalWebhookId?: boolean;
+    paypalLiveMode?: boolean;
     stripePublishableKey: boolean;
     stripeSecretKey: boolean;
+    stripeValidKeyPair?: boolean;
     stripeWebhookSecret: boolean;
     stripeIndiaEligible?: boolean;
     cashfreeClientId: boolean;

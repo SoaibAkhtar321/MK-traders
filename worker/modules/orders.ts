@@ -2479,11 +2479,17 @@ export async function handleOrderRoutes(
         codAvailableForOrder,
         codUnavailableReason,
         codMaxOrderINR,
+        paymentMode: gatewayConfig.paymentMode,
+        paymentEnvironment: gatewayConfig.paymentEnvironment,
+        livePaymentsEnabled: gatewayConfig.livePaymentsEnabled,
+        testCheckoutAllowed: gatewayConfig.testCheckoutAllowed,
         onlinePaymentsConfigured: gatewayConfig.onlinePaymentsConfigured,
+        onlinePaymentsAvailable: gatewayConfig.onlinePaymentsAvailable,
         internationalOnlinePaymentsConfigured: gatewayConfig.internationalOnlinePaymentsConfigured,
         activeOnlineProvider: gatewayConfig.onlinePaymentsConfigured
           ? gatewayConfig.activeProvider
           : null,
+        configError: gatewayConfig.configError,
         capabilities: gatewayConfig.capabilities,
       },
     });

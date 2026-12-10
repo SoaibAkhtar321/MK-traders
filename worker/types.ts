@@ -215,6 +215,11 @@ export interface FinancialReconciliationRecord {
 
 export type EnquiryStatusValue = 'new' | 'contacted' | 'quoted' | 'closed';
 
+export type PaymentModeSetting = 'test' | 'live' | 'disabled';
+export type ProviderCredentialEnvironment = 'live' | 'test' | 'invalid' | 'unconfigured';
+export type PaymentEnvironmentStatus = 'live' | 'test' | 'disabled' | 'misconfigured';
+export type PaymentGatewayMode = 'live' | 'test' | 'sandbox';
+
 export interface Env {
   // Cloudflare bindings
   ASSETS?: WorkerAssetsFetcher;
@@ -225,6 +230,7 @@ export interface Env {
   APP_URL?: string;
   API_WORKER_URL?: string;
   R2_PUBLIC_BASE_URL?: string;
+  PAYMENT_MODE?: string;
   PAYMENT_PROVIDER?: string;
   ENABLE_COD?: string;
   ENABLE_DEMO_PROMOS?: string;
@@ -281,6 +287,7 @@ export interface GatewayPrefs {
 export interface PendingPaymentSession {
   orderNumber: string;
   provider: 'razorpay' | 'paypal' | 'stripe' | 'cashfree' | 'bank_transfer' | 'sandbox';
+  paymentEnvironment?: 'live' | 'test';
   gatewayOrderId: string;
   amountSubunits: number;
   currency: string;

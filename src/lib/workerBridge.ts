@@ -39,6 +39,7 @@ export function buildWorkerEnv(
       'R2_PUBLIC_BASE_URL',
       'NEXT_PUBLIC_R2_PUBLIC_BASE_URL',
     ),
+    PAYMENT_MODE: readStringBinding(cfEnv, fromProcess, 'PAYMENT_MODE'),
     PAYMENT_PROVIDER: readStringBinding(cfEnv, fromProcess, 'PAYMENT_PROVIDER') || 'auto',
     ENABLE_COD: readStringBinding(cfEnv, fromProcess, 'ENABLE_COD') || 'true',
     ENABLE_DEMO_PROMOS: readStringBinding(cfEnv, fromProcess, 'ENABLE_DEMO_PROMOS'),

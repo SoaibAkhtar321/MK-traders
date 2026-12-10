@@ -130,9 +130,10 @@ export function HomePage() {
             <div className="lg:col-span-7">
               <figure className="rounded-2xl overflow-hidden border border-[#DED6C6] bg-[#102B24] shadow-sm">
                 <img
-                  src="/assets/aistudio/MK_Traders_Storefront_Under_Blue_Skies_f1e58abb.png"
-                  alt="MK Traders storefront showing the official MK emblem signage and six core product categories"
+                  src="/assets/images/storefront_proprietor_logo_1796863099563.jpg"
+                  alt="MK Traders storefront showing the proprietor portrait emblem signboard and six core product categories"
                   className="w-full h-auto block object-cover"
+                  referrerPolicy="no-referrer"
                 />
                 <figcaption className="px-4 py-2.5 text-[11.5px] text-[#EAF1EC] bg-[#102B24] flex flex-wrap items-center justify-between gap-2">
                   <span>MK Traders Storefront · Village Lalpur Kalan, Rampur (U.P.)</span>
@@ -160,9 +161,10 @@ export function HomePage() {
 
               <div className="flex items-center gap-3.5 p-3 rounded-xl bg-[#F8F6F1] border border-[#E6DFD2]">
                 <img
-                  src="/assets/aistudio/shop_brassware_separate__1__e0809f6e.jpg"
+                  src="/assets/images/brassware_shop_solo_1796863093649.jpg"
                   alt="Inside the MK Traders shop with brass and copper utensils stocked on shelves"
                   className="w-20 h-20 sm:w-24 sm:h-24 rounded-lg object-cover shrink-0 border border-[#DED6C6]"
+                  referrerPolicy="no-referrer"
                 />
                 <div className="min-w-0 space-y-1">
                   <p className="text-xs font-bold text-[#141914]">

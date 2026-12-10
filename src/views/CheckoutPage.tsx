@@ -529,7 +529,12 @@ export function CheckoutPage() {
 
   const paymentAvailability = quote?.paymentAvailability;
   const codAvailable = Boolean(paymentAvailability?.codAvailableForOrder);
-  const onlineConfigured = Boolean(paymentAvailability?.onlinePaymentsConfigured);
+  const onlineConfigured = Boolean(
+    paymentAvailability?.onlinePaymentsAvailable ?? paymentAvailability?.onlinePaymentsConfigured,
+  );
+  const isOnlineTestMode = Boolean(
+    paymentAvailability?.testCheckoutAllowed && !paymentAvailability?.livePaymentsEnabled,
+  );
   const internationalOnlineConfigured = Boolean(
     paymentAvailability?.internationalOnlinePaymentsConfigured,
   );
@@ -1505,9 +1510,15 @@ export function CheckoutPage() {
                                 Online Payment (UPI / Cards / Net Banking)
                               </span>
                               {onlineConfigured ? (
-                                <span className="px-2 py-0.5 rounded bg-[#EFF7F1] border border-[#C6E2CE] text-[#173F32] text-[10.5px] font-bold">
-                                  Available
-                                </span>
+                                isOnlineTestMode ? (
+                                  <span className="px-2 py-0.5 rounded bg-[#FAF4E8] border border-[#D7B97F] text-[#7A591C] text-[10.5px] font-bold">
+                                    Test Mode
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded bg-[#EFF7F1] border border-[#C6E2CE] text-[#173F32] text-[10.5px] font-bold">
+                                    Available
+                                  </span>
+                                )
                               ) : (
                                 <span className="px-2 py-0.5 rounded bg-[#FAF4E8] border border-[#E5D4B3] text-[#7A591C] text-[10.5px] font-bold">
                                   Currently Unavailable
@@ -1516,7 +1527,9 @@ export function CheckoutPage() {
                             </div>
                             <p className="text-xs text-[#4A5248] mt-1">
                               {onlineConfigured
-                                ? 'Pay securely with UPI, Credit/Debit Cards, or Net Banking via Razorpay.'
+                                ? isOnlineTestMode
+                                  ? 'Test checkout mode active for UPI, Credit/Debit Cards, and Net Banking (non-production verification).'
+                                  : 'Pay securely with UPI, Credit/Debit Cards, or Net Banking via Razorpay.'
                                 : 'Online payments are currently unavailable. Use Cash on Delivery to complete your order.'}
                             </p>
                           </div>

@@ -1994,7 +1994,13 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
               <div className="bg-white rounded-xl border border-[#DFD7C8] p-4 sm:p-5">
                 <p className="text-xs font-bold text-[#2E352D]">Payment Gateway Mode</p>
                 <p className="text-xl font-bold text-[#173F32] uppercase mt-1">
-                  {gatewayConfig.mode === 'live' ? gatewayConfig.activeProvider : 'Sandbox'}
+                  {gatewayConfig.livePaymentsEnabled
+                    ? `Live · ${gatewayConfig.activeProvider}`
+                    : gatewayConfig.testCheckoutAllowed
+                    ? `Test · ${gatewayConfig.activeProvider}`
+                    : gatewayConfig.paymentEnvironment === 'misconfigured'
+                    ? 'Misconfigured'
+                    : 'Disabled'}
                 </p>
                 <p className="text-[11.5px] text-[#2E352D] mt-1">
                   {kpis.openEnquiries} new bulk {kpis.openEnquiries === 1 ? 'enquiry' : 'enquiries'}

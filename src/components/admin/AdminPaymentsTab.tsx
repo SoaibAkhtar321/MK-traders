@@ -356,17 +356,65 @@ export function AdminPaymentsTab({
     }
   };
 
+  const paymentMode = gatewayConfig.paymentMode || (gatewayConfig.mode === 'live' ? 'live' : gatewayConfig.mode === 'test' ? 'test' : 'disabled');
+  const paymentEnvironment =
+    gatewayConfig.paymentEnvironment ||
+    (gatewayConfig.mode === 'live' ? 'live' : gatewayConfig.mode === 'test' ? 'test' : 'disabled');
+  const livePaymentsEnabled = Boolean(
+    gatewayConfig.livePaymentsEnabled ?? gatewayConfig.mode === 'live',
+  );
+  const testCheckoutAllowed = Boolean(
+    gatewayConfig.testCheckoutAllowed ?? gatewayConfig.mode === 'test',
+  );
+
+  const formatProviderEnvBadge = (
+    envStatus: 'live' | 'test' | 'invalid' | 'unconfigured' | undefined,
+    available: boolean,
+  ) => {
+    if (available && envStatus === 'live') {
+      return { label: 'Live Connected', className: 'bg-[#173F32] text-white' };
+    }
+    if (available && envStatus === 'test') {
+      return {
+        label: 'Test Mode',
+        className: 'bg-[#FAF2E1] text-[#7A4E0F] border border-[#D7B97F]',
+      };
+    }
+    if (envStatus === 'invalid') {
+      return {
+        label: 'Invalid Keys',
+        className: 'bg-[#FDF2F2] text-[#8F2420] border border-[#F2C6C6]',
+      };
+    }
+    if (envStatus === 'live' || envStatus === 'test') {
+      return {
+        label: `${envStatus === 'live' ? 'Live' : 'Test'} Blocked`,
+        className: 'bg-[#FDF2F2] text-[#8F2420] border border-[#F2C6C6]',
+      };
+    }
+    return {
+      label: 'Not Connected',
+      className: 'bg-[#F4F0E7] text-[#141914] border border-[#D4CBB9]',
+    };
+  };
+
   const providerCards = [
     {
       id: 'razorpay' as const,
       name: 'Razorpay',
       region: 'India UPI, Cards, NetBanking & International Cards',
       configured: gatewayConfig.providers.razorpay.configured,
+      environment: gatewayConfig.providers.razorpay.environment,
+      configError: gatewayConfig.providers.razorpay.configError || null,
       webhookConfigured: gatewayConfig.providers.razorpay.webhookConfigured,
       publicInfo: gatewayConfig.providers.razorpay.keyId
-        ? `Public Key: ${gatewayConfig.providers.razorpay.keyId}`
+        ? `Public Key: ${gatewayConfig.providers.razorpay.keyId} (${gatewayConfig.providers.razorpay.environment === 'live' ? 'Live' : 'Test'})`
+        : gatewayConfig.providers.razorpay.environment === 'test'
+        ? 'Test keys detected (blocked by active PAYMENT_MODE)'
+        : gatewayConfig.providers.razorpay.environment === 'live'
+        ? 'Live keys detected (blocked by active PAYMENT_MODE)'
         : 'Not connected yet',
-      envVars: ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET'],
+      envVars: ['PAYMENT_MODE', 'RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET'],
       webhookUrl: `${origin}${gatewayConfig.webhookPaths.razorpay}`,
     },
     {
@@ -374,6 +422,8 @@ export function AdminPaymentsTab({
       name: 'PayPal',
       region: 'International Foreign Currency Checkout (Non-INR)',
       configured: Boolean(gatewayConfig.providers.paypal?.configured),
+      environment: gatewayConfig.providers.paypal?.environment,
+      configError: gatewayConfig.providers.paypal?.configError || null,
       webhookConfigured: Boolean(gatewayConfig.providers.paypal?.webhookConfigured),
       publicInfo: gatewayConfig.providers.paypal?.clientId
         ? `Client ID: ${gatewayConfig.providers.paypal.clientId.slice(0, 14)}... (${gatewayConfig.providers.paypal.env})`
@@ -386,9 +436,11 @@ export function AdminPaymentsTab({
       name: 'Stripe',
       region: 'Global Multi-Currency Cards & International Buyers',
       configured: gatewayConfig.providers.stripe.configured,
+      environment: gatewayConfig.providers.stripe.environment,
+      configError: gatewayConfig.providers.stripe.configError || null,
       webhookConfigured: gatewayConfig.providers.stripe.webhookConfigured,
       publicInfo: gatewayConfig.providers.stripe.publishableKey
-        ? `Publishable Key: ${gatewayConfig.providers.stripe.publishableKey.slice(0, 14)}...`
+        ? `Publishable Key: ${gatewayConfig.providers.stripe.publishableKey.slice(0, 14)}... (${gatewayConfig.providers.stripe.environment === 'live' ? 'Live' : 'Test'})`
         : 'Not connected yet',
       envVars: ['STRIPE_PUBLISHABLE_KEY', 'STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET'],
       webhookUrl: `${origin}${gatewayConfig.webhookPaths.stripe}`,
@@ -398,6 +450,8 @@ export function AdminPaymentsTab({
       name: 'Cashfree Payments',
       region: 'India UPI, Cards & Corporate NetBanking',
       configured: gatewayConfig.providers.cashfree.configured,
+      environment: gatewayConfig.providers.cashfree.environment,
+      configError: gatewayConfig.providers.cashfree.configError || null,
       webhookConfigured: gatewayConfig.providers.cashfree.webhookConfigured,
       publicInfo: gatewayConfig.providers.cashfree.configured
         ? `Environment: ${gatewayConfig.providers.cashfree.env}`
@@ -419,15 +473,21 @@ export function AdminPaymentsTab({
         { group: 'Core Platform', label: 'Cloudflare Turnstile Secret', ok: checklist.checks.turnstileConfigured },
         { group: 'Core Platform', label: 'Resend Transactional Email', ok: checklist.checks.emailConfigured },
         { group: 'Core Platform', label: '15-min Cron Reconcile Trigger', ok: checklist.checks.cronReconcileConfigured },
+        { group: 'Core Platform', label: `PAYMENT_MODE Valid (${checklist.paymentMode || paymentMode})`, ok: checklist.checks.paymentModeValid !== false },
+        { group: 'Media Storage', label: 'R2 Public Base URL & Bucket Activated', ok: Boolean(checklist.checks.r2Activated) },
         { group: 'Razorpay', label: 'RAZORPAY_KEY_ID', ok: checklist.checks.razorpayKeyId },
         { group: 'Razorpay', label: 'RAZORPAY_KEY_SECRET', ok: checklist.checks.razorpayKeySecret },
+        { group: 'Razorpay', label: 'Valid Razorpay Key Prefix', ok: Boolean(checklist.checks.razorpayValidKeyPrefix) },
+        { group: 'Razorpay', label: 'Live Razorpay Credentials', ok: Boolean(checklist.checks.razorpayLiveCredentials) },
         { group: 'Razorpay', label: 'RAZORPAY_WEBHOOK_SECRET', ok: checklist.checks.razorpayWebhookSecret },
         { group: 'Razorpay', label: 'RAZORPAY_INTERNATIONAL_ENABLED', ok: Boolean(checklist.checks.razorpayInternationalEnabled) },
         { group: 'PayPal', label: 'PAYPAL_CLIENT_ID', ok: Boolean(checklist.checks.paypalClientId) },
         { group: 'PayPal', label: 'PAYPAL_CLIENT_SECRET', ok: Boolean(checklist.checks.paypalClientSecret) },
         { group: 'PayPal', label: 'PAYPAL_WEBHOOK_ID', ok: Boolean(checklist.checks.paypalWebhookId) },
+        { group: 'PayPal', label: 'PAYPAL_ENV=live', ok: Boolean(checklist.checks.paypalLiveMode) },
         { group: 'Stripe', label: 'STRIPE_PUBLISHABLE_KEY', ok: checklist.checks.stripePublishableKey },
         { group: 'Stripe', label: 'STRIPE_SECRET_KEY', ok: checklist.checks.stripeSecretKey },
+        { group: 'Stripe', label: 'Matching Stripe Key Pair', ok: Boolean(checklist.checks.stripeValidKeyPair) },
         { group: 'Stripe', label: 'STRIPE_WEBHOOK_SECRET', ok: checklist.checks.stripeWebhookSecret },
         { group: 'Stripe', label: 'STRIPE_INDIA_ELIGIBLE', ok: Boolean(checklist.checks.stripeIndiaEligible) },
         { group: 'Cashfree', label: 'CASHFREE_CLIENT_ID', ok: checklist.checks.cashfreeClientId },
@@ -439,16 +499,34 @@ export function AdminPaymentsTab({
 
   return (
     <div className="space-y-6">
-      {/* Test-Mode / Sandbox Banner when live keys are not active */}
-      {gatewayConfig.mode !== 'live' && (
-        <div className="rounded-xl border border-[#C4A46A] bg-[#FAF2E1] px-4 py-3.5 flex items-start gap-3 text-xs text-[#4E3611]">
-          <AlertTriangle className="w-4 h-4 text-[#8A5A12] shrink-0 mt-0.5" />
+      {/* Honest Non-Live / Misconfigured Banner */}
+      {!livePaymentsEnabled && (
+        <div
+          className={`rounded-xl border px-4 py-3.5 flex items-start gap-3 text-xs ${
+            paymentEnvironment === 'misconfigured'
+              ? 'border-[#E6A5A3] bg-[#FDF2F2] text-[#7D1E1B]'
+              : 'border-[#C4A46A] bg-[#FAF2E1] text-[#4E3611]'
+          }`}
+        >
+          <AlertTriangle
+            className={`w-4 h-4 shrink-0 mt-0.5 ${
+              paymentEnvironment === 'misconfigured' ? 'text-[#8F2420]' : 'text-[#8A5A12]'
+            }`}
+          />
           <div>
             <p className="font-bold text-[#141914]">
-              Test / Setup Mode Active — Live Online Payment Keys Not Configured
+              {paymentEnvironment === 'misconfigured'
+                ? `Payment Configuration Mismatch (PAYMENT_MODE=${paymentMode})`
+                : testCheckoutAllowed
+                ? `Test Checkout Mode Active (${gatewayConfig.activeProvider.toUpperCase()} Test Credentials)`
+                : 'Online Payments Disabled — Real Customer Payments Not Active'}
             </p>
             <p className="mt-0.5 leading-relaxed">
-              No live Razorpay, PayPal, Stripe, or Cashfree secret pair is active on the server. Shoppers can still place Cash on Delivery and Bank Transfer orders, while online UPI/Card/PayPal orders cannot be marked paid until live gateway credentials and webhooks are configured.
+              {gatewayConfig.configError
+                ? gatewayConfig.configError
+                : testCheckoutAllowed
+                ? 'Test gateway credentials are active in this non-production environment. Real customer payments are not enabled until PAYMENT_MODE=live is configured with verified live credentials.'
+                : 'No live payment gateway is active. Shoppers can still place Cash on Delivery and Bank Transfer orders while online checkout remains disabled.'}
             </p>
           </div>
         </div>
@@ -465,14 +543,25 @@ export function AdminPaymentsTab({
               </h2>
               <span
                 className={`px-2.5 py-0.5 rounded text-[11px] font-bold uppercase ${
-                  gatewayConfig.mode === 'live'
+                  livePaymentsEnabled
                     ? 'bg-[#173F32] text-white'
+                    : paymentEnvironment === 'misconfigured'
+                    ? 'bg-[#FDF2F2] text-[#8F2420] border border-[#E6A5A3]'
+                    : testCheckoutAllowed
+                    ? 'bg-[#FAF2E1] text-[#7A4E0F] border border-[#D7B97F]'
                     : 'bg-[#EFE8D8] text-[#141914] border border-[#CFC4AE]'
                 }`}
               >
-                {gatewayConfig.mode === 'live'
+                {livePaymentsEnabled
                   ? `Live: ${gatewayConfig.activeProvider}`
-                  : 'Test / Setup Mode'}
+                  : paymentEnvironment === 'misconfigured'
+                  ? 'Misconfigured'
+                  : testCheckoutAllowed
+                  ? `Test Mode: ${gatewayConfig.activeProvider}`
+                  : 'Disabled'}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-[#F8F6F1] border border-[#D4CBB9] text-[10.5px] font-bold uppercase text-[#2E352D]">
+                PAYMENT_MODE: {paymentMode}
               </span>
             </div>
             <p className="text-xs text-[#2E352D] mt-1 max-w-2xl leading-relaxed">
@@ -591,7 +680,9 @@ export function AdminPaymentsTab({
 
       {/* Supported Providers Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {providerCards.map((p) => (
+        {providerCards.map((p) => {
+          const badge = formatProviderEnvBadge(p.environment, p.configured);
+          return (
           <div
             key={p.id}
             className={`bg-white rounded-xl border p-5 space-y-4 ${
@@ -606,13 +697,9 @@ export function AdminPaymentsTab({
                 <p className="text-xs text-[#2E352D] mt-0.5">{p.region}</p>
               </div>
               <span
-                className={`px-2 py-0.5 rounded text-[10.5px] font-bold uppercase shrink-0 ${
-                  p.configured
-                    ? 'bg-[#173F32] text-white'
-                    : 'bg-[#F4F0E7] text-[#141914] border border-[#D4CBB9]'
-                }`}
+                className={`px-2 py-0.5 rounded text-[10.5px] font-bold uppercase shrink-0 ${badge.className}`}
               >
-                {p.configured ? 'Connected' : 'Ready for Keys'}
+                {badge.label}
               </span>
             </div>
 
@@ -624,6 +711,9 @@ export function AdminPaymentsTab({
                   {p.webhookConfigured ? 'Configured' : 'Not Configured'}
                 </strong>
               </p>
+              {p.configError && (
+                <p className="text-[#8F2420] font-medium pt-1">{p.configError}</p>
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -668,7 +758,8 @@ export function AdminPaymentsTab({
               </div>
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
 
       {/* Preferred Provider & Enabled Checkout Methods */}

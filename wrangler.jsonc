@@ -36,6 +36,7 @@
   ],
   "vars": {
     "APP_ENV": "development",
+    "PAYMENT_MODE": "test",
     "PAYMENT_PROVIDER": "auto",
     "CASHFREE_ENV": "sandbox",
     "PAYPAL_ENV": "sandbox",
@@ -68,6 +69,7 @@
       ],
       "vars": {
         "APP_ENV": "staging",
+        "PAYMENT_MODE": "test",
         "PAYMENT_PROVIDER": "razorpay",
         "CASHFREE_ENV": "sandbox",
         "PAYPAL_ENV": "sandbox",
@@ -104,6 +106,11 @@
       ],
       "vars": {
         "APP_ENV": "production",
+        // Keep production online payments disabled by default so real charges cannot be
+        // accidentally enabled or fall back to test keys. Switch to "live" ONLY after
+        // live Razorpay secrets (rzp_live_* + RAZORPAY_KEY_SECRET + RAZORPAY_WEBHOOK_SECRET)
+        // and merchant approvals are provisioned in Cloudflare Secrets.
+        "PAYMENT_MODE": "disabled",
         "PAYMENT_PROVIDER": "razorpay",
         "CASHFREE_ENV": "production",
         "PAYPAL_ENV": "live",

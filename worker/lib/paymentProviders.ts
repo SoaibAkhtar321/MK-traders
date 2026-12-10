@@ -10,22 +10,62 @@ import {
   type PaymentProviderKey,
   type SupportedCurrencyCode,
 } from '../../src/config/currency';
-import { isFlagEnabled } from './env';
+import {
+  detectCashfreeCredentials,
+  detectPayPalCredentials,
+  detectRazorpayCredentials,
+  detectStripeCredentials,
+  evaluateProviderForPaymentMode,
+  isFlagEnabled,
+  resolvePaymentModePolicy,
+  type EvaluatedProviderAccess,
+  type PaymentModePolicy,
+} from './env';
 import { resolveFxRateForCurrency, type ResolvedFxRate } from './fxRates';
-import type { Env, PaymentMethodKey } from '../types';
+import type {
+  Env,
+  PaymentMethodKey,
+  ProviderCredentialEnvironment,
+} from '../types';
+
+export {
+  detectCashfreeCredentials,
+  detectPayPalCredentials,
+  detectRazorpayCredentials,
+  detectStripeCredentials,
+  evaluateProviderForPaymentMode,
+  resolvePaymentModePolicy,
+};
 
 export interface ResolvedProviderCapabilities {
+  policy: PaymentModePolicy;
   razorpayConfigured: boolean;
+  razorpayAvailable: boolean;
+  razorpayEnvironment: ProviderCredentialEnvironment;
+  razorpayAccess: EvaluatedProviderAccess;
+  razorpayKeyId: string | null;
   razorpayInternationalEnabled: boolean;
   razorpayCurrencies: SupportedCurrencyCode[];
   razorpayEnabledNetworks: string[];
   paypalConfigured: boolean;
+  paypalAvailable: boolean;
+  paypalEnvironment: ProviderCredentialEnvironment;
+  paypalAccess: EvaluatedProviderAccess;
+  paypalClientId: string | null;
   paypalEnv: 'sandbox' | 'live';
   paypalCurrencies: SupportedCurrencyCode[];
   stripeConfigured: boolean;
+  stripeAvailable: boolean;
+  stripeEnvironment: ProviderCredentialEnvironment;
+  stripeAccess: EvaluatedProviderAccess;
+  stripePublishableKey: string | null;
   stripeIndiaEligible: boolean;
   stripeActive: boolean;
   cashfreeConfigured: boolean;
+  cashfreeAvailable: boolean;
+  cashfreeEnvironment: ProviderCredentialEnvironment;
+  cashfreeAccess: EvaluatedProviderAccess;
+  cashfreeEnv: 'sandbox' | 'production';
   applePayEnabled: boolean;
   googlePayEnabled: boolean;
 }
@@ -46,13 +86,18 @@ function parseCurrencyAllowlist(
 }
 
 /**
- * Computes genuine server-side payment capabilities strictly from configured credentials
- * and explicit merchant activation flags. Never falsely advertises unconfigured methods.
+ * Computes genuine server-side payment capabilities strictly from validated credentials,
+ * environment prefixes, PAYMENT_MODE policy, and explicit merchant activation flags.
+ * Never falsely advertises unconfigured, invalid, or mode-mismatched methods.
  */
 export function resolveProviderCapabilities(env: Env): ResolvedProviderCapabilities {
-  const razorpayConfigured = Boolean(env.RAZORPAY_KEY_ID?.trim() && env.RAZORPAY_KEY_SECRET?.trim());
+  const policy = resolvePaymentModePolicy(env);
+
+  const rzpCred = detectRazorpayCredentials(env);
+  const razorpayAccess = evaluateProviderForPaymentMode('Razorpay', rzpCred, policy);
+  const razorpayAvailable = razorpayAccess.available;
   const razorpayInternationalEnabled =
-    razorpayConfigured && isFlagEnabled(env.RAZORPAY_INTERNATIONAL_ENABLED);
+    razorpayAvailable && isFlagEnabled(env.RAZORPAY_INTERNATIONAL_ENABLED);
 
   const defaultRazorpayIntl: SupportedCurrencyCode[] = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD'];
   const razorpayCurrencies: SupportedCurrencyCode[] = razorpayInternationalEnabled
@@ -64,42 +109,58 @@ export function resolveProviderCapabilities(env: Env): ResolvedProviderCapabilit
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const paypalConfigured = Boolean(env.PAYPAL_CLIENT_ID?.trim() && env.PAYPAL_CLIENT_SECRET?.trim());
-  const paypalEnv: 'sandbox' | 'live' =
-    (env.PAYPAL_ENV || '').trim().toLowerCase() === 'live' ? 'live' : 'sandbox';
+  const paypalCred = detectPayPalCredentials(env);
+  const paypalAccess = evaluateProviderForPaymentMode('PayPal', paypalCred, policy);
+  const paypalAvailable = paypalAccess.available;
   const defaultPaypalCurrencies: SupportedCurrencyCode[] = ['USD', 'EUR', 'GBP', 'SGD', 'AUD', 'CAD'];
-  const paypalCurrencies = paypalConfigured
+  const paypalCurrencies = paypalAvailable
     ? parseCurrencyAllowlist(env.PAYPAL_SUPPORTED_CURRENCIES, 'paypal', defaultPaypalCurrencies)
     : [];
 
-  const stripeConfigured = Boolean(
-    env.STRIPE_PUBLISHABLE_KEY?.trim() && env.STRIPE_SECRET_KEY?.trim(),
-  );
+  const stripeCred = detectStripeCredentials(env);
+  const stripeAccess = evaluateProviderForPaymentMode('Stripe', stripeCred, policy);
   const stripeIndiaEligible = isFlagEnabled(env.STRIPE_INDIA_ELIGIBLE);
-  const stripeActive = stripeConfigured && stripeIndiaEligible;
+  const stripeActive = stripeAccess.available && stripeIndiaEligible;
 
-  const cashfreeConfigured = Boolean(
-    env.CASHFREE_CLIENT_ID?.trim() && env.CASHFREE_CLIENT_SECRET?.trim(),
-  );
+  const cashfreeCred = detectCashfreeCredentials(env);
+  const cashfreeAccess = evaluateProviderForPaymentMode('Cashfree', cashfreeCred, policy);
+  const cashfreeAvailable = cashfreeAccess.available;
 
-  // Apple Pay & Google Pay require verified merchant + domain + provider capability
+  // Apple Pay & Google Pay require verified merchant + domain + active provider capability
   const applePayEnabled =
     isFlagEnabled(env.APPLE_PAY_ENABLED) && (razorpayInternationalEnabled || stripeActive);
   const googlePayEnabled =
     isFlagEnabled(env.GOOGLE_PAY_ENABLED) && (razorpayInternationalEnabled || stripeActive);
 
   return {
-    razorpayConfigured,
+    policy,
+    razorpayConfigured: razorpayAvailable,
+    razorpayAvailable,
+    razorpayEnvironment: rzpCred.environment,
+    razorpayAccess,
+    razorpayKeyId: razorpayAvailable ? rzpCred.keyId : null,
     razorpayInternationalEnabled,
     razorpayCurrencies,
     razorpayEnabledNetworks,
-    paypalConfigured,
-    paypalEnv,
+    paypalConfigured: paypalAvailable,
+    paypalAvailable,
+    paypalEnvironment: paypalCred.environment,
+    paypalAccess,
+    paypalClientId: paypalAvailable ? paypalCred.clientId : null,
+    paypalEnv: paypalCred.paypalEnv,
     paypalCurrencies,
-    stripeConfigured,
+    stripeConfigured: stripeAccess.available,
+    stripeAvailable: stripeAccess.available,
+    stripeEnvironment: stripeCred.environment,
+    stripeAccess,
+    stripePublishableKey: stripeActive ? stripeCred.publishableKey : null,
     stripeIndiaEligible,
     stripeActive,
-    cashfreeConfigured,
+    cashfreeConfigured: cashfreeAvailable,
+    cashfreeAvailable,
+    cashfreeEnvironment: cashfreeCred.environment,
+    cashfreeAccess,
+    cashfreeEnv: cashfreeCred.cashfreeEnv,
     applePayEnabled,
     googlePayEnabled,
   };

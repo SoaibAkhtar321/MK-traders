@@ -441,12 +441,22 @@ export function PaymentPage() {
     : 'International Export Freight (Quoted Separately)';
 
   const intlCaps = gatewayConfig.capabilities?.international;
-  const isDomesticOnlineLive = gatewayConfig.mode === 'live';
-  const isInternationalCardLive = Boolean(intlCaps?.cardsViaRazorpay);
+  const isLivePaymentMode = Boolean(
+    gatewayConfig.livePaymentsEnabled ?? gatewayConfig.mode === 'live',
+  );
+  const isTestCheckoutMode =
+    Boolean(gatewayConfig.testCheckoutAllowed ?? gatewayConfig.mode === 'test') &&
+    !isLivePaymentMode;
+  const isDomesticOnlineAvailable = Boolean(
+    gatewayConfig.onlinePaymentsAvailable ??
+      gatewayConfig.onlinePaymentsConfigured ??
+      (isLivePaymentMode || isTestCheckoutMode),
+  );
+  const isInternationalCardAvailable = Boolean(intlCaps?.cardsViaRazorpay);
   const paypalSupportedForCurrency =
     Boolean(intlCaps?.paypal) &&
     (!intlCaps?.paypalCurrencies?.length || intlCaps.paypalCurrencies.includes(region.currency));
-  const isPayPalLive = paypalSupportedForCurrency;
+  const isPayPalAvailable = paypalSupportedForCurrency;
 
   const isSelectedMethodAvailable = (() => {
     if (selectedMethod === 'bank_transfer') {
@@ -455,12 +465,12 @@ export function PaymentPage() {
         : Boolean(intlCaps?.bankTransferSwift || bankTransferConfigured);
     }
     if (selectedMethod === 'paypal') {
-      return !isIndia && isPayPalLive;
+      return !isIndia && isPayPalAvailable;
     }
     if (selectedMethod === 'international_card') {
-      return !isIndia && isInternationalCardLive;
+      return !isIndia && isInternationalCardAvailable;
     }
-    return isIndia && isDomesticOnlineLive;
+    return isIndia && isDomesticOnlineAvailable;
   })();
 
   const formattedPayableDisplay =
@@ -474,9 +484,11 @@ export function PaymentPage() {
         )
       : formatPrice(serverQuote?.pricing.totalINR ?? finalPayableINR);
 
-  const isOnlineGatewayLive = isIndia
-    ? isDomesticOnlineLive
-    : isInternationalCardLive || isPayPalLive;
+  const isOnlineGatewayAvailable = isIndia
+    ? isDomesticOnlineAvailable
+    : isInternationalCardAvailable || isPayPalAvailable;
+  const isOnlineGatewayLive = isOnlineGatewayAvailable && isLivePaymentMode;
+  const isOnlineGatewayTest = isOnlineGatewayAvailable && isTestCheckoutMode;
 
   const handleRetryRazorpayVerification = async () => {
     if (!pendingRazorpayVerification) return;
@@ -571,9 +583,11 @@ export function PaymentPage() {
 
     const orderSession = createRes.data;
 
-    // 0. Live PayPal Hosted Checkout Redirect Flow
+    const isExecutableSession = orderSession.mode === 'live' || orderSession.mode === 'test';
+
+    // 0. PayPal Hosted Checkout Redirect Flow (Live or Non-Prod Test)
     if (
-      orderSession.mode === 'live' &&
+      isExecutableSession &&
       orderSession.provider === 'paypal' &&
       orderSession.paypalApproveUrl &&
       selectedMethod === 'paypal'
@@ -583,9 +597,9 @@ export function PaymentPage() {
       return;
     }
 
-    // 1. Live Razorpay Checkout Popup Flow (Domestic INR & International Multi-Currency)
+    // 1. Razorpay Checkout Popup Flow (Live or Non-Prod Test — Domestic INR & International Multi-Currency)
     if (
-      orderSession.mode === 'live' &&
+      isExecutableSession &&
       orderSession.provider === 'razorpay' &&
       orderSession.razorpayKeyId &&
       selectedMethod !== 'bank_transfer'
@@ -659,9 +673,9 @@ export function PaymentPage() {
       return;
     }
 
-    // 2. Live Stripe / Cashfree Verification
+    // 2. Stripe / Cashfree Verification (Live or Non-Prod Test)
     if (
-      orderSession.mode === 'live' &&
+      isExecutableSession &&
       (orderSession.provider === 'stripe' || orderSession.provider === 'cashfree') &&
       selectedMethod !== 'bank_transfer'
     ) {
@@ -721,7 +735,7 @@ export function PaymentPage() {
         noIndex
       />
 
-      {/* Honest Test-Mode / Live Gateway Status Banner */}
+      {/* Honest Live / Test-Mode / Unavailable Gateway Status Banner */}
       <div
         className={
           isOnlineGatewayLive
@@ -749,6 +763,11 @@ export function PaymentPage() {
                     Your currency ({region.currency}) and final amount are confirmed before payment.
                   </>
                 )
+              ) : isOnlineGatewayTest ? (
+                <>
+                  <strong>Test Checkout Mode Active:</strong>{' '}
+                  This environment uses gateway test credentials for verification only — real customer payments are not charged here.
+                </>
               ) : isIndia ? (
                 <>
                   <strong>Online Payments Currently Unavailable:</strong> Online UPI, Card, and Net Banking payments are not yet active. Please use Cash on Delivery at checkout to complete your order.
@@ -873,10 +892,10 @@ export function PaymentPage() {
                     tab.id === 'bank_transfer'
                       ? bankTransferConfigured
                       : tab.id === 'paypal'
-                      ? isPayPalLive
+                      ? isPayPalAvailable
                       : tab.id === 'international_card'
-                      ? isInternationalCardLive
-                      : isDomesticOnlineLive;
+                      ? isInternationalCardAvailable
+                      : isDomesticOnlineAvailable;
                   return (
                     <button
                       key={tab.id}
@@ -914,9 +933,21 @@ export function PaymentPage() {
                       <p className="text-xs text-[#2E352D]">{activeTabInfo.subtitle}</p>
                     </div>
                   </div>
-                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-[#173F32]">
+                  <span
+                    className={`inline-flex items-center gap-1 text-[11px] font-bold ${
+                      isSelectedMethodAvailable && selectedMethod !== 'bank_transfer' && isTestCheckoutMode
+                        ? 'text-[#8A5A12]'
+                        : 'text-[#173F32]'
+                    }`}
+                  >
                     <Lock className="w-3.5 h-3.5" />
-                    <span>{isSelectedMethodAvailable ? 'Active' : 'Pending Setup'}</span>
+                    <span>
+                      {!isSelectedMethodAvailable
+                        ? 'Unavailable'
+                        : selectedMethod !== 'bank_transfer' && isTestCheckoutMode
+                        ? 'Test Mode'
+                        : 'Active'}
+                    </span>
                   </span>
                 </div>
 
