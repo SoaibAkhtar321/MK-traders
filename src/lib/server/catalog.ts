@@ -1,3 +1,4 @@
+import { resolveBridgeAppEnv } from '../../../worker/lib/appEnv';
 import { sanitizeCategoryAttributes } from '../../config/categoryAttributes';
 import { DEFAULT_BUSINESS_SETTINGS } from '../../config/business';
 import { CATEGORIES } from '../../data/categories';
@@ -31,7 +32,11 @@ const CATEGORY_LABELS: Record<string, string> = {
 };
 
 function isProductionRuntime(): boolean {
-  return process.env.APP_ENV === 'production';
+  return resolveBridgeAppEnv(process.env.APP_ENV, {
+    isCloudflareRuntime: typeof (globalThis as { WebSocketPair?: unknown }).WebSocketPair !== 'undefined',
+    nodeEnv: process.env.NODE_ENV,
+    nextPhase: process.env.NEXT_PHASE,
+  }).env !== 'development';
 }
 
 function getSupabasePublicConfig(): { url: string; anonKey: string } | null {

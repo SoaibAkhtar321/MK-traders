@@ -1,5 +1,5 @@
 import { sha256Hex } from './crypto';
-import { isProductionEnv } from './env';
+import { isStrictRuntimeEnv } from './env';
 import { jsonResponse } from './http';
 import { isSupabaseConfigured, supabaseAdminFetch } from './state';
 import type { Env } from '../types';
@@ -174,7 +174,7 @@ export async function consumeRateLimitKey(
     }
 
     // In production, fail closed if persisted rate limiter RPC is unavailable
-    if (isProductionEnv(env)) {
+    if (isStrictRuntimeEnv(env)) {
       return {
         allowed: false,
         count: limit,
@@ -182,7 +182,7 @@ export async function consumeRateLimitKey(
         locked: false,
       };
     }
-  } else if (isProductionEnv(env)) {
+  } else if (isStrictRuntimeEnv(env)) {
     return {
       allowed: false,
       count: limit,
@@ -258,10 +258,10 @@ export async function checkLockoutStatus(
       }
       return { locked: false, retryAfterSeconds: 0 };
     }
-    if (isProductionEnv(env)) {
+    if (isStrictRuntimeEnv(env)) {
       return { locked: true, retryAfterSeconds: 30 };
     }
-  } else if (isProductionEnv(env)) {
+  } else if (isStrictRuntimeEnv(env)) {
     return { locked: true, retryAfterSeconds: 30 };
   }
 
