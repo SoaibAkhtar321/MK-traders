@@ -120,13 +120,14 @@ export function ResetPasswordPage() {
     if (!result.ok) {
       if (result.integrationPending) {
         setIntegrationNotice(
-          result.error || 'Password update requires live Supabase Auth configuration.',
+          'Password updates are temporarily unavailable while authentication setup completes.',
         );
       } else {
         setError(result.error || 'Unable to update password. Your reset link may have expired.');
       }
       return;
     }
+    await authService.logout();
     setDone(true);
   };
 

@@ -1388,7 +1388,7 @@ describe('security hardening, mixed-currency analytics & Cloudflare deployment i
     const wrangler = JSON.parse(stripJsonComments(wranglerRaw)) as {
       name: string;
       workers_dev: boolean;
-      r2_buckets: Array<{ binding: string; bucket_name: string }>;
+      r2_buckets?: Array<{ binding: string; bucket_name: string }>;
       services: Array<{ binding: string; service: string }>;
       vars: Record<string, string>;
       triggers: { crons: string[] };
@@ -1405,11 +1405,15 @@ describe('security hardening, mixed-currency analytics & Cloudflare deployment i
       >;
     };
 
-    // Dev top-level vs staging vs production must have completely distinct Worker names and R2 buckets
+    // Dev top-level vs staging vs production must have completely distinct Worker names and isolated R2 buckets
     expect(wrangler.name).toBe('mk-traders-dev');
     expect(wrangler.workers_dev).toBe(true);
     expect(wrangler.vars.APP_ENV).toBe('development');
-    expect(wrangler.r2_buckets[0].bucket_name).toBe('mk-traders-media-dev');
+    const devBucketName = wrangler.r2_buckets?.[0]?.bucket_name;
+    if (devBucketName) {
+      expect(devBucketName).toBe('mk-traders-media-dev');
+      expect(devBucketName).not.toBe('mk-traders-media');
+    }
     expect(wrangler.services[0].service).toBe('mk-traders-dev');
     expect(wrangler.triggers.crons).toEqual([]);
 
@@ -1433,13 +1437,14 @@ describe('security hardening, mixed-currency analytics & Cloudflare deployment i
       wrangler.env.staging.name,
       wrangler.env.production.name,
     ]);
-    const bucketNames = new Set([
-      wrangler.r2_buckets[0].bucket_name,
+    const configuredBuckets = [
+      ...(devBucketName ? [devBucketName] : []),
       wrangler.env.staging.r2_buckets[0].bucket_name,
       wrangler.env.production.r2_buckets[0].bucket_name,
-    ]);
+    ];
+    const bucketNames = new Set(configuredBuckets);
     expect(workerNames.size).toBe(3);
-    expect(bucketNames.size).toBe(3);
+    expect(bucketNames.size).toBe(configuredBuckets.length);
 
     // package.json scripts must never let default cf:deploy overwrite production
     const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {

@@ -181,42 +181,6 @@ function isSafeImageUrl(url: string): boolean {
   }
 }
 
-async function compressImageFileToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Failed to read image file'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Invalid image file'));
-      img.onload = () => {
-        const maxSide = 720;
-        let { width, height } = img;
-        if (width > maxSide || height > maxSide) {
-          if (width >= height) {
-            height = Math.round((height * maxSide) / width);
-            width = maxSide;
-          } else {
-            width = Math.round((width * maxSide) / height);
-            height = maxSide;
-          }
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(reader.result as string);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.78));
-      };
-      img.src = reader.result as string;
-    };
-    reader.readAsDataURL(file);
-  });
-}
-
 function createBlankProduct(): Product {
   const uid = Date.now();
   return {
@@ -400,8 +364,6 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   const [mfaEnrollment, setMfaEnrollment] = useState<TotpEnrollmentData | null>(null);
   const [mfaEnrollBusy, setMfaEnrollBusy] = useState(false);
   const [mfaCopiedSecret, setMfaCopiedSecret] = useState(false);
-  const [adminEmailInput, setAdminEmailInput] = useState('');
-  const [adminPasswordInput, setAdminPasswordInput] = useState('');
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [sessionExpiredReason, setSessionExpiredReason] = useState<string | null>(null);
@@ -480,16 +442,19 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
 
+  const requestedAdminPath =
+    section && section !== 'login' ? `/admin/${section}` : '/admin/dashboard';
+
   const handleSessionExpired = useCallback(
     (reason = 'Your admin session expired or was revoked. Please sign in again.') => {
       setAdminToken(null);
       setAdminActor(null);
       setEditingMode('none');
       setSessionExpiredReason(reason);
-      router.push('/admin/login');
+      router.replace(`/login?redirect=${encodeURIComponent(requestedAdminPath)}`);
       showToast('Admin session expired. Please sign in again.');
     },
-    [router, showToast],
+    [router, requestedAdminPath, showToast],
   );
 
   // Check server admin auth status on load
@@ -570,6 +535,37 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     loadTotpFactorsForChallenge,
   ]);
 
+  // Unified login redirect: unauthenticated visitors to /admin (or /admin/login) are routed to /login
+  useEffect(() => {
+    if (adminToken) {
+      if (section === 'login') {
+        router.replace('/admin/dashboard');
+      }
+      return;
+    }
+    if (
+      supabaseAuthLoading ||
+      verifyingSupabaseAdmin ||
+      mfaChallengeActive ||
+      unauthorizedCustomerEmail
+    ) {
+      return;
+    }
+    if (!isSupabaseSignedIn) {
+      router.replace(`/login?redirect=${encodeURIComponent(requestedAdminPath)}`);
+    }
+  }, [
+    adminToken,
+    section,
+    supabaseAuthLoading,
+    verifyingSupabaseAdmin,
+    mfaChallengeActive,
+    unauthorizedCustomerEmail,
+    isSupabaseSignedIn,
+    requestedAdminPath,
+    router,
+  ]);
+
   // Keep adminToken synchronized when Supabase silently refreshes the session JWT (~every 55-60 mins)
   useEffect(() => {
     if (!adminToken || !supabaseAccessToken || supabaseAccessToken === adminToken) return;
@@ -636,60 +632,6 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     }, Math.min(msRemaining, 2_147_483_647));
     return () => window.clearTimeout(timer);
   }, [adminToken, adminActor?.expiresAt, handleSessionExpired]);
-
-  const handleSupabaseAdminLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-    setSessionExpiredReason(null);
-
-    const email = adminEmailInput.trim().toLowerCase();
-    const password = adminPasswordInput;
-    if (!email || !password) {
-      setAuthError('Please enter both your administrator email and password.');
-      return;
-    }
-
-    setAuthSubmitting(true);
-    const loginRes = await authService.loginAdminWithEmail(email, password);
-    if (!loginRes.ok || !loginRes.data) {
-      setAuthSubmitting(false);
-      if (loginRes.status === 403 && loginRes.code === 'ADMIN_ACCESS_REQUIRED') {
-        setUnauthorizedCustomerEmail(email);
-      }
-      setAuthError(loginRes.error || 'Could not sign in with that administrator account.');
-      return;
-    }
-
-    if (loginRes.data.mfaRequired) {
-      await loadTotpFactorsForChallenge();
-      setAuthSubmitting(false);
-      setAdminPasswordInput('');
-      return;
-    }
-
-    const verified = await verifyAdminSession(loginRes.data.accessToken);
-    setAuthSubmitting(false);
-    if (!verified.ok) {
-      if (verified.code === 'MFA_REQUIRED') {
-        await loadTotpFactorsForChallenge();
-        setAdminPasswordInput('');
-        return;
-      }
-      if (verified.status === 403) {
-        setUnauthorizedCustomerEmail(email);
-      }
-      setAuthError(verified.error);
-      return;
-    }
-
-    setUnauthorizedCustomerEmail(null);
-    setMfaChallengeActive(false);
-    setAdminToken(loginRes.data.accessToken);
-    setAdminActor(verified.actor);
-    setAdminPasswordInput('');
-    if (section === 'login') router.push('/admin/dashboard');
-    showToast(`Signed in as ${verified.actor.role === 'super_admin' ? 'Super Admin' : 'Admin'}.`);
-  };
 
   const handleStartMfaEnrollment = async () => {
     setAuthError(null);
@@ -767,7 +709,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       await logoutAdminSession(tokenToRevoke);
     }
     await signOutSupabase();
-    router.push('/admin/login');
+    router.replace('/');
     showToast('Signed out of Admin Panel.');
   };
 
@@ -957,55 +899,59 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
   const handleUploadDeviceImages = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    setFormError(null);
+    if (!adminToken) {
+      setFormError('Your administrator session is required to upload product images.');
+      e.target.value = '';
+      return;
+    }
     setUploadingImages(true);
     try {
       const nextImages: ProductGalleryImage[] = [];
-      let uploadedToR2Count = 0;
+      let firstError: string | null = null;
       for (const file of Array.from(files)) {
-        let imageUrl: string | null = null;
-        let objectKey: string | undefined;
-        let contentType: string | undefined;
-        let sizeBytes: number | undefined;
-        if (adminToken) {
-          const r2Res = await uploadImageToR2(adminToken, file, {
-            folder: 'products',
-            slug: draft.slug || draft.name || 'product',
-            productId: draft.id,
-          });
-          if (r2Res?.url) {
-            imageUrl = r2Res.url;
-            objectKey = r2Res.objectKey;
-            contentType = r2Res.contentType;
-            sizeBytes = r2Res.sizeBytes;
-            if (r2Res.objectKey) {
-              sessionUploadedR2KeysRef.current.add(r2Res.objectKey);
-            }
-            uploadedToR2Count += 1;
-          }
+        const r2Res = await uploadImageToR2(adminToken, file, {
+          folder: 'products',
+          slug: draft.slug || draft.name || 'product',
+          productId: draft.id,
+        });
+        if (!r2Res.ok) {
+          firstError =
+            r2Res.code === 'R2_NOT_BOUND' || r2Res.status === 503
+              ? 'Cloud image uploads are currently unavailable in this environment because Cloudflare R2 is not bound. Please select from the MK Traders Photo Library or paste a valid HTTPS image URL.'
+              : r2Res.error;
+          break;
         }
-        if (!imageUrl) {
-          imageUrl = await compressImageFileToDataUrl(file);
+        if (r2Res.objectKey) {
+          sessionUploadedR2KeysRef.current.add(r2Res.objectKey);
         }
         nextImages.push({
-          src: imageUrl,
+          src: r2Res.url,
           alt: draft.name || file.name.replace(/\.[^.]+$/, ''),
           caption: file.name.replace(/\.[^.]+$/, ''),
           isPrimary: false,
-          ...(objectKey ? { objectKey } : {}),
-          ...(contentType ? { contentType } : {}),
-          ...(sizeBytes ? { sizeBytes } : {}),
+          ...(r2Res.objectKey ? { objectKey: r2Res.objectKey } : {}),
+          ...(r2Res.contentType ? { contentType: r2Res.contentType } : {}),
+          ...(r2Res.sizeBytes ? { sizeBytes: r2Res.sizeBytes } : {}),
         });
       }
-      setDraft((prev) => ({
-        ...prev,
-        images: ensureSinglePrimaryImage([...prev.images, ...nextImages]),
-      }));
-      const suffix = uploadedToR2Count > 0 ? ' (stored in Cloudflare R2)' : '';
-      showToast(
-        `Added ${nextImages.length} ${nextImages.length === 1 ? 'image' : 'images'} to gallery${suffix}.`,
-      );
+      if (nextImages.length > 0) {
+        setDraft((prev) => ({
+          ...prev,
+          images: ensureSinglePrimaryImage([...prev.images, ...nextImages]),
+        }));
+        showToast(
+          `Uploaded ${nextImages.length} ${nextImages.length === 1 ? 'image' : 'images'} to Cloudflare R2.`,
+        );
+      }
+      if (firstError) {
+        setFormError(firstError);
+        showToast(firstError);
+      }
     } catch {
-      setFormError('Could not process one of the selected image files. Please try JPG or PNG.');
+      const msg = 'Could not upload the selected image file(s). Please try again or use a valid image URL.';
+      setFormError(msg);
+      showToast(msg);
     } finally {
       setUploadingImages(false);
       e.target.value = '';
@@ -1087,9 +1033,11 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       // previously-persisted R2 objects are cleaned up atomically on Save so Cancel never breaks saved products.
       if (r2Key && sessionUploadedR2KeysRef.current.has(r2Key)) {
         sessionUploadedR2KeysRef.current.delete(r2Key);
-        deleteImageFromR2(adminToken, r2Key).then((deleted) => {
-          if (deleted) {
+        deleteImageFromR2(adminToken, r2Key).then((res) => {
+          if (res.ok) {
             showToast('Removed unsaved image from Cloudflare R2 storage.');
+          } else {
+            showToast(res.error);
           }
         });
       }
@@ -1281,6 +1229,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     } else {
       updateProduct(persistedProduct);
     }
+    void refreshCatalog();
     setEditingMode('none');
     showToast(
       editingMode === 'create'
@@ -1344,6 +1293,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
       }
     }
     setSelectedProductIds([]);
+    void refreshCatalog();
     showToast(`Updated ${res.updatedCount} product(s) to "${status}".`);
   };
 
@@ -1518,7 +1468,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                     await signOutSupabase();
                     setUnauthorizedCustomerEmail(null);
                     setAuthError(null);
-                    showToast('Signed out of customer account.');
+                    router.replace(`/login?redirect=${encodeURIComponent(requestedAdminPath)}`);
                   }}
                   className="w-full h-10 rounded-lg border border-[#CFC6B4] bg-white hover:border-[#173F32] text-[#141914] text-xs font-bold cursor-pointer"
                 >
@@ -1746,6 +1696,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                       setMfaEnrollment(null);
                       setMfaCodeInput('');
                       setAuthError(null);
+                      router.replace(`/login?redirect=${encodeURIComponent(requestedAdminPath)}`);
                     }}
                     className="w-full h-10 rounded-lg border border-[#CFC6B4] text-xs font-bold text-[#141914] hover:border-[#173F32] cursor-pointer"
                   >
@@ -1754,45 +1705,21 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                 </div>
               </form>
             ) : (
-              <form onSubmit={handleSupabaseAdminLogin} className="space-y-4">
-                <div>
-                  <label htmlFor="admin-email" className="block text-xs font-bold text-[#141914] mb-1.5">
-                    Administrator Email
-                  </label>
-                  <input
-                    id="admin-email"
-                    type="email"
-                    autoComplete="username"
-                    disabled={authSubmitting || verifyingSupabaseAdmin || !canUseSupabaseAdminLogin}
-                    value={adminEmailInput}
-                    onChange={(e) => setAdminEmailInput(e.target.value)}
-                    placeholder="admin@company.com"
-                    className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914] placeholder:text-[#454D43] focus:bg-white focus:border-[#173F32] focus:outline-none disabled:opacity-60"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="admin-sb-password" className="block text-xs font-bold text-[#141914] mb-1.5">
-                    Password
-                  </label>
-                  <input
-                    id="admin-sb-password"
-                    type="password"
-                    autoComplete="current-password"
-                    disabled={authSubmitting || verifyingSupabaseAdmin || !canUseSupabaseAdminLogin}
-                    value={adminPasswordInput}
-                    onChange={(e) => setAdminPasswordInput(e.target.value)}
-                    placeholder="Enter account password..."
-                    className="w-full h-11 px-3.5 rounded-lg bg-[#F8F6F1] border border-[#CFC6B4] text-sm text-[#141914] placeholder:text-[#454D43] focus:bg-white focus:border-[#173F32] focus:outline-none disabled:opacity-60"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={authSubmitting || verifyingSupabaseAdmin || !canUseSupabaseAdminLogin}
-                  className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-60"
-                >
-                  {authSubmitting ? 'Signing In...' : 'Sign In as Administrator'}
-                </button>
-              </form>
+              <div className="space-y-4">
+                <p className="text-xs text-[#2E352D] leading-relaxed">
+                  {authStatusLoading || supabaseAuthLoading || verifyingSupabaseAdmin
+                    ? 'Verifying your MK Traders session securely...'
+                    : 'Please sign in through the MK Traders account sign-in page to continue to the Admin Panel.'}
+                </p>
+                {!authStatusLoading && !supabaseAuthLoading && !verifyingSupabaseAdmin && (
+                  <Link
+                    href={`/login?redirect=${encodeURIComponent(requestedAdminPath)}`}
+                    className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold inline-flex items-center justify-center transition-colors"
+                  >
+                    Continue to Sign In
+                  </Link>
+                )}
+              </div>
             )}
 
             <div className="pt-2 border-t border-[#EFEAE0] flex items-center justify-between text-xs">
@@ -2308,22 +2235,35 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                           ? r2Status.publicBaseUrlConfigured
                             ? 'Cloudflare R2 + CDN Connected'
                             : 'Cloudflare R2 Connected (/api/media/)'
-                          : 'Device Upload: Local Fallback (Bind R2_BUCKET for Cloud)'}
+                          : 'Cloud Uploads Unavailable (Use Photo Library or Image URL)'}
                       </span>
                     </div>
 
                     <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 p-4 rounded-xl bg-[#FAF8F4] border border-[#E6E0D4]">
                       <div className="space-y-1.5">
                         <span className="block text-xs font-bold text-[#141914]">
-                          Upload from Device
+                          Upload from Device (Cloudflare R2)
                         </span>
-                        <label className="h-10 px-3 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-xs font-bold inline-flex items-center justify-center gap-2 w-full cursor-pointer transition-colors">
+                        <label
+                          className={`h-10 px-3 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-2 w-full transition-colors ${
+                            r2Status && !r2Status.r2BindingConfigured
+                              ? 'bg-[#E8E2D5] text-[#5C5649] cursor-not-allowed'
+                              : 'bg-[#173F32] hover:bg-[#102B24] text-white cursor-pointer'
+                          }`}
+                        >
                           <Upload className="w-4 h-4 text-[#F0D89B]" />
-                          <span>{uploadingImages ? 'Processing...' : 'Upload Photo(s)'}</span>
+                          <span>
+                            {uploadingImages
+                              ? 'Uploading...'
+                              : r2Status && !r2Status.r2BindingConfigured
+                              ? 'R2 Upload Unavailable'
+                              : 'Upload Photo(s)'}
+                          </span>
                           <input
                             type="file"
                             accept="image/*"
                             multiple
+                            disabled={Boolean(r2Status && !r2Status.r2BindingConfigured)}
                             onChange={handleUploadDeviceImages}
                             className="sr-only"
                           />
@@ -3455,15 +3395,21 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                               <div className="inline-flex items-center gap-1 bg-red-50 border border-red-300 px-2 py-1 rounded-lg">
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    deleteProduct(product.id);
+                                  onClick={async () => {
                                     if (adminToken) {
-                                      void deleteAdminProduct(adminToken, product.id).then((res) => {
-                                        if (!res.ok && res.status === 401) {
+                                      const res = await deleteAdminProduct(adminToken, product.id);
+                                      if (!res.ok) {
+                                        if (res.status === 401) {
                                           handleSessionExpired(res.error);
+                                        } else {
+                                          showToast(res.error);
                                         }
-                                      });
+                                        setConfirmDeleteId(null);
+                                        return;
+                                      }
                                     }
+                                    deleteProduct(product.id);
+                                    void refreshCatalog();
                                     setConfirmDeleteId(null);
                                   }}
                                   className="px-2 py-0.5 rounded bg-red-700 text-white text-[11px] font-bold cursor-pointer"

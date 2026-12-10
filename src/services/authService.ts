@@ -34,6 +34,25 @@ export interface AuthActionResult<T = undefined> {
   integrationPending?: boolean;
   requiresEmailVerification?: boolean;
   mfaRequired?: boolean;
+  role?: UserRole;
+  isAdmin?: boolean;
+}
+
+export interface ServerAuthSessionInfo {
+  authenticated: boolean;
+  role: UserRole;
+  isAdmin: boolean;
+  mfaEnforced: boolean;
+  mfaRequired: boolean;
+  user?: {
+    id: string;
+    email: string;
+    fullName: string;
+    emailVerified: boolean;
+    role: UserRole;
+    isAdmin: boolean;
+    aal: string | null;
+  };
 }
 
 export interface TotpFactorSummary {
@@ -126,7 +145,7 @@ export function sanitizeRedirectPath(
     ) {
       return fallback;
     }
-    if (/^\/(login|signup|auth\/callback)(\/|$)/i.test(parsed.pathname)) {
+    if (/^\/(login|signup|forgot-password|reset-password|auth\/callback)(\/|$)/i.test(parsed.pathname)) {
       return fallback;
     }
     return `${parsed.pathname}${parsed.search}${parsed.hash}`;
@@ -135,17 +154,47 @@ export function sanitizeRedirectPath(
   }
 }
 
+export function isAdminPath(path: string | null | undefined): boolean {
+  if (!path || typeof path !== 'string') return false;
+  const trimmed = path.trim();
+  return /^\/admin(\/|$|\?|#)/i.test(trimmed);
+}
+
+/**
+ * Resolves the post-authentication destination strictly based on server-verified role:
+ * - Verified admins (`admin` / `super_admin`) go to their requested `/admin/*` path (excluding `/admin/login`) or `/admin/dashboard`.
+ * - Standard customers return to their previous safe shopping page or default to `/` (homepage), and are never routed to `/admin*`.
+ */
+export function resolvePostAuthDestination(
+  requestedRedirect: string | null | undefined,
+  options: { isAdmin: boolean },
+): string {
+  if (options.isAdmin) {
+    const safeAdmin = sanitizeRedirectPath(requestedRedirect, '/admin/dashboard');
+    if (isAdminPath(safeAdmin) && !/^\/admin\/login(\/|$|\?|#)/i.test(safeAdmin)) {
+      return safeAdmin === '/admin' ? '/admin/dashboard' : safeAdmin;
+    }
+    return '/admin/dashboard';
+  }
+
+  const safeCustomer = sanitizeRedirectPath(requestedRedirect, '/');
+  if (isAdminPath(safeCustomer)) {
+    return '/';
+  }
+  return safeCustomer;
+}
+
 export function storePostAuthRedirect(path: string | null | undefined): void {
   if (typeof window === 'undefined') return;
   try {
-    const safe = sanitizeRedirectPath(path, '/account');
+    const safe = sanitizeRedirectPath(path, '/');
     sessionStorage.setItem(POST_AUTH_REDIRECT_KEY, safe);
   } catch {
     // Ignore storage quota errors
   }
 }
 
-export function consumePostAuthRedirect(fallback = '/account'): string {
+export function consumePostAuthRedirect(fallback = '/'): string {
   if (typeof window === 'undefined') return fallback;
   try {
     const stored = sessionStorage.getItem(POST_AUTH_REDIRECT_KEY);
@@ -246,8 +295,60 @@ export const authService = {
   },
 
   /**
-   * Routes customer email/password sign-in through the rate-limited server proxy (`/api/auth/login`)
-   * and synchronizes the verified Supabase session into the browser client.
+   * Verifies the active Supabase access token server-side via `/api/auth/session`
+   * and returns the authoritative role from `public.user_roles`.
+   */
+  async getServerAuthSession(accessToken: string): Promise<ServerAuthSessionInfo | null> {
+    if (!accessToken) return null;
+    try {
+      const res = await fetch('/api/auth/session', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` },
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      const data = (await res.json().catch(() => ({}))) as {
+        authenticated?: boolean;
+        user?: {
+          id?: string;
+          email?: string;
+          fullName?: string;
+          emailVerified?: boolean;
+          role?: UserRole;
+          isAdmin?: boolean;
+          aal?: string | null;
+        };
+        mfaEnforced?: boolean;
+        mfaRequired?: boolean;
+      };
+      if (!data.authenticated || !data.user) return null;
+      const role: UserRole =
+        data.user.role === 'super_admin' || data.user.role === 'admin' ? data.user.role : 'customer';
+      const isAdmin = role === 'admin' || role === 'super_admin';
+      return {
+        authenticated: true,
+        role,
+        isAdmin,
+        mfaEnforced: Boolean(data.mfaEnforced),
+        mfaRequired: Boolean(data.mfaRequired),
+        user: {
+          id: String(data.user.id || ''),
+          email: String(data.user.email || ''),
+          fullName: String(data.user.fullName || ''),
+          emailVerified: Boolean(data.user.emailVerified),
+          role,
+          isAdmin,
+          aal: data.user.aal ?? null,
+        },
+      };
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Unified email/password sign-in routed through `/api/auth/login` for both customers and admins.
+   * Resolves authoritative role server-side and synchronizes the Supabase session into the browser client.
    */
   async loginWithEmail(email: string, password: string): Promise<AuthActionResult<AuthUserProfile>> {
     if (!supabase) {
@@ -264,6 +365,9 @@ export const authService = {
         ok?: boolean;
         access_token?: string;
         refresh_token?: string;
+        role?: UserRole;
+        isAdmin?: boolean;
+        mfaRequired?: boolean;
         error?: string;
         code?: string;
       };
@@ -291,8 +395,23 @@ export const authService = {
         return { ok: false, error: error?.message || 'Unable to synchronize session.' };
       }
 
-      const profile = await this.getUserProfile(data.user);
-      return { ok: true, data: profile };
+      const serverRole: UserRole =
+        payload.role === 'super_admin' || payload.role === 'admin' ? payload.role : 'customer';
+      const isAdmin = payload.isAdmin === true || serverRole === 'admin' || serverRole === 'super_admin';
+      const baseProfile = await this.getUserProfile(data.user);
+      const profile: AuthUserProfile = {
+        ...baseProfile,
+        role: isAdmin ? serverRole : baseProfile.role === 'admin' || baseProfile.role === 'super_admin' ? baseProfile.role : serverRole,
+      };
+      const finalIsAdmin = profile.role === 'admin' || profile.role === 'super_admin';
+
+      return {
+        ok: true,
+        data: profile,
+        role: profile.role,
+        isAdmin: finalIsAdmin,
+        mfaRequired: Boolean(payload.mfaRequired),
+      };
     } catch {
       return { ok: false, error: 'Unable to reach authentication service right now.' };
     }

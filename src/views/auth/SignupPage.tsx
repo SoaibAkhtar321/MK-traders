@@ -23,7 +23,7 @@ import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import {
   authService,
-  sanitizeRedirectPath,
+  resolvePostAuthDestination,
   storePendingOAuthConsent,
 } from '../../services/authService';
 
@@ -51,7 +51,9 @@ export function SignupPage() {
 
   const router = useRouter();
   const searchParams = useSearchParams();
-  const returnTo = sanitizeRedirectPath(searchParams?.get('redirect') ?? null, '/account');
+  const returnTo = resolvePostAuthDestination(searchParams?.get('redirect') ?? null, {
+    isAdmin: false,
+  });
   const { isConfigured, isAuthenticated, refreshAuth } = useAuth();
 
   const [fullName, setFullName] = useState(searchParams?.get('name') || '');
@@ -173,7 +175,7 @@ export function SignupPage() {
   };
 
   const loginHref =
-    returnTo && returnTo !== '/account'
+    returnTo && returnTo !== '/'
       ? `/login?redirect=${encodeURIComponent(returnTo)}`
       : '/login';
 
@@ -196,10 +198,10 @@ export function SignupPage() {
           {!isConfigured && (
             <div className="mb-5 p-3.5 rounded-lg bg-[#FBF5E8] border border-[#E5D2A8] text-xs text-[#594318] leading-relaxed">
               <strong className="font-semibold block mb-0.5">
-                Supabase Authentication Pending
+                Account Registration Temporarily Unavailable
               </strong>
-              Account registration connects directly to Supabase Auth once environment variables are
-              set. You can place orders immediately using Guest Checkout.
+              Account creation is currently being set up for this storefront. You can place orders
+              immediately using Guest Checkout.
             </div>
           )}
 

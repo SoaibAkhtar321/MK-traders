@@ -52,7 +52,8 @@ export function ForgotPasswordPage() {
       setTurnstileResetKey((k) => k + 1);
       if (result.integrationPending) {
         setIntegrationNotice(
-          result.error || 'Password reset requires live Supabase Auth configuration.',
+          result.error ||
+            'Password reset is temporarily unavailable. Please contact our support team for assistance.',
         );
       } else {
         setError(result.error || 'Could not send reset email.');
@@ -82,10 +83,10 @@ export function ForgotPasswordPage() {
           {!isConfigured && (
             <div className="mb-4 p-3.5 rounded-lg bg-[#FBF5E8] border border-[#E5D2A8] text-xs text-[#594318] leading-relaxed">
               <strong className="font-semibold block mb-0.5">
-                Supabase Authentication Pending
+                Password Reset Temporarily Unavailable
               </strong>
-              Password reset emails activate automatically once Supabase Auth environment variables
-              are configured.
+              Online password reset is currently unavailable. Please contact our customer desk if
+              you need help accessing your account.
             </div>
           )}
 

@@ -794,10 +794,19 @@ describe('database error response sanitization', () => {
       return new Response(JSON.stringify([]), { status: 200 });
     });
 
+    const adminAal2Jwt = `${btoa(JSON.stringify({ alg: 'HS256', typ: 'JWT' }))}.${btoa(
+      JSON.stringify({
+        sub: '00000000-0000-0000-0000-000000000001',
+        email: 'admin@mktraders.in',
+        aal: 'aal2',
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      }),
+    )}.sig`;
+
     const req = new Request('https://mktraders.in/api/admin/products', {
       method: 'POST',
       headers: {
-        Authorization: 'Bearer fake-admin-jwt',
+        Authorization: `Bearer ${adminAal2Jwt}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({

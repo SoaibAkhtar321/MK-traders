@@ -1,6 +1,14 @@
 'use client';
 
-import React, { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, {
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
@@ -79,6 +87,23 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const prevPathnameRef = useRef<string | null>(null);
   const pathname = usePathname() || '/';
   const prefersReduced = useReducedMotion();
+
+  const loginHref = useMemo(() => {
+    if (
+      !pathname ||
+      pathname === '/' ||
+      pathname.startsWith('/login') ||
+      pathname.startsWith('/signup') ||
+      pathname.startsWith('/forgot-password') ||
+      pathname.startsWith('/reset-password') ||
+      pathname.startsWith('/verify-email') ||
+      pathname.startsWith('/auth/') ||
+      pathname.startsWith('/admin')
+    ) {
+      return '/login';
+    }
+    return `/login?redirect=${encodeURIComponent(pathname)}`;
+  }, [pathname]);
 
   const handleOpenMobileSearch = useCallback(() => {
     setMobileMenuOpen(false);
@@ -212,7 +237,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <span className="hidden xl:block h-7 w-px bg-[#EAE4D8]" aria-hidden="true" />
 
               <Link
-                href={isAuthenticated || account ? '/account' : '/login'}
+                href={isAuthenticated || account ? '/account' : loginHref}
                 className="flex flex-col items-center justify-center px-3 py-1.5 rounded-lg text-[#1F241E] hover:bg-[#F7F5F0] hover:text-[#173F32] transition-colors"
               >
                 <User className="w-[18px] h-[18px]" />
@@ -727,8 +752,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
               <Link href="/cart" className="hover:text-white transition-colors">
                 Cart ({cartCount})
               </Link>
-              <Link href="/admin/dashboard" className="text-[#F0D89B] hover:text-white transition-colors">
-                Store Admin
+              <Link href="/track-order" className="text-[#F0D89B] hover:text-white transition-colors">
+                Track Order
               </Link>
             </div>
           </div>
@@ -791,7 +816,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 {/* Quick Actions */}
                 <div className="grid grid-cols-2 gap-2">
                   <Link
-                    href={isAuthenticated || account ? '/account' : '/login'}
+                    href={isAuthenticated || account ? '/account' : loginHref}
                     onClick={() => setMobileMenuOpen(false)}
                     className="flex items-center gap-2 px-3 py-2.5 rounded-lg bg-white border border-[#DED7C8] text-xs font-semibold text-[#141914]"
                   >

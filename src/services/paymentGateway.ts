@@ -975,6 +975,19 @@ export interface R2UploadResult {
   sizeBytes: number;
 }
 
+export interface R2UploadError {
+  ok: false;
+  status: number;
+  code?: string;
+  error: string;
+}
+
+export type R2UploadResponse = R2UploadResult | R2UploadError;
+
+export type R2DeleteResponse =
+  | { ok: true }
+  | { ok: false; status: number; code?: string; error: string };
+
 export async function fetchR2UploadStatus(token: string): Promise<{
   r2BindingConfigured: boolean;
   publicBaseUrlConfigured: boolean;
@@ -997,7 +1010,7 @@ export async function uploadImageToR2(
   token: string,
   file: File,
   options?: { folder?: 'products' | 'categories' | 'banners' | 'uploads'; slug?: string; productId?: string },
-): Promise<R2UploadResult | null> {
+): Promise<R2UploadResponse> {
   try {
     const formData = new FormData();
     formData.append('file', file);
@@ -1010,14 +1023,44 @@ export async function uploadImageToR2(
       headers: { Authorization: `Bearer ${token}` },
       body: formData,
     });
-    if (!res.ok) return null;
-    return (await res.json()) as R2UploadResult;
+    const data = (await res.json().catch(() => ({}))) as Partial<R2UploadResult> & {
+      error?: string;
+      code?: string;
+    };
+    if (!res.ok || !data.url) {
+      return {
+        ok: false,
+        status: res.status,
+        code: data.code,
+        error:
+          data.error ||
+          (res.status === 503
+            ? 'Cloud image uploads are not available in this environment. Use the Photo Library or a valid HTTPS image URL.'
+            : 'Image upload failed. Please check the file format and try again.'),
+      };
+    }
+    return {
+      ok: true,
+      storage: 'r2',
+      objectKey: data.objectKey || '',
+      url: data.url,
+      contentType: data.contentType || file.type,
+      sizeBytes: data.sizeBytes || file.size,
+    };
   } catch {
-    return null;
+    return {
+      ok: false,
+      status: 0,
+      code: 'NETWORK_ERROR',
+      error: 'Unable to reach the media upload service. Please try again or use a valid image URL.',
+    };
   }
 }
 
-export async function deleteImageFromR2(token: string, objectKey: string): Promise<boolean> {
+export async function deleteImageFromR2(
+  token: string,
+  objectKey: string,
+): Promise<R2DeleteResponse> {
   try {
     const encodedPath = objectKey
       .split('/')
@@ -1027,9 +1070,23 @@ export async function deleteImageFromR2(token: string, objectKey: string): Promi
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` },
     });
-    return res.ok;
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+      return {
+        ok: false,
+        status: res.status,
+        code: data.code,
+        error: data.error || 'Unable to delete media object from storage.',
+      };
+    }
+    return { ok: true };
   } catch {
-    return false;
+    return {
+      ok: false,
+      status: 0,
+      code: 'NETWORK_ERROR',
+      error: 'Network error while deleting media object.',
+    };
   }
 }
 

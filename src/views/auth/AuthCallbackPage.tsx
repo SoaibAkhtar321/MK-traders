@@ -9,9 +9,11 @@ import { usePageMeta } from '../../hooks/usePageMeta';
 import { exchangeAuthCodeOnce } from '../../lib/authCodeExchange';
 import { supabase } from '../../lib/supabaseClient';
 import {
+  authService,
   consumePendingOAuthConsent,
   consumePostAuthRedirect,
   customerApi,
+  resolvePostAuthDestination,
 } from '../../services/authService';
 
 export function AuthCallbackPage() {
@@ -31,7 +33,7 @@ export function AuthCallbackPage() {
       if (!supabase) {
         if (active) {
           setError(
-            'Supabase Auth is not configured in this environment. Set NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to enable live OAuth callbacks.',
+            'Account sign-in is temporarily unavailable in this environment. You can continue shopping as a guest.',
           );
         }
         return;
@@ -82,8 +84,16 @@ export function AuthCallbackPage() {
           });
         }
 
+        // Resolve authoritative role server-side (never trusting client metadata)
+        const serverSession = data.session.access_token
+          ? await authService.getServerAuthSession(data.session.access_token)
+          : null;
+
         await refreshAuth();
-        const target = consumePostAuthRedirect('/account');
+        const requestedRedirect = consumePostAuthRedirect('/');
+        const target = resolvePostAuthDestination(requestedRedirect, {
+          isAdmin: Boolean(serverSession?.isAdmin),
+        });
         if (active) {
           router.replace(target);
         }

@@ -618,18 +618,87 @@ export async function handleAuthRoutes(
         refresh_token?: string;
         expires_in?: number;
         expires_at?: number;
+        user?: { id?: string; email?: string };
       };
 
-      return jsonResponse({
-        ok: true,
-        access_token: sessionData.access_token,
-        refresh_token: sessionData.refresh_token,
-        expires_in: sessionData.expires_in,
-        expires_at: sessionData.expires_at,
-      });
+      const userId = typeof sessionData.user?.id === 'string' ? sessionData.user.id : null;
+      const role: CustomerRole = userId ? await resolveUserRoleFromDatabase(env, userId) : 'customer';
+      const isAdmin = role === 'admin' || role === 'super_admin';
+      const claims = sessionData.access_token ? decodeJwtClaims(sessionData.access_token) : null;
+      const aal = typeof claims?.aal === 'string' ? claims.aal : 'aal1';
+      const mfaEnforced = isAdminMfaEnforced(env);
+      const mfaRequired = isAdmin && mfaEnforced && aal !== 'aal2';
+
+      if (isAdmin && userId) {
+        await recordAuditLog(env, {
+          actorUserId: userId,
+          actorRole: role,
+          action: 'admin_session_started',
+          entityType: 'auth',
+          entityId: userId,
+          changes: { authMethod: 'supabase_jwt', source: 'unified_login', aal, mfaRequired },
+        });
+      }
+
+      return jsonResponse(
+        {
+          ok: true,
+          access_token: sessionData.access_token,
+          refresh_token: sessionData.refresh_token,
+          expires_in: sessionData.expires_in,
+          expires_at: sessionData.expires_at,
+          role,
+          isAdmin,
+          mfaEnforced,
+          mfaRequired,
+        },
+        200,
+        { 'Cache-Control': 'no-store' },
+      );
     } catch {
       return jsonError('Authentication service temporarily unavailable.', 502, 'AUTH_UNAVAILABLE');
     }
+  }
+
+  // 3b. Unified Authenticated Session & Authoritative Server Role Check (used by /login and /auth/callback)
+  if (pathname === '/api/auth/session' && request.method === 'GET') {
+    const authHeader = request.headers.get('authorization') || '';
+    if (!authHeader.startsWith('Bearer ') || !authHeader.slice(7).trim()) {
+      return jsonError('Authentication required.', 401, 'AUTH_REQUIRED');
+    }
+
+    const user = await verifySupabaseCustomerJwt(request, env);
+    if (!user) {
+      return jsonError('Session is invalid or expired. Please sign in again.', 401, 'AUTH_INVALID');
+    }
+
+    const isAdmin = user.role === 'admin' || user.role === 'super_admin';
+    if (isAdmin && (await isAdminSessionRevoked(env, user.tokenKey))) {
+      return jsonError('This session has been signed out. Please sign in again.', 401, 'SESSION_REVOKED');
+    }
+
+    const mfaEnforced = isAdminMfaEnforced(env);
+    const mfaRequired = isAdmin && mfaEnforced && user.aal !== 'aal2';
+
+    return jsonResponse(
+      {
+        ok: true,
+        authenticated: true,
+        user: {
+          id: user.id,
+          email: user.email,
+          fullName: user.fullName,
+          emailVerified: user.emailVerified,
+          role: user.role,
+          isAdmin,
+          aal: user.aal,
+        },
+        mfaEnforced,
+        mfaRequired,
+      },
+      200,
+      { 'Cache-Control': 'no-store' },
+    );
   }
 
   // 4. Rate-limited + Turnstile-verified Customer Signup Proxy

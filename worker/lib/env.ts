@@ -113,10 +113,12 @@ export function isStrictRuntimeEnv(env: Env): boolean {
 }
 
 export function isAdminMfaEnforced(env: Env): boolean {
+  // Production always requires AAL2 TOTP MFA for administrator access; env flags cannot disable it.
+  if (isProductionEnv(env)) return true;
   const explicit = (env.REQUIRE_ADMIN_MFA || '').trim().toLowerCase();
   if (explicit === 'true' || explicit === '1') return true;
   if (explicit === 'false' || explicit === '0') return false;
-  return isProductionEnv(env);
+  return false;
 }
 
 /**

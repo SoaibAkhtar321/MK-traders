@@ -135,18 +135,15 @@ export function AdminCategoriesTab({ adminToken }: AdminCategoriesTabProps) {
         folder: 'categories',
         slug: draft.slug,
       });
-      if (r2Res?.url) {
+      if (r2Res.ok) {
         setDraft((prev) => (prev ? { ...prev, heroImage: r2Res.url } : prev));
         showToast('Category image uploaded to Cloudflare R2.');
       } else {
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (typeof reader.result === 'string') {
-            setDraft((prev) => (prev ? { ...prev, heroImage: reader.result as string } : prev));
-            showToast('Category preview image attached locally.');
-          }
-        };
-        reader.readAsDataURL(file);
+        showToast(
+          r2Res.code === 'R2_NOT_BOUND' || r2Res.status === 503
+            ? 'Cloud image upload is unavailable in this environment (R2 not configured). Please enter a valid image URL instead.'
+            : r2Res.error,
+        );
       }
     } finally {
       setUploading(false);

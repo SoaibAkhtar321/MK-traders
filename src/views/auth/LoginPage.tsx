@@ -15,7 +15,12 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
-import { authService, sanitizeRedirectPath } from '../../services/authService';
+import {
+  authService,
+  isAdminPath,
+  resolvePostAuthDestination,
+  sanitizeRedirectPath,
+} from '../../services/authService';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -28,8 +33,9 @@ export function LoginPage() {
 
   const router = useRouter();
   const searchParams = useSearchParams();
-  const returnTo = sanitizeRedirectPath(searchParams?.get('redirect') ?? null, '/account');
-  const { isConfigured, isAuthenticated, refreshAuth } = useAuth();
+  const rawRedirect = searchParams?.get('redirect') ?? null;
+  const safeRequestedRedirect = sanitizeRedirectPath(rawRedirect, '/');
+  const { isConfigured, isLoading, isAuthenticated, role, refreshAuth } = useAuth();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -40,10 +46,12 @@ export function LoginPage() {
   const [integrationNotice, setIntegrationNotice] = useState('');
 
   useEffect(() => {
-    if (isAuthenticated) {
-      router.replace(returnTo);
+    if (!isLoading && isAuthenticated) {
+      const isAdmin = role === 'admin' || role === 'super_admin';
+      const destination = resolvePostAuthDestination(rawRedirect, { isAdmin });
+      router.replace(destination);
     }
-  }, [isAuthenticated, router, returnTo]);
+  }, [isLoading, isAuthenticated, role, router, rawRedirect]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,7 +74,9 @@ export function LoginPage() {
 
     if (!result.ok) {
       if (result.integrationPending) {
-        setIntegrationNotice(result.error || 'Supabase authentication is pending configuration.');
+        setIntegrationNotice(
+          'Account sign-in is temporarily unavailable while authentication setup completes. You can continue shopping as a guest.',
+        );
       } else {
         setError(result.error || 'Invalid email or password.');
       }
@@ -74,20 +84,27 @@ export function LoginPage() {
     }
 
     await refreshAuth();
-    router.replace(returnTo);
+    const isAdmin =
+      result.isAdmin === true ||
+      result.role === 'admin' ||
+      result.role === 'super_admin' ||
+      result.data?.role === 'admin' ||
+      result.data?.role === 'super_admin';
+    const destination = resolvePostAuthDestination(rawRedirect, { isAdmin });
+    router.replace(destination);
   };
 
   const handleGoogleSignIn = async () => {
     setError('');
     setIntegrationNotice('');
     setGoogleLoading(true);
-    const result = await authService.signInWithGoogleOAuth(returnTo);
+    const result = await authService.signInWithGoogleOAuth(rawRedirect || undefined);
     setGoogleLoading(false);
 
     if (!result.ok) {
       if (result.integrationPending) {
         setIntegrationNotice(
-          result.error || 'Google OAuth requires Supabase Auth and Google Cloud OAuth configuration.',
+          'Google Sign-In is currently unavailable while authentication setup completes. You can continue shopping as a guest.',
         );
       } else {
         setError(result.error || 'Could not start Google Sign-In.');
@@ -96,8 +113,10 @@ export function LoginPage() {
   };
 
   const signupHref =
-    returnTo && returnTo !== '/account'
-      ? `/signup?redirect=${encodeURIComponent(returnTo)}`
+    safeRequestedRedirect &&
+    safeRequestedRedirect !== '/' &&
+    !isAdminPath(safeRequestedRedirect)
+      ? `/signup?redirect=${encodeURIComponent(safeRequestedRedirect)}`
       : '/signup';
 
   return (
@@ -112,24 +131,17 @@ export function LoginPage() {
               Sign in to your account
             </h1>
             <p className="text-sm text-[#2E352D] mt-1.5">
-              Access saved addresses, order history, and bulk quotations.
+              Sign in to continue shopping, manage saved addresses, and track your orders.
             </p>
           </div>
 
           {!isConfigured && (
             <div className="mb-5 p-3.5 rounded-lg bg-[#FBF5E8] border border-[#E5D2A8] text-xs text-[#594318] leading-relaxed">
               <strong className="font-semibold block mb-0.5">
-                Auth Backend Configuration Pending
+                Account Sign-In Temporarily Unavailable
               </strong>
-              Live email &amp; Google sign-in activates automatically once{' '}
-              <code className="font-mono text-[11px] bg-white px-1 py-0.5 rounded">
-                NEXT_PUBLIC_SUPABASE_URL
-              </code>{' '}
-              and{' '}
-              <code className="font-mono text-[11px] bg-white px-1 py-0.5 rounded">
-                NEXT_PUBLIC_SUPABASE_ANON_KEY
-              </code>{' '}
-              are configured. Guest checkout works without an account.
+              Account sign-in is currently being set up for this storefront. You can continue
+              browsing and placing orders anytime using Guest Checkout.
             </div>
           )}
 

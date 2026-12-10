@@ -81,18 +81,15 @@ export function AdminBannersTab({ adminToken }: AdminBannersTabProps) {
         folder: 'banners',
         slug: form.title || 'promo-banner',
       });
-      if (r2Res?.url) {
+      if (r2Res.ok) {
         setForm((prev) => ({ ...prev, imageSrc: r2Res.url }));
         showToast('Banner image uploaded to Cloudflare R2.');
       } else {
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (typeof reader.result === 'string') {
-            setForm((prev) => ({ ...prev, imageSrc: reader.result as string }));
-            showToast('Banner preview image attached locally.');
-          }
-        };
-        reader.readAsDataURL(file);
+        showToast(
+          r2Res.code === 'R2_NOT_BOUND' || r2Res.status === 503
+            ? 'Cloud image upload is unavailable in this environment (R2 not configured). Please paste a valid image URL instead.'
+            : r2Res.error,
+        );
       }
     } finally {
       setUploading(false);
