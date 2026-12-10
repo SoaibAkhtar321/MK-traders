@@ -593,10 +593,17 @@ export async function readSupabaseErrorMessage(
 // =============================================================================
 
 export async function isAdminSessionRevoked(env: Env, jti: string): Promise<boolean> {
-  if (!jti) return false;
+  return (await checkAdminSessionRevocation(env, jti)) !== 'active';
+}
+
+export async function checkAdminSessionRevocation(
+  env: Env,
+  jti: string,
+): Promise<'active' | 'revoked' | 'unavailable'> {
+  if (!jti) return 'active';
   const now = Date.now();
   const memExp = runtimeState.revokedAdminJtis.get(jti);
-  if (memExp && memExp > now) return true;
+  if (memExp && memExp > now) return 'revoked';
 
   if (isSupabaseConfigured(env)) {
     const res = await supabaseAdminFetch(
@@ -606,12 +613,15 @@ export async function isAdminSessionRevoked(env: Env, jti: string): Promise<bool
     );
     if (res && res.ok) {
       const rows = (await res.json()) as { jti?: string }[];
-      return rows.length > 0;
+      return rows.length > 0 ? 'revoked' : 'active';
     }
-    if (isProductionEnv(env)) return true;
+    if (isProductionEnv(env)) {
+      console.error(`[auth] admin session revocation lookup failed (status ${res?.status ?? 'network'})`);
+      return 'unavailable';
+    }
   }
 
-  return false;
+  return 'active';
 }
 
 export async function revokeAdminSession(

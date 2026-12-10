@@ -517,6 +517,8 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
           setUnauthorizedCustomerEmail(supabaseProfile?.email || 'Signed-in Customer Account');
         } else if (res.status === 401) {
           setSessionExpiredReason(res.error);
+        } else {
+          setAuthError(res.error);
         }
       })
       .finally(() => {
@@ -1712,12 +1714,20 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                     : 'Please sign in through the MK Traders account sign-in page to continue to the Admin Panel.'}
                 </p>
                 {!authStatusLoading && !supabaseAuthLoading && !verifyingSupabaseAdmin && (
-                  <Link
-                    href={`/login?redirect=${encodeURIComponent(requestedAdminPath)}`}
-                    className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold inline-flex items-center justify-center transition-colors"
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      // The login page bounces signed-in users straight back here,
+                      // so end the stale session first.
+                      if (isSupabaseSignedIn) await signOutSupabase();
+                      setSessionExpiredReason(null);
+                      setAuthError(null);
+                      router.replace(`/login?redirect=${encodeURIComponent(requestedAdminPath)}`);
+                    }}
+                    className="w-full h-11 rounded-lg bg-[#173F32] hover:bg-[#102B24] text-white text-sm font-bold inline-flex items-center justify-center transition-colors cursor-pointer"
                   >
                     Continue to Sign In
-                  </Link>
+                  </button>
                 )}
               </div>
             )}

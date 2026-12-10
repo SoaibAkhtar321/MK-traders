@@ -10,7 +10,7 @@ import {
   getClientIp,
 } from '../lib/rateLimit';
 import {
-  isAdminSessionRevoked,
+  checkAdminSessionRevocation,
   isSupabaseConfigured,
   recordAuditLog,
   recordCustomerConsent,
@@ -90,6 +90,14 @@ export interface AdminActor {
   aal: string | null;
   expiresAt: number | null;
   tokenKey: string;
+}
+
+function sessionCheckUnavailable(): Response {
+  return jsonError(
+    'Could not verify your admin session because of a server database error. Please try again shortly.',
+    503,
+    'SESSION_CHECK_UNAVAILABLE',
+  );
 }
 
 export function hasRolePermission(role: CustomerRole, permission: AdminPermission): boolean {
@@ -260,7 +268,11 @@ export async function requireAdmin(
   }
 
   // Check persisted session revocation table
-  if (await isAdminSessionRevoked(env, supaUser.tokenKey)) {
+  const revocation = await checkAdminSessionRevocation(env, supaUser.tokenKey);
+  if (revocation === 'unavailable') {
+    return { authorized: false, response: sessionCheckUnavailable() };
+  }
+  if (revocation === 'revoked') {
     return {
       authorized: false,
       response: jsonError(
@@ -673,7 +685,9 @@ export async function handleAuthRoutes(
     }
 
     const isAdmin = user.role === 'admin' || user.role === 'super_admin';
-    if (isAdmin && (await isAdminSessionRevoked(env, user.tokenKey))) {
+    const revocation = isAdmin ? await checkAdminSessionRevocation(env, user.tokenKey) : 'active';
+    if (revocation === 'unavailable') return sessionCheckUnavailable();
+    if (revocation === 'revoked') {
       return jsonError('This session has been signed out. Please sign in again.', 401, 'SESSION_REVOKED');
     }
 
