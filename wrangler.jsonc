@@ -27,13 +27,7 @@
     }
   ],
   // Isolated development R2 bucket binding (never points at production media bucket)
-  "r2_buckets": [
-    {
-      "binding": "MEDIA_BUCKET",
-      "bucket_name": "mk-traders-media-dev",
-      "preview_bucket_name": "mk-traders-media-preview"
-    }
-  ],
+ 
   "vars": {
     "APP_ENV": "development",
     "PAYMENT_MODE": "test",
