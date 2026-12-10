@@ -78,7 +78,7 @@
       // Disable public *.workers.dev route in production; requires either a Custom Domain
       // bound in Cloudflare Dashboard (Workers & Pages -> mk-traders -> Settings -> Domains & Routes)
       // or an active Cloudflare DNS Zone `routes` array before production traffic is served.
-      "workers_dev": false,
+      "workers_dev": true,
       "observability": {
         "enabled": true
       },
