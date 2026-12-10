@@ -18,7 +18,7 @@ const INITIAL_COUNT = 12;
  * and a balanced 2/3/4-column vertical product grid with Load More.
  */
 export function HomepageFilterableCatalog() {
-  const { products, managedCategories } = useStore();
+  const { products, managedCategories, openQuoteModal } = useStore();
   const [selectedCategories, setSelectedCategories] = useState<CategorySlug[]>([]);
   const [priceRange, setPriceRange] = useState<PriceRange>('all');
   const [availability, setAvailability] = useState<AvailabilityFilter>('all');
@@ -67,9 +67,9 @@ export function HomepageFilterableCatalog() {
 
     const sorted = [...matched];
     if (sortBy === 'price_asc') {
-      sorted.sort((a, b) => a.variants[0].priceINR - b.variants[0].priceINR);
+      sorted.sort((a, b) => (a.variants[0]?.priceINR ?? 0) - (b.variants[0]?.priceINR ?? 0));
     } else if (sortBy === 'price_desc') {
-      sorted.sort((a, b) => b.variants[0].priceINR - a.variants[0].priceINR);
+      sorted.sort((a, b) => (b.variants[0]?.priceINR ?? 0) - (a.variants[0]?.priceINR ?? 0));
     } else if (sortBy === 'name_asc') {
       sorted.sort((a, b) => a.name.localeCompare(b.name));
     } else {
@@ -288,7 +288,22 @@ export function HomepageFilterableCatalog() {
 
           {/* Right Marketplace Product Grid */}
           <div className="flex-1 min-w-0">
-            {filteredProducts.length === 0 ? (
+            {products.length === 0 ? (
+              <div className="bg-white rounded-lg border border-[#E2DACB] p-10 text-center space-y-3">
+                <p className="text-base font-bold text-[#141914]">Products coming soon</p>
+                <p className="text-xs text-[#2E352D]">
+                  Our catalogue is being updated. Request a bulk quote and our trade desk will
+                  share current availability.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openQuoteModal({ defaultType: 'wholesale' })}
+                  className="px-5 py-2.5 rounded-md bg-[#173F32] text-white text-xs font-semibold cursor-pointer"
+                >
+                  Request Bulk Quote
+                </button>
+              </div>
+            ) : filteredProducts.length === 0 ? (
               <div className="bg-white rounded-lg border border-[#E2DACB] p-10 text-center space-y-3">
                 <p className="text-base font-bold text-[#141914]">
                   No products match your selected filters

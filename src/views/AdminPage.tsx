@@ -2742,6 +2742,18 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
                         />
                         <span>Featured Bestseller</span>
                       </label>
+
+                      <label className="inline-flex items-center gap-2 text-xs font-bold text-[#141914] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.isNewArrival === true}
+                          onChange={(e) =>
+                            setDraft((prev) => ({ ...prev, isNewArrival: e.target.checked }))
+                          }
+                          className="accent-[#173F32] w-4 h-4"
+                        />
+                        <span>New Arrival</span>
+                      </label>
                     </div>
 
                     {/* Category-Specific Structured Attributes */}
