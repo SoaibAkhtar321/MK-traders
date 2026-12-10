@@ -92,12 +92,13 @@
           "service": "mk-traders"
         }
       ],
-      "r2_buckets": [
-        {
-          "binding": "MEDIA_BUCKET",
-          "bucket_name": "mk-traders-media"
-        }
-      ],
+      // R2 not activated yet (account verification pending). Re-enable when the bucket exists.
+      // "r2_buckets": [
+      //   {
+      //     "binding": "MEDIA_BUCKET",
+      //     "bucket_name": "mk-traders-media"
+      //   }
+      // ],
       "vars": {
         "APP_ENV": "production",
         // Keep production online payments disabled by default so real charges cannot be

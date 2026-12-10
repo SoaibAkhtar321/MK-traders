@@ -1,3 +1,4 @@
+import { resolveAppEnvValue, resolveBridgeAppEnv } from '../../worker/lib/appEnv';
 import type { Env, WorkerAssetsFetcher, WorkerR2Bucket } from '../../worker/types';
 
 export type CloudflareEnvRecord = Record<string, unknown> & {
@@ -31,7 +32,11 @@ export function buildWorkerEnv(
   return {
     MEDIA_BUCKET: cfEnv?.MEDIA_BUCKET,
     ASSETS: cfEnv?.ASSETS,
-    APP_ENV: readStringBinding(cfEnv, fromProcess, 'APP_ENV') || 'development',
+    APP_ENV: resolveBridgeAppEnv(readStringBinding(cfEnv, fromProcess, 'APP_ENV'), {
+      isCloudflareRuntime: Boolean(cfEnv && (cfEnv.ASSETS || cfEnv.MEDIA_BUCKET)),
+      nodeEnv: fromProcess.NODE_ENV,
+      nextPhase: fromProcess.NEXT_PHASE,
+    }).env,
     APP_URL: readStringBinding(cfEnv, fromProcess, 'APP_URL', 'NEXT_PUBLIC_SITE_URL'),
     R2_PUBLIC_BASE_URL: readStringBinding(
       cfEnv,
@@ -123,7 +128,10 @@ const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
  * Deployed Workers (Cloudflare) always receive a real request URL, so this is a no-op there.
  */
 export function normalizeLocalBindRequest(request: Request, appEnv?: string): Request {
-  if ((appEnv || 'development').trim().toLowerCase() === 'production') return request;
+  // Only an explicit, recognised development value enables the local bind-address rewrite.
+  // Unset is accepted (the wildcard-bind URL below cannot occur on Cloudflare); any other value must
+  // be an explicit, recognised development value.
+  if (appEnv && appEnv.trim() && resolveAppEnvValue(appEnv).env !== 'development') return request;
 
   let url: URL;
   try {

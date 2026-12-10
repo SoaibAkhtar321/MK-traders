@@ -126,6 +126,49 @@ const PAID_OR_REFUNDED_ORDER_STATUSES = new Set<string>([
   'refunded',
 ]);
 
+const WEBHOOK_MAX_BODY_BYTES = 1024 * 1024;
+
+/**
+ * Reads a request body while enforcing a hard byte cap during streaming. Rejects early on an
+ * oversized or malformed declared Content-Length and aborts the stream once the cap is exceeded.
+ */
+export async function readBodyWithLimit(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false }> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    if (!/^\d+$/.test(declared.trim())) return { ok: false };
+    if (Number(declared) > maxBytes) return { ok: false };
+  }
+  if (!request.body) return { ok: true, bytes: new Uint8Array(0) };
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false };
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    bytes.set(c, offset);
+    offset += c.byteLength;
+  }
+  return { ok: true, bytes };
+}
+
 export function isCodEnabled(env: Env): boolean {
   const envFlag = (env.ENABLE_COD ?? '').trim().toLowerCase();
   if (envFlag === 'false' || envFlag === '0' || envFlag === 'no') {
@@ -9696,11 +9739,34 @@ export async function handlePaymentRoutes(
     if (prodGuard) return prodGuard;
 
     const provider = pathname.slice('/api/payments/webhook/'.length).trim().toLowerCase();
-    const rawBuffer = await request.arrayBuffer();
-    if (rawBuffer.byteLength > 1024 * 1024) {
+
+    // Abuse control BEFORE any body buffering or parsing. Fails closed in production/staging.
+    const webhookRateLimited = await enforceRateLimit(request, env, {
+      scope: `webhook_${provider.replace(/[^a-z0-9_]/g, '').slice(0, 24) || 'unknown'}`,
+      limit: 120,
+      windowSeconds: 60,
+    });
+    if (webhookRateLimited) return webhookRateLimited;
+
+    const bodyRead = await readBodyWithLimit(request, WEBHOOK_MAX_BODY_BYTES);
+    if (!bodyRead.ok) {
       return jsonError('Webhook payload exceeds size limit.', 413, 'PAYLOAD_TOO_LARGE');
     }
+    const rawBuffer = bodyRead.bytes;
     const rawText = new TextDecoder().decode(rawBuffer);
+
+    // Razorpay: verify HMAC over the exact raw bytes BEFORE parsing JSON.
+    if (provider === 'razorpay') {
+      const secret = env.RAZORPAY_WEBHOOK_SECRET?.trim();
+      const signature = request.headers.get('x-razorpay-signature') || '';
+      if (!secret || !signature) {
+        return jsonError('Razorpay webhook secret or signature missing.', 401, 'WEBHOOK_UNAUTHORIZED');
+      }
+      const expected = await hmacSha256Hex(secret, rawBuffer.buffer as ArrayBuffer);
+      if (!timingSafeEqualString(expected, signature)) {
+        return jsonError('Invalid Razorpay webhook signature.', 401, 'INVALID_WEBHOOK_SIGNATURE');
+      }
+    }
 
     let payload: Record<string, unknown> = {};
     try {
@@ -9713,16 +9779,7 @@ export async function handlePaymentRoutes(
     // RAZORPAY WEBHOOK
     // -------------------------------------------------------------------------
     if (provider === 'razorpay') {
-      const secret = env.RAZORPAY_WEBHOOK_SECRET?.trim();
-      const signature = request.headers.get('x-razorpay-signature') || '';
-      if (!secret || !signature) {
-        return jsonError('Razorpay webhook secret or signature missing.', 401, 'WEBHOOK_UNAUTHORIZED');
-      }
-      const expected = await hmacSha256Hex(secret, rawBuffer);
-      if (!timingSafeEqualString(expected, signature)) {
-        return jsonError('Invalid Razorpay webhook signature.', 401, 'INVALID_WEBHOOK_SIGNATURE');
-      }
-
+      // Signature already verified above, before JSON parsing.
       const eventType = typeof payload.event === 'string' ? payload.event.trim() : '';
       if (!eventType || typeof payload.payload !== 'object' || !payload.payload) {
         return jsonError('Malformed Razorpay webhook event payload.', 400, 'INVALID_WEBHOOK_PAYLOAD');

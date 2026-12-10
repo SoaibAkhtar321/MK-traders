@@ -1,5 +1,5 @@
 import { randomHex } from '../lib/crypto';
-import { assertProductionPersistence } from '../lib/env';
+import { assertProductionPersistence, isStrictRuntimeEnv } from '../lib/env';
 import {
   jsonError,
   jsonResponse,
@@ -8,7 +8,12 @@ import {
   sanitizeSlug,
 } from '../lib/http';
 import { enforceRateLimit } from '../lib/rateLimit';
-import { recordAuditLog, runtimeState, supabaseAdminFetch } from '../lib/state';
+import {
+  isSupabaseConfigured,
+  recordAuditLog,
+  runtimeState,
+  supabaseAdminFetch,
+} from '../lib/state';
 import type { Env } from '../types';
 import { requireAdmin } from './auth';
 
@@ -132,66 +137,131 @@ export function extractR2ObjectKeyFromUrl(src: string, env: Env): string | null 
   return null;
 }
 
+export type R2CleanupFailureCode =
+  | 'R2_NOT_BOUND'
+  | 'REFERENCE_LOOKUP_FAILED'
+  | 'R2_DELETE_FAILED'
+  | 'METADATA_DELETE_FAILED';
+
+export interface R2CleanupResult {
+  deleted: string[];
+  retained: string[];
+  failed: Array<{ key: string; code: R2CleanupFailureCode }>;
+}
+
+export type R2ReferenceCheck =
+  | { ok: true; referenced: boolean }
+  | { ok: false; code: 'REFERENCE_LOOKUP_FAILED' };
+
+/**
+ * Fail-closed reference check. Anything other than a clean, parsed "no references" answer is
+ * reported as a lookup failure so callers never delete on uncertainty.
+ */
+export async function checkR2ObjectReferenced(
+  env: Env,
+  objectKey: string,
+  excludeProductId?: string,
+): Promise<R2ReferenceCheck> {
+  for (const [pid, imgs] of runtimeState.productImages.entries()) {
+    if (excludeProductId && pid === excludeProductId) continue;
+    if (
+      imgs.some(
+        (img) =>
+          img.objectKey === objectKey ||
+          extractR2ObjectKeyFromUrl(String(img.src || ''), env) === objectKey,
+      )
+    ) {
+      return { ok: true, referenced: true };
+    }
+  }
+
+  if (!isSupabaseConfigured(env)) {
+    // Deployed (staging/production) runtimes must have a database to prove the key is unused.
+    if (isStrictRuntimeEnv(env)) return { ok: false, code: 'REFERENCE_LOOKUP_FAILED' };
+    return { ok: true, referenced: false };
+  }
+
+  const exclude = excludeProductId
+    ? `&product_id=neq.${encodeURIComponent(excludeProductId)}`
+    : '';
+  const res = await supabaseAdminFetch(
+    env,
+    `product_images?object_key=eq.${encodeURIComponent(objectKey)}${exclude}&select=id&limit=1`,
+    { method: 'GET' },
+  );
+  if (!res || !res.ok) return { ok: false, code: 'REFERENCE_LOOKUP_FAILED' };
+
+  let rows: unknown;
+  try {
+    rows = await res.json();
+  } catch {
+    return { ok: false, code: 'REFERENCE_LOOKUP_FAILED' };
+  }
+  if (!Array.isArray(rows)) return { ok: false, code: 'REFERENCE_LOOKUP_FAILED' };
+  return { ok: true, referenced: rows.length > 0 };
+}
+
+/**
+ * R2 and Supabase are not atomic. Order: (1) R2 delete (idempotent: deleting a missing key
+ * succeeds), (2) metadata delete (checked). If (2) fails the metadata row remains and a retry
+ * re-runs both steps safely. Audit is written only after both succeed.
+ */
+async function removeR2ObjectAndMetadata(
+  env: Env,
+  objectKey: string,
+): Promise<{ ok: true } | { ok: false; code: R2CleanupFailureCode }> {
+  if (!env.MEDIA_BUCKET) return { ok: false, code: 'R2_NOT_BOUND' };
+
+  try {
+    await env.MEDIA_BUCKET.delete(objectKey);
+  } catch {
+    return { ok: false, code: 'R2_DELETE_FAILED' };
+  }
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(
+      env,
+      `product_media?object_key=eq.${encodeURIComponent(objectKey)}`,
+      { method: 'DELETE' },
+    );
+    if (!res || !res.ok) return { ok: false, code: 'METADATA_DELETE_FAILED' };
+  } else if (isStrictRuntimeEnv(env)) {
+    return { ok: false, code: 'METADATA_DELETE_FAILED' };
+  }
+
+  runtimeState.mediaMetadata = runtimeState.mediaMetadata.filter(
+    (m) => m.object_key !== objectKey,
+  );
+  return { ok: true };
+}
+
 export async function deleteR2ObjectsIfOrphaned(
   env: Env,
   objectKeys: string[],
   excludeProductId: string,
   actor: { id?: string | null; role: 'admin' | 'super_admin' | 'system' },
-): Promise<string[]> {
+): Promise<R2CleanupResult> {
+  const result: R2CleanupResult = { deleted: [], retained: [], failed: [] };
   const uniqueKeys = Array.from(
     new Set(objectKeys.map((k) => k.trim()).filter((k) => isApprovedPublicKey(k))),
   );
-  if (uniqueKeys.length === 0) return [];
-
-  const deletedKeys: string[] = [];
 
   for (const objectKey of uniqueKeys) {
-    // Verify no other product still references this R2 key in runtimeState
-    let stillReferenced = false;
-    for (const [pid, imgs] of runtimeState.productImages.entries()) {
-      if (pid === excludeProductId) continue;
-      if (
-        imgs.some(
-          (img) =>
-            img.objectKey === objectKey ||
-            extractR2ObjectKeyFromUrl(String(img.src || ''), env) === objectKey,
-        )
-      ) {
-        stillReferenced = true;
-        break;
-      }
+    const ref = await checkR2ObjectReferenced(env, objectKey, excludeProductId);
+    if (!ref.ok) {
+      result.failed.push({ key: objectKey, code: ref.code });
+      continue;
+    }
+    if (ref.referenced) {
+      result.retained.push(objectKey);
+      continue;
     }
 
-    // Verify no other product still references this R2 key in Supabase product_images
-    if (!stillReferenced) {
-      const checkRes = await supabaseAdminFetch(
-        env,
-        `product_images?object_key=eq.${encodeURIComponent(objectKey)}&product_id=neq.${encodeURIComponent(excludeProductId)}&select=id&limit=1`,
-        { method: 'GET' },
-      );
-      if (checkRes && checkRes.ok) {
-        const rows = (await checkRes.json()) as unknown[];
-        if (Array.isArray(rows) && rows.length > 0) {
-          stillReferenced = true;
-        }
-      }
+    const removed = await removeR2ObjectAndMetadata(env, objectKey);
+    if (!removed.ok) {
+      result.failed.push({ key: objectKey, code: removed.code });
+      continue;
     }
-
-    if (stillReferenced) continue;
-
-    if (env.MEDIA_BUCKET) {
-      await env.MEDIA_BUCKET.delete(objectKey);
-    }
-
-    runtimeState.mediaMetadata = runtimeState.mediaMetadata.filter(
-      (m) => m.object_key !== objectKey,
-    );
-
-    await supabaseAdminFetch(
-      env,
-      `product_media?object_key=eq.${encodeURIComponent(objectKey)}`,
-      { method: 'DELETE' },
-    );
 
     await recordAuditLog(env, {
       actorUserId: actor.id,
@@ -201,11 +271,10 @@ export async function deleteR2ObjectsIfOrphaned(
       entityId: objectKey,
       changes: { deleted: true, reason: 'orphaned_product_image', productId: excludeProductId },
     });
-
-    deletedKeys.push(objectKey);
+    result.deleted.push(objectKey);
   }
 
-  return deletedKeys;
+  return result;
 }
 
 function buildPublicMediaUrl(objectKey: string, env: Env): string {
@@ -467,16 +536,23 @@ export async function handleR2Routes(
       return jsonError('Cannot delete outside approved media folders.', 403, 'FORBIDDEN_MEDIA_PATH');
     }
 
-    await env.MEDIA_BUCKET.delete(objectKey);
-    runtimeState.mediaMetadata = runtimeState.mediaMetadata.filter(
-      (m) => m.object_key !== objectKey,
-    );
+    const ref = await checkR2ObjectReferenced(env, objectKey);
+    if (!ref.ok) {
+      return jsonError(
+        'Could not verify that the media object is unused. Nothing was deleted.',
+        503,
+        'MEDIA_REFERENCE_CHECK_FAILED',
+      );
+    }
+    if (ref.referenced) {
+      return jsonError('Media object is still referenced by a product.', 409, 'MEDIA_IN_USE');
+    }
 
-    await supabaseAdminFetch(
-      env,
-      `product_media?object_key=eq.${encodeURIComponent(objectKey)}`,
-      { method: 'DELETE' },
-    );
+    const removed = await removeR2ObjectAndMetadata(env, objectKey);
+    if (!removed.ok) {
+      const status = removed.code === 'R2_NOT_BOUND' ? 503 : 502;
+      return jsonError('Media deletion did not complete. It is safe to retry.', status, removed.code);
+    }
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,

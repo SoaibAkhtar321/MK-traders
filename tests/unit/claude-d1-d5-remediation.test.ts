@@ -511,6 +511,12 @@ describe('D2 — Zero-amount refund webhook handling (Worker + RPC contract)', (
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url =
         typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('/rest/v1/rpc/check_rate_limit')) {
+        return new Response(
+          JSON.stringify([{ allowed: true, current_count: 1, retry_after_seconds: 0, locked: false }]),
+          { status: 200 },
+        );
+      }
       if (url.includes('/rest/v1/rpc/begin_webhook_processing')) {
         return new Response(JSON.stringify([{ outcome: 'claimed', attempt_count: 1 }]), {
           status: 200,

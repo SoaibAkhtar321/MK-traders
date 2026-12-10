@@ -1,3 +1,4 @@
+import { resolveAppEnvValue } from './appEnv';
 import { jsonError } from './http';
 import type {
   Env,
@@ -97,10 +98,15 @@ export function isFlagEnabled(value: string | undefined): boolean {
 }
 
 export function resolveAppEnv(env: Env): 'production' | 'staging' | 'development' {
-  const raw = (env.APP_ENV || '').trim().toLowerCase();
-  if (raw === 'production' || raw === 'prod') return 'production';
-  if (raw === 'staging' || raw === 'preview') return 'staging';
-  return 'development';
+  // Fail closed: missing/unrecognised APP_ENV resolves to production, never development.
+  return resolveAppEnvValue(env.APP_ENV).env;
+}
+
+/** Non-null when APP_ENV is missing or unrecognised (the Worker then runs with production rules). */
+export function getAppEnvConfigError(env: Env): string | null {
+  return resolveAppEnvValue(env.APP_ENV).valid
+    ? null
+    : 'APP_ENV is missing or not one of development, staging, preview, production.';
 }
 
 export function isProductionEnv(env: Env): boolean {
@@ -118,7 +124,8 @@ export function isAdminMfaEnforced(env: Env): boolean {
   const explicit = (env.REQUIRE_ADMIN_MFA || '').trim().toLowerCase();
   if (explicit === 'true' || explicit === '1') return true;
   if (explicit === 'false' || explicit === '0') return false;
-  return false;
+  // Staging enforces MFA unless explicitly (and visibly) opted out; development stays relaxed.
+  return resolveAppEnv(env) === 'staging';
 }
 
 /**
@@ -628,6 +635,13 @@ export function validateWorkerEnv(env: Env): EnvValidationReport {
  * In production, refuses to fall back to in-memory isolate state for mutations or security checks.
  */
 export function assertProductionPersistence(env: Env): Response | null {
+  if (getAppEnvConfigError(env)) {
+    return jsonError(
+      'Service temporarily unavailable: environment configuration is invalid.',
+      503,
+      'APP_ENV_INVALID',
+    );
+  }
   if (!isProductionEnv(env)) return null;
   const report = validateWorkerEnv(env);
   if (!report.configured.supabase) {

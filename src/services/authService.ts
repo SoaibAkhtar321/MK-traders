@@ -798,31 +798,29 @@ export const authService = {
   async updateUserProfile(
     userId: string,
     patch: { fullName: string; phone: string; companyName?: string; gstin?: string },
-    accessToken?: string | null,
+    accessToken: string | null | undefined,
   ): Promise<AuthActionResult> {
     if (!supabase) {
       return { ok: false, integrationPending: true, error: PENDING_MSG };
     }
 
-    if (accessToken) {
-      const apiResult = await customerApi.updateProfile(accessToken, patch);
-      if (!apiResult.ok) {
-        return {
-          ok: false,
-          error: apiResult.error,
-          integrationPending: apiResult.integrationPending,
-        };
-      }
-    } else {
-      const { error } = await supabase.from('profiles').upsert({
-        id: userId,
-        full_name: patch.fullName.trim(),
-        phone: patch.phone.trim() || null,
-        company_name: patch.companyName?.trim() || null,
-        gstin: patch.gstin?.trim() || null,
-        updated_at: new Date().toISOString(),
-      });
-      if (error) return { ok: false, error: error.message };
+    // The verified Worker API is the only supported write path. No direct client-side upsert.
+    if (!accessToken) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'SESSION_REQUIRED',
+        error: 'Your session has expired. Please sign in again to update your profile.',
+      };
+    }
+
+    const apiResult = await customerApi.updateProfile(accessToken, patch);
+    if (!apiResult.ok) {
+      return {
+        ok: false,
+        error: apiResult.error,
+        integrationPending: apiResult.integrationPending,
+      };
     }
 
     // Keep auth metadata in sync cleanly (never touches app_metadata or role)

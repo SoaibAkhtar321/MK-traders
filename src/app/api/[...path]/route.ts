@@ -1,6 +1,7 @@
 import { revalidatePath, revalidateTag } from 'next/cache';
 import { getCloudflareContext } from '@opennextjs/cloudflare';
 import workerHandler from '../../../../worker/index';
+import { resolveAppEnvValue } from '../../../../worker/lib/appEnv';
 import {
   buildWorkerEnv,
   normalizeLocalBindRequest,
@@ -138,8 +139,7 @@ async function proxyToApiWorker(request: Request): Promise<Response> {
     let parsedApiOrigin: URL | null = null;
     try {
       const candidate = new URL(configuredApiUrl);
-      const appEnv = (readStringBinding(cfEnv, mergedProcessEnv, 'APP_ENV') || process.env.NODE_ENV || '').toLowerCase();
-      const isProd = appEnv === 'production';
+      const isProd = resolveAppEnvValue(readStringBinding(cfEnv, mergedProcessEnv, 'APP_ENV')).env !== 'development';
       const allowedProtocol = candidate.protocol === 'https:' || (!isProd && candidate.protocol === 'http:');
       if (allowedProtocol && !candidate.username && !candidate.password) {
         parsedApiOrigin = candidate;

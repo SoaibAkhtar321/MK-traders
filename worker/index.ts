@@ -83,9 +83,9 @@ const workerHandler = {
         try {
           if (pathname === '/api/health' && request.method === 'GET') {
             const envReport = validateWorkerEnv(env);
-            let showDiagnostics = !envReport.isProduction;
+            let showDiagnostics = envReport.environment === 'development';
 
-            if (envReport.isProduction) {
+            if (!showDiagnostics) {
               const authHeader = request.headers.get('authorization') || '';
               if (authHeader.startsWith('Bearer ')) {
                 const adminGuard = await requireAdmin(request, env, 'dashboard:read');
@@ -127,7 +127,7 @@ const workerHandler = {
 
             const healthResponse = jsonResponse(
               payload,
-              envReport.isProduction && !envReport.ready ? 503 : 200,
+              envReport.environment !== 'development' && !envReport.ready ? 503 : 200,
             );
             return applyStrictCorsHeaders(request, env, healthResponse, false);
           }
