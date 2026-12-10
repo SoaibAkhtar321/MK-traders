@@ -395,7 +395,7 @@ describe('MK Traders Branding, About Us, Legal Pages & Customer Consent', () => 
   describe('4. Branding, Uploaded Assets, Legal Pages & Navigation Verification', () => {
     it('renders all 3 uploaded business assets and official BrandLogo on AboutPage without stock substitutions', () => {
       const aboutSrc = readFileSync(join(ROOT, 'src/views/AboutPage.tsx'), 'utf8');
-      expect(aboutSrc).toContain('/assets/images/storefront_proprietor_logo_1796863099563.jpg');
+      expect(aboutSrc).toContain('/assets/images/storefront_dual_proprietor_banner_1796926801319.jpg');
       expect(aboutSrc).toContain('/assets/images/brassware_shop_solo_1796863093649.jpg');
       expect(aboutSrc).toContain('/assets/aistudio/file_000000005a70821186d75ce9120b30ab_c1dff3cc.png');
       expect(aboutSrc).toContain('BrandLogo');

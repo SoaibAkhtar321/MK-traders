@@ -22,7 +22,7 @@ import { useStore } from '../context/StoreContext';
 import { CATEGORIES } from '../data/categories';
 
 const STOREFRONT_HERO_IMAGE =
-  '/assets/images/storefront_proprietor_logo_1796863099563.jpg';
+  '/assets/images/storefront_dual_proprietor_banner_1796926801319.jpg';
 const SHOP_INTERIOR_AUTHENTIC_IMAGE =
   '/assets/images/brassware_shop_solo_1796863093649.jpg';
 const SHOP_PEOPLE_TRUST_IMAGE =
