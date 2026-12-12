@@ -13,6 +13,11 @@ import {
   safeDecodeURIComponent,
   sanitizeSlug,
 } from '../lib/http';
+import {
+  SAFE_FILTER_TOKEN_RE,
+  buildPostgrestEqFilter,
+  buildPostgrestOrIlikeFilter,
+} from '../lib/postgrest';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
   inspectSupabaseError,
@@ -449,7 +454,10 @@ export async function handleAdminRoutes(
     if (isSupabaseConfigured(env)) {
       const filters: string[] = [];
       if (productId) {
-        filters.push(`product_id=eq.${encodeURIComponent(productId)}`);
+        const eqFilter = buildPostgrestEqFilter('product_id', productId, {
+          pattern: SAFE_FILTER_TOKEN_RE,
+        });
+        if (eqFilter) filters.push(eqFilter);
       }
       const query = [
         ...filters,
@@ -1166,10 +1174,11 @@ export async function handleAdminRoutes(
         filters.push(`account_type=eq.${accountType}`);
       }
       if (q) {
-        const safeQ = q.replace(/[*(),]/g, '');
-        filters.push(
-          `or=(full_name.ilike.*${encodeURIComponent(safeQ)}*,email.ilike.*${encodeURIComponent(safeQ)}*,phone.ilike.*${encodeURIComponent(safeQ)}*,company_name.ilike.*${encodeURIComponent(safeQ)}*)`,
+        const orFilter = buildPostgrestOrIlikeFilter(
+          ['full_name', 'email', 'phone', 'company_name'],
+          q,
         );
+        if (orFilter) filters.push(orFilter);
       }
 
       const query = [
@@ -1320,13 +1329,24 @@ export async function handleAdminRoutes(
 
     if (isSupabaseConfigured(env)) {
       const filters: string[] = [];
-      if (status) filters.push(`status=eq.${encodeURIComponent(status)}`);
-      if (provider) filters.push(`provider=eq.${encodeURIComponent(provider)}`);
+      if (status) {
+        const statusEq = buildPostgrestEqFilter('status', status, {
+          pattern: SAFE_FILTER_TOKEN_RE,
+        });
+        if (statusEq) filters.push(statusEq);
+      }
+      if (provider) {
+        const providerEq = buildPostgrestEqFilter('provider', provider, {
+          pattern: SAFE_FILTER_TOKEN_RE,
+        });
+        if (providerEq) filters.push(providerEq);
+      }
       if (q) {
-        const safeQ = q.replace(/[*(),]/g, '');
-        filters.push(
-          `or=(order_number.ilike.*${encodeURIComponent(safeQ)}*,gateway_order_id.ilike.*${encodeURIComponent(safeQ)}*,gateway_payment_id.ilike.*${encodeURIComponent(safeQ)}*)`,
+        const orFilter = buildPostgrestOrIlikeFilter(
+          ['order_number', 'gateway_order_id', 'gateway_payment_id'],
+          q,
         );
+        if (orFilter) filters.push(orFilter);
       }
 
       const query = [
@@ -1481,7 +1501,12 @@ export async function handleAdminRoutes(
 
     if (isSupabaseConfigured(env)) {
       const filters: string[] = [];
-      if (status) filters.push(`status=eq.${encodeURIComponent(status)}`);
+      if (status) {
+        const statusEq = buildPostgrestEqFilter('status', status, {
+          pattern: SAFE_FILTER_TOKEN_RE,
+        });
+        if (statusEq) filters.push(statusEq);
+      }
       const query = [
         ...filters,
         'select=id,order_id,order_number,provider,provider_dispute_id,gateway_payment_id,amount_subunits,currency,reason_code,status,evidence_due_at,created_at,updated_at',

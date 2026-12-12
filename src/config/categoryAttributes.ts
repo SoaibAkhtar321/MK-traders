@@ -345,33 +345,46 @@ export type CategoryAttributeValue = string | number | boolean | string[];
 
 export const CATEGORY_UNIT_OPTIONS: Record<CategorySlug, string[]> = {
   rice: [
+    'kg',
+    'gram',
+    'packet',
     '1 kg pack',
     '5 kg bag',
     '10 kg bag',
     '25 kg bag',
     '50 kg bag',
     'quintal',
+    'tonne',
     'metric tonne',
   ],
   honey: [
+    'kg',
+    'gram',
+    'litre',
     '500 g jar',
     '1 kg jar',
     '5 kg container',
     '25 kg container',
+    'drum',
     '50 kg drum',
     '100 kg bulk lot',
   ],
   'spices-masala': [
+    'kg',
+    'gram',
+    'packet',
     '500 g pouch',
     '1 kg pouch',
     '5 kg bag',
     '10 kg bag',
     '25 kg bag',
     'quintal',
+    'tonne',
   ],
   clothing: [
     'piece',
     'set',
+    'packet',
     'set of 3',
     'set of 4',
     'pack of 5',
@@ -382,6 +395,8 @@ export const CATEGORY_UNIT_OPTIONS: Record<CategorySlug, string[]> = {
   ],
   'copper-brass': [
     'piece',
+    'set',
+    'kg',
     'set of 4',
     'set of 6',
     '5-piece set',
@@ -398,6 +413,7 @@ export const CATEGORY_UNIT_OPTIONS: Record<CategorySlug, string[]> = {
     'piece',
     'pair',
     'set',
+    'packet',
     'pack of 4',
     'pack of 6',
     'box of 12',
@@ -410,18 +426,18 @@ export const CATEGORY_UNIT_OPTIONS: Record<CategorySlug, string[]> = {
 };
 
 const EXTRA_VALID_UNITS_BY_CATEGORY: Record<CategorySlug, string[]> = {
-  rice: ['25 kg sack', '50 kg sack', 'quintal (100 kg)'],
-  honey: ['25 kg pail'],
-  'spices-masala': ['25 kg sack', '50 kg sack'],
-  clothing: ['6-piece pack', 'pack'],
-  'copper-brass': ['dozen', 'set', 'carton of 24'],
-  'gate-hardware': ['box of 6', 'dozen', 'pack'],
+  rice: ['25 kg sack', '50 kg sack', 'quintal (100 kg)', 'bag', 'sack', 'pouch', 'ton'],
+  honey: ['25 kg pail', 'jar', 'bottle', 'container', 'pail', 'liter', 'litres', 'liters', 'ml', 'packet'],
+  'spices-masala': ['25 kg sack', '50 kg sack', 'pouch', 'bag', 'jar', 'box', 'ton'],
+  clothing: ['6-piece pack', 'pack', 'box', 'carton', 'pair'],
+  'copper-brass': ['dozen', 'set', 'carton of 24', 'pair', 'box', 'pack', 'gram'],
+  'gate-hardware': ['box of 6', 'dozen', 'pack', 'box', 'carton'],
 };
 
 const WEIGHT_UNIT_PATTERN =
-  /^\d+(?:\.\d+)?\s*(?:g|gm|grams?|kg|kgs|ml|l|litre|liters?|tonne|ton)\b(?:\s+(?:pack|bag|sack|pouch|jar|container|pail|drum|bulk lot))?$/i;
+  /^(?:(?:\d+(?:\.\d+)?\s*)?(?:g|gm|gms|grams?|kg|kgs|ml|l|litres?|liters?|quintal|tonnes?|tons?)(?:\s+(?:pack|packet|packets|bag|sack|pouch|jar|bottle|tin|can|container|pail|drum|bulk lot))?|(?:\d+(?:\.\d+)?\s+)?(?:packet|packets|pouch|bag|sack|jar|drum|container))$/i;
 const COUNT_UNIT_PATTERN =
-  /^(?:piece|pair|set|dozen|pack|box|carton|master carton)(?:\s+(?:of\s+)?\d+(?:\s*(?:pcs?|pieces?|sets?|pairs?))?|\s*\(\d+\s*(?:pcs?|pieces?|sets?|pairs?)\))?$/i;
+  /^(?:piece|pieces|pair|pairs|set|sets|dozen|pack|packs|packet|packets|box|boxes|carton|cartons|bundle|roll|unit|master carton)(?:\s+(?:of\s+)?\d+(?:\s*(?:pcs?|pieces?|sets?|pairs?))?|\s*\(\d+\s*(?:pcs?|pieces?|sets?|pairs?)\))?$/i;
 
 export function getUnitOptionsForCategory(category: CategorySlug | string): string[] {
   return CATEGORY_UNIT_OPTIONS[category as CategorySlug] || CATEGORY_UNIT_OPTIONS.rice;
@@ -432,14 +448,14 @@ export function isValidSellingUnitForCategory(
   rawUnit: unknown,
 ): { ok: true; value: string } | { ok: false; error: string } {
   if (typeof rawUnit !== 'string') {
-    return { ok: false, error: 'Each variant requires a valid sellingUnit.' };
+    return { ok: false, error: 'Please select or enter a valid unit for this product.' };
   }
   const unit = rawUnit.trim();
   if (!unit || unit.length > 60) {
-    return { ok: false, error: 'Variant sellingUnit must be between 1 and 60 characters.' };
+    return { ok: false, error: 'Product unit must be between 1 and 60 characters.' };
   }
   if (/[\r\n\t<>]/.test(unit)) {
-    return { ok: false, error: 'Variant sellingUnit contains invalid characters.' };
+    return { ok: false, error: 'Product unit contains invalid characters.' };
   }
 
   const cat = category as CategorySlug;
@@ -460,7 +476,7 @@ export function isValidSellingUnitForCategory(
     }
     return {
       ok: false,
-      error: `Invalid sellingUnit "${unit}" for ${CATEGORY_ATTRIBUTE_SCHEMAS[cat]?.title || cat}. Allowed units include: ${getUnitOptionsForCategory(cat).join(', ')}.`,
+      error: `Invalid unit "${unit}" for ${CATEGORY_ATTRIBUTE_SCHEMAS[cat]?.title || cat}. Please choose a weight or pack unit such as ${getUnitOptionsForCategory(cat).slice(0, 6).join(', ')}.`,
     };
   }
 
@@ -470,7 +486,7 @@ export function isValidSellingUnitForCategory(
     }
     return {
       ok: false,
-      error: `Invalid sellingUnit "${unit}" for ${CATEGORY_ATTRIBUTE_SCHEMAS[cat]?.title || cat}. Allowed units include: ${getUnitOptionsForCategory(cat).join(', ')}.`,
+      error: `Invalid unit "${unit}" for ${CATEGORY_ATTRIBUTE_SCHEMAS[cat]?.title || cat}. Please choose a unit such as ${getUnitOptionsForCategory(cat).slice(0, 6).join(', ')}.`,
     };
   }
 

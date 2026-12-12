@@ -35,6 +35,12 @@ import {
   type OrderBaseline,
 } from '../lib/orderConcurrency';
 import { refundPayPalCapture } from '../lib/paymentProviders';
+import {
+  SAFE_FILTER_TOKEN_RE,
+  buildPostgrestEqFilter,
+  buildPostgrestInFilter,
+  buildPostgrestOrIlikeFilter,
+} from '../lib/postgrest';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
   inspectSupabaseError,
@@ -184,10 +190,16 @@ export async function loadAuthoritativeProducts(
   }
 
   if (isSupabaseConfigured(env)) {
-    const encodedList = uniqueIds.map((id) => `"${id.replace(/"/g, '')}"`).join(',');
+    const idFilter = buildPostgrestInFilter('id', uniqueIds, {
+      maxItems: 100,
+      maxItemLength: 128,
+    });
+    if (!idFilter) {
+      return { ok: true, products: result };
+    }
     const res = await supabaseAdminFetch(
       env,
-      `products?id=in.(${encodeURIComponent(encodedList)})&select=id,slug,name,category_slug,in_stock,stock_quantity,low_stock_threshold,availability,status,payload`,
+      `products?${idFilter}&select=id,slug,name,category_slug,in_stock,stock_quantity,low_stock_threshold,availability,status,payload`,
       { method: 'GET' },
     );
 
@@ -3057,10 +3069,11 @@ export async function handleOrderRoutes(
         filters.push(`created_at=lte.${encodeURIComponent(new Date(to).toISOString())}`);
       }
       if (q) {
-        const safeQ = q.replace(/[*(),]/g, '');
-        filters.push(
-          `or=(order_number.ilike.*${encodeURIComponent(safeQ)}*,customer_name.ilike.*${encodeURIComponent(safeQ)}*,customer_email.ilike.*${encodeURIComponent(safeQ)}*,customer_phone.ilike.*${encodeURIComponent(safeQ)}*)`,
+        const orFilter = buildPostgrestOrIlikeFilter(
+          ['order_number', 'customer_name', 'customer_email', 'customer_phone'],
+          q,
         );
+        if (orFilter) filters.push(orFilter);
       }
 
       const query = [
@@ -5722,12 +5735,15 @@ export async function handleOrderRoutes(
 
     if (isSupabaseConfigured(env)) {
       const filters: string[] = [];
-      if (entityType) filters.push(`entity_type=eq.${encodeURIComponent(entityType)}`);
+      if (entityType) {
+        const eqFilter = buildPostgrestEqFilter('entity_type', entityType, {
+          pattern: SAFE_FILTER_TOKEN_RE,
+        });
+        if (eqFilter) filters.push(eqFilter);
+      }
       if (q) {
-        const safeQ = q.replace(/[*(),]/g, '');
-        filters.push(
-          `or=(action.ilike.*${encodeURIComponent(safeQ)}*,entity_id.ilike.*${encodeURIComponent(safeQ)}*)`,
-        );
+        const orFilter = buildPostgrestOrIlikeFilter(['action', 'entity_id'], q);
+        if (orFilter) filters.push(orFilter);
       }
 
       const query = [

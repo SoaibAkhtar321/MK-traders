@@ -541,7 +541,7 @@ export async function getServerApprovedProductReviews(
   productId: string,
 ): Promise<ProductReviewSummary> {
   const sb = getSupabasePublicConfig();
-  if (!sb || !productId) {
+  if (!sb || !productId || !/^[a-zA-Z0-9_-]{1,128}$/.test(productId)) {
     return { reviews: [], reviewCount: 0, averageRating: null };
   }
 

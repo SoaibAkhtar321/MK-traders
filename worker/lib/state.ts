@@ -9,6 +9,7 @@ import {
 } from '../../src/config/legal';
 import { sha256Hex } from './crypto';
 import { isProductionEnv } from './env';
+import { isSafeSupabaseTablePath, quotePostgrestLogicValue } from './postgrest';
 import type {
   Env,
   FinancialReconciliationRecord,
@@ -463,6 +464,10 @@ export async function supabaseAdminFetch(
   init: RequestInit = {},
 ): Promise<Response | null> {
   if (!isSupabaseConfigured(env)) return null;
+  if (!isSafeSupabaseTablePath(tablePath)) {
+    console.error('[supabase] Rejected unsafe tablePath');
+    return null;
+  }
   const baseUrl = env.SUPABASE_URL!.trim().replace(/\/+$/, '');
   const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY!.trim();
 
@@ -2161,7 +2166,7 @@ export async function listPaymentsForOrder(
       typeof orderId === 'string' &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
     const filter = isUuid
-      ? `or=(order_id.eq.${encodeURIComponent(orderId!)},order_number.eq.${encodeURIComponent(orderNumber)})`
+      ? `or=(order_id.eq.${encodeURIComponent(orderId!)},order_number.eq.${quotePostgrestLogicValue(orderNumber)})`
       : `order_number=eq.${encodeURIComponent(orderNumber)}`;
 
     const res = await supabaseAdminFetch(

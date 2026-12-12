@@ -17,6 +17,7 @@ import {
   safeDecodeURIComponent,
   sanitizeSlug,
 } from '../lib/http';
+import { buildPostgrestOrIlikeFilter } from '../lib/postgrest';
 import {
   inspectSupabaseError,
   isSupabaseConfigured,
@@ -108,6 +109,11 @@ type NormalizedProductImage = {
   sizeBytes?: number;
 };
 
+export const MAX_PRODUCT_IMAGES = 3;
+
+const VALID_PRODUCT_STATUSES = new Set(['draft', 'published', 'archived']);
+const VALID_AVAILABILITY_VALUES = new Set(['in_stock', 'out_of_stock', 'bulk_enquiry']);
+
 function normalizeProductImages(
   rawImages: unknown,
   productName: string,
@@ -144,7 +150,8 @@ function normalizeProductImages(
           : {}),
       };
     })
-    .filter((img) => img.src.length > 0);
+    .filter((img) => img.src.length > 0)
+    .slice(0, MAX_PRODUCT_IMAGES);
 
   if (valid.length === 0) return [];
 
@@ -408,8 +415,20 @@ function validateProductPayload(body: Record<string, unknown>): string | null {
       return attrCheck.error;
     }
   }
+  if (body.status !== undefined && body.status !== null) {
+    const status = typeof body.status === 'string' ? body.status.trim() : '';
+    if (!VALID_PRODUCT_STATUSES.has(status)) {
+      return 'Product status must be Draft or Published.';
+    }
+  }
+  if (body.availability !== undefined && body.availability !== null) {
+    const availability = typeof body.availability === 'string' ? body.availability.trim() : '';
+    if (!VALID_AVAILABILITY_VALUES.has(availability)) {
+      return 'Availability must be In Stock, Out of Stock, or Made to Order.';
+    }
+  }
   if (!Array.isArray(body.images) || body.images.length === 0) {
-    return 'At least one product image is required.';
+    return 'Please add at least one product image.';
   }
   let validImageCount = 0;
   for (const img of body.images) {
@@ -424,7 +443,10 @@ function validateProductPayload(body: Record<string, unknown>): string | null {
     validImageCount += 1;
   }
   if (validImageCount === 0) {
-    return 'At least one valid product image is required.';
+    return 'Please add at least one valid product image.';
+  }
+  if (validImageCount > MAX_PRODUCT_IMAGES) {
+    return `You can upload up to ${MAX_PRODUCT_IMAGES} images per product.`;
   }
   if (typeof body.ogImage === 'string' && body.ogImage.trim() && !isSafeHttpOrMediaUrl(body.ogImage)) {
     return 'OG image URL must use https://, http://, or approved relative paths.';
@@ -514,7 +536,7 @@ export async function handleProductRoutes(
   if (pathname === '/api/products' && request.method === 'GET') {
     const url = new URL(request.url);
     const category = (url.searchParams.get('category') || '').trim();
-    const q = (url.searchParams.get('q') || '').trim().toLowerCase();
+    const q = (url.searchParams.get('q') || '').trim().slice(0, 100).toLowerCase();
 
     if (isSupabaseConfigured(env)) {
       const filters = ['status=eq.published'];
@@ -522,8 +544,8 @@ export async function handleProductRoutes(
         filters.push(`category_slug=eq.${encodeURIComponent(category)}`);
       }
       if (q) {
-        const safeQ = q.replace(/[*(),]/g, '');
-        filters.push(`or=(name.ilike.*${encodeURIComponent(safeQ)}*,slug.ilike.*${encodeURIComponent(safeQ)}*)`);
+        const orFilter = buildPostgrestOrIlikeFilter(['name', 'slug'], q);
+        if (orFilter) filters.push(orFilter);
       }
 
       const supaRes = await supabaseAdminFetch(
@@ -593,10 +615,8 @@ export async function handleProductRoutes(
         filters.push(`availability=eq.${encodeURIComponent(availability)}`);
       }
       if (q) {
-        const safeQ = q.replace(/[*(),]/g, '');
-        filters.push(
-          `or=(name.ilike.*${encodeURIComponent(safeQ)}*,slug.ilike.*${encodeURIComponent(safeQ)}*,id.ilike.*${encodeURIComponent(safeQ)}*)`,
-        );
+        const orFilter = buildPostgrestOrIlikeFilter(['name', 'slug', 'id'], q);
+        if (orFilter) filters.push(orFilter);
       }
 
       const queryString = [

@@ -17,6 +17,7 @@ import {
   parsePaginationParams,
   safeDecodeURIComponent,
 } from '../lib/http';
+import { buildPostgrestOrIlikeFilter } from '../lib/postgrest';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
   isSupabaseConfigured,
@@ -421,10 +422,11 @@ export async function handleEnquiryRoutes(
         filters.push(`enquiry_type=eq.${encodeURIComponent(type)}`);
       }
       if (q) {
-        const safeQ = q.replace(/[*(),]/g, '');
-        filters.push(
-          `or=(reference_id.ilike.*${encodeURIComponent(safeQ)}*,customer_name.ilike.*${encodeURIComponent(safeQ)}*,email.ilike.*${encodeURIComponent(safeQ)}*,company.ilike.*${encodeURIComponent(safeQ)}*,product_name.ilike.*${encodeURIComponent(safeQ)}*)`,
+        const orFilter = buildPostgrestOrIlikeFilter(
+          ['reference_id', 'customer_name', 'email', 'company', 'product_name'],
+          q,
         );
+        if (orFilter) filters.push(orFilter);
       }
 
       const query = [

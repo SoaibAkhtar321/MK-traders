@@ -14,6 +14,12 @@ import {
   parsePaginationParams,
 } from '../lib/http';
 import {
+  SAFE_FILTER_TOKEN_RE,
+  SAFE_UUID_RE,
+  buildPostgrestEqFilter,
+  buildPostgrestInFilter,
+} from '../lib/postgrest';
+import {
   inspectSupabaseError,
   isSupabaseConfigured,
   recordAuditLog,
@@ -264,7 +270,10 @@ export async function handleAdminHeldRefundRoutes(
       filters.push(`provider=eq.${encodeURIComponent(providerFilter)}`);
     }
     if (orderNumberFilter) {
-      filters.push(`order_number=eq.${encodeURIComponent(orderNumberFilter)}`);
+      const orderEq = buildPostgrestEqFilter('order_number', orderNumberFilter, {
+        pattern: SAFE_FILTER_TOKEN_RE,
+      });
+      if (orderEq) filters.push(orderEq);
     }
 
     const selectCols =
@@ -296,11 +305,14 @@ export async function handleAdminHeldRefundRoutes(
       .map((r) => String(r.id || '').trim())
       .filter((id) => UUID_RE.test(id));
 
-    if (refundIds.length > 0) {
+    const refundInFilter = buildPostgrestInFilter('refund_id', refundIds, {
+      pattern: SAFE_UUID_RE,
+    });
+    if (refundInFilter) {
       const auditSelect =
         'id,refund_id,order_number,provider,idempotency_key,action,outcome,outcome_code,actor_user_id,actor_role,prior_status,new_status,gateway_refund_id,notes,reconciliation_record_ids,created_at';
       const auditPath =
-        `refund_reservation_resolution_audit?refund_id=in.(${refundIds.join(',')})` +
+        `refund_reservation_resolution_audit?${refundInFilter}` +
         `&select=${auditSelect}&order=created_at.desc&limit=250`;
 
       const auditRes = await supabaseAdminFetch(env, auditPath, { method: 'GET' });

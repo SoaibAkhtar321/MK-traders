@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomHex } from '../lib/crypto';
 import { isProductionEnv } from '../lib/env';
 import { jsonError, jsonResponse, parseJsonBody, safeDecodeURIComponent } from '../lib/http';
+import { buildPostgrestInFilter } from '../lib/postgrest';
 import { enforceRateLimit } from '../lib/rateLimit';
 import {
   inspectSupabaseError,
@@ -502,12 +503,14 @@ async function filterSubscriptionsByPreferences(
 
   const prefByUser = new Map<string, Record<string, boolean>>();
   if (isSupabaseConfigured(env)) {
-    const inList = uniqueUserIds.map((id) => encodeURIComponent(id)).join(',');
-    const res = await supabaseAdminFetch(
-      env,
-      `push_notification_preferences?user_id=in.(${inList})&role_scope=eq.${roleScope}&select=user_id,preferences`,
-      { method: 'GET' },
-    ).catch(() => null);
+    const userIdFilter = buildPostgrestInFilter('user_id', uniqueUserIds);
+    const res = userIdFilter
+      ? await supabaseAdminFetch(
+          env,
+          `push_notification_preferences?${userIdFilter}&role_scope=eq.${roleScope}&select=user_id,preferences`,
+          { method: 'GET' },
+        ).catch(() => null)
+      : null;
     if (res && res.ok) {
       const rows = (await res.json().catch(() => [])) as Array<{
         user_id?: string;
@@ -585,12 +588,14 @@ async function listSubscriptionsForScope(
     if (params.roleScope === 'admin' && params.revalidateAdminRoles !== false && mapped.length > 0) {
       const uniqueUserIds = Array.from(new Set(mapped.map((s) => s.userId).filter(Boolean)));
       if (uniqueUserIds.length > 0) {
-        const inList = uniqueUserIds.map((id) => encodeURIComponent(id)).join(',');
-        const rolesRes = await supabaseAdminFetch(
-          env,
-          `user_roles?user_id=in.(${inList})&role=in.(admin,super_admin)&select=user_id,role`,
-          { method: 'GET' },
-        );
+        const userIdFilter = buildPostgrestInFilter('user_id', uniqueUserIds);
+        const rolesRes = userIdFilter
+          ? await supabaseAdminFetch(
+              env,
+              `user_roles?${userIdFilter}&role=in.(admin,super_admin)&select=user_id,role`,
+              { method: 'GET' },
+            )
+          : null;
         if (!rolesRes || !rolesRes.ok) {
           return { ok: false, error: 'Could not verify active admin roles for push recipients.' };
         }
@@ -609,20 +614,23 @@ async function listSubscriptionsForScope(
         const activeAdminUserIds = new Set(highestRoleByUser.keys());
         const staleAdminIds = uniqueUserIds.filter((id) => !activeAdminUserIds.has(id));
         if (staleAdminIds.length > 0) {
+          const staleFilter = buildPostgrestInFilter('user_id', staleAdminIds);
           const nowIso = new Date().toISOString();
-          await supabaseAdminFetch(
-            env,
-            `push_subscriptions?user_id=in.(${staleAdminIds.map((id) => encodeURIComponent(id)).join(',')})&role_scope=eq.admin`,
-            {
-              method: 'PATCH',
-              headers: { Prefer: 'return=minimal' },
-              body: JSON.stringify({
-                is_active: false,
-                last_error: 'Admin role no longer active',
-                updated_at: nowIso,
-              }),
-            },
-          ).catch(() => null);
+          if (staleFilter) {
+            await supabaseAdminFetch(
+              env,
+              `push_subscriptions?${staleFilter}&role_scope=eq.admin`,
+              {
+                method: 'PATCH',
+                headers: { Prefer: 'return=minimal' },
+                body: JSON.stringify({
+                  is_active: false,
+                  last_error: 'Admin role no longer active',
+                  updated_at: nowIso,
+                }),
+              },
+            ).catch(() => null);
+          }
         }
         mapped = mapped.filter((sub) => {
           const role = highestRoleByUser.get(sub.userId);
