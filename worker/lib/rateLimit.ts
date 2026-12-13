@@ -31,6 +31,10 @@ interface LocalBucket {
 // Production always uses persisted Supabase `public.rate_limits` via atomic RPC.
 const devBuckets = new Map<string, LocalBucket>();
 
+export function resetDevRateLimitBuckets(): void {
+  devBuckets.clear();
+}
+
 const IPV4_SEGMENT = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
 const IPV4_REGEX = new RegExp(`^${IPV4_SEGMENT}(?:\\.${IPV4_SEGMENT}){3}$`);
 const IPV6_REGEX = /^[0-9a-fA-F:]{2,39}$/;

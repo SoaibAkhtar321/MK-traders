@@ -66,6 +66,8 @@ export interface CreatePaymentOrderResponse {
   paymentSessionId?: string;
   amountSubunits: number;
   currency: string;
+  guestAccessToken?: string;
+  idempotentReplay?: boolean;
   verifiedPricing?: {
     catalogCurrency?: 'INR';
     subtotalINR: number;
@@ -97,9 +99,19 @@ export interface CreatePaymentOrderResponse {
 export interface VerifyPaymentResponse {
   verified: boolean;
   alreadyVerified?: boolean;
+  duplicatePaymentDetected?: boolean;
   transactionRef?: string;
   guestAccessToken?: string;
   notificationSent?: boolean;
+  order?: DemoOrderRecord;
+  error?: string;
+}
+
+export interface RecoverPaymentStatusResponse {
+  ok: boolean;
+  reconciled?: boolean;
+  paymentStatus?: PaymentStatus;
+  fulfillmentStatus?: FulfillmentStatus;
   order?: DemoOrderRecord;
   error?: string;
 }
@@ -698,6 +710,40 @@ export async function verifyPaymentOrder(
     return data as VerifyPaymentResponse;
   } catch {
     return { verified: false, error: 'Network error while verifying payment.' };
+  }
+}
+
+export async function recoverPaymentOrderStatus(
+  payload: {
+    orderNumber?: string;
+    gatewayOrderId?: string;
+    accessToken?: string;
+  },
+  bearerToken?: string | null,
+): Promise<RecoverPaymentStatusResponse> {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (bearerToken) {
+      headers.Authorization = `Bearer ${bearerToken}`;
+    }
+    const res = await fetch('/api/payments/recover-status', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data?.error || 'Could not check payment status right now.',
+      };
+    }
+    return data as RecoverPaymentStatusResponse;
+  } catch {
+    return {
+      ok: false,
+      error: 'Network error while checking payment status.',
+    };
   }
 }
 

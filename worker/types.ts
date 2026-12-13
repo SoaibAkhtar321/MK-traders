@@ -172,7 +172,9 @@ export type FinancialReconciliationRecordType =
   | 'webhook_payment_identifier_conflict'
   | 'cross_order_payment_conflict'
   | 'webhook_out_of_order_conflict'
-  | 'webhook_dispute_conflict';
+  | 'webhook_dispute_conflict'
+  | 'duplicate_captured_payment'
+  | 'late_capture_oversell_review';
 
 export interface ProviderRefundLedgerRecord {
   id: string;

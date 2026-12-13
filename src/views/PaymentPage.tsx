@@ -37,6 +37,7 @@ import {
   fetchAuthoritativeOrderQuote,
   fetchPaymentGatewayConfig,
   loadRazorpayCheckoutScript,
+  recoverPaymentOrderStatus,
   verifyPaymentOrder,
   type AuthoritativeOrderQuoteResponse,
 } from '../services/paymentGateway';
@@ -46,6 +47,56 @@ import {
   PaymentGatewayPublicConfig,
   PaymentMethodId,
 } from '../types/store';
+
+const PENDING_PAYMENT_STORAGE_KEY = 'mk_pending_payment_attempt';
+
+interface PersistedPendingPaymentAttempt {
+  fingerprint: string;
+  idempotencyKey: string;
+  orderNumber?: string;
+  gatewayOrderId?: string;
+  guestAccessToken?: string;
+  verificationProof?: {
+    gatewayOrderId: string;
+    razorpay_order_id: string;
+    razorpay_payment_id: string;
+    razorpay_signature: string;
+  } | null;
+  updatedAt: number;
+}
+
+function readPersistedPendingAttempt(): PersistedPendingPaymentAttempt | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_PAYMENT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedPendingPaymentAttempt;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.idempotencyKey !== 'string') {
+      return null;
+    }
+    // Discard stale attempts older than 2 hours
+    if (typeof parsed.updatedAt === 'number' && Date.now() - parsed.updatedAt > 2 * 60 * 60 * 1000) {
+      window.sessionStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedPendingAttempt(attempt: PersistedPendingPaymentAttempt | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!attempt) {
+      window.sessionStorage.removeItem(PENDING_PAYMENT_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(PENDING_PAYMENT_STORAGE_KEY, JSON.stringify(attempt));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 const DOMESTIC_PAYMENT_TABS: { id: PaymentMethodId; label: string; subtitle: string }[] = [
   { id: 'upi', label: 'UPI', subtitle: 'GPay / PhonePe / Paytm / BHIM (INR)' },
@@ -119,10 +170,16 @@ export function PaymentPage() {
     razorpay_payment_id: string;
     razorpay_signature: string;
   } | null>(null);
+  const [recoverableOrder, setRecoverableOrder] = useState<{
+    orderNumber: string;
+    gatewayOrderId: string;
+    guestAccessToken?: string;
+  } | null>(null);
 
   const paymentIdempotencyKeyRef = useRef<string | null>(null);
   const lastFetchedQuoteKeyRef = useRef<string | null>(null);
   const hasAutoSelectedMethodRef = useRef(false);
+  const hasAttemptedAutoRecoveryRef = useRef(false);
 
   const bankTransferConfigured =
     areBankTransferDetailsConfigured() || Boolean(gatewayConfig.bankTransferConfigured);
@@ -265,7 +322,23 @@ export function PaymentPage() {
   });
 
   useEffect(() => {
-    paymentIdempotencyKeyRef.current = generatePaymentIdempotencyKey();
+    const saved = readPersistedPendingAttempt();
+    if (saved && saved.fingerprint === paymentAttemptFingerprint) {
+      paymentIdempotencyKeyRef.current = saved.idempotencyKey;
+      if (saved.orderNumber && saved.gatewayOrderId) {
+        setRecoverableOrder({
+          orderNumber: saved.orderNumber,
+          gatewayOrderId: saved.gatewayOrderId,
+          guestAccessToken: saved.guestAccessToken,
+        });
+      }
+      if (saved.verificationProof) {
+        setPendingRazorpayVerification(saved.verificationProof);
+      }
+    } else {
+      paymentIdempotencyKeyRef.current = generatePaymentIdempotencyKey();
+      setRecoverableOrder(null);
+    }
   }, [paymentAttemptFingerprint]);
 
   const completeVerifiedOrder = (order: DemoOrderRecord, guestAccessToken?: string) => {
@@ -273,6 +346,8 @@ export function PaymentPage() {
       ? { ...order, guestAccessToken }
       : order;
     setPendingRazorpayVerification(null);
+    setRecoverableOrder(null);
+    writePersistedPendingAttempt(null);
     paymentIdempotencyKeyRef.current = generatePaymentIdempotencyKey();
     paymentSandboxService.persistDemoOrder(mergedOrder);
     setLastOrder(mergedOrder);
@@ -284,6 +359,44 @@ export function PaymentPage() {
     storeOrderConfirmationHandoff(mergedOrder);
     router.push('/order-confirmation');
   };
+
+  // Auto-recover payment status on mount if browser reloaded or lost connection after payment
+  useEffect(() => {
+    if (!hasHydrated || hasAttemptedAutoRecoveryRef.current) return;
+    const saved = readPersistedPendingAttempt();
+    if (!saved || (!saved.orderNumber && !saved.gatewayOrderId)) return;
+    if (!saved.guestAccessToken && !accessToken) return;
+    hasAttemptedAutoRecoveryRef.current = true;
+
+    let active = true;
+    (async () => {
+      if (saved.verificationProof) {
+        const vRes = await verifyPaymentOrder(saved.verificationProof, accessToken);
+        if (!active) return;
+        if (vRes.verified && vRes.order) {
+          completeVerifiedOrder(vRes.order, vRes.guestAccessToken || saved.guestAccessToken);
+          return;
+        }
+      }
+      const rec = await recoverPaymentOrderStatus(
+        {
+          orderNumber: saved.orderNumber,
+          gatewayOrderId: saved.gatewayOrderId,
+          accessToken: saved.guestAccessToken,
+        },
+        accessToken,
+      );
+      if (!active) return;
+      if (rec.ok && rec.order && (rec.paymentStatus === 'paid' || rec.paymentStatus === 'partially_refunded')) {
+        completeVerifiedOrder(rec.order, saved.guestAccessToken);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasHydrated, accessToken]);
 
   useEffect(() => {
     if (!quotePayloadKey) {
@@ -490,22 +603,76 @@ export function PaymentPage() {
   const isOnlineGatewayLive = isOnlineGatewayAvailable && isLivePaymentMode;
   const isOnlineGatewayTest = isOnlineGatewayAvailable && isTestCheckoutMode;
 
+  const handleCheckPendingPaymentStatus = async () => {
+    if (!recoverableOrder) return;
+    setErrorBanner(null);
+    setIsProcessing(true);
+    setStatusMessage('Checking authoritative payment status with server...');
+    const rec = await recoverPaymentOrderStatus(
+      {
+        orderNumber: recoverableOrder.orderNumber,
+        gatewayOrderId: recoverableOrder.gatewayOrderId,
+        accessToken: recoverableOrder.guestAccessToken,
+      },
+      accessToken,
+    );
+    setIsProcessing(false);
+    setStatusMessage(null);
+    if (!rec.ok) {
+      setErrorBanner(rec.error || 'Could not check payment status right now. Please try again.');
+      return;
+    }
+    if (rec.order && (rec.paymentStatus === 'paid' || rec.paymentStatus === 'partially_refunded')) {
+      completeVerifiedOrder(rec.order, recoverableOrder.guestAccessToken);
+      return;
+    }
+    if (rec.paymentStatus === 'failed' || rec.paymentStatus === 'abandoned') {
+      writePersistedPendingAttempt(null);
+      setRecoverableOrder(null);
+      paymentIdempotencyKeyRef.current = generatePaymentIdempotencyKey();
+      setErrorBanner('Previous payment attempt was not completed. You may safely retry payment now.');
+      return;
+    }
+    setErrorBanner(
+      `Order ${recoverableOrder.orderNumber} is currently pending payment confirmation. If money was deducted, wait a moment and click "Check Payment Status" again — do not pay twice.`,
+    );
+  };
+
   const handleRetryRazorpayVerification = async () => {
     if (!pendingRazorpayVerification) return;
     setErrorBanner(null);
     setIsProcessing(true);
     setStatusMessage('Confirming your Razorpay payment...');
     const verifyRes = await verifyPaymentOrder(pendingRazorpayVerification, accessToken);
-    setIsProcessing(false);
-    setStatusMessage(null);
-    if (!verifyRes.verified || !verifyRes.order) {
-      setErrorBanner(
-        verifyRes.error ||
-          'Payment verification is still pending. Please wait a moment and click Retry Verification again, or contact support with your payment ID.',
-      );
+    if (verifyRes.verified && verifyRes.order) {
+      setIsProcessing(false);
+      setStatusMessage(null);
+      completeVerifiedOrder(verifyRes.order, verifyRes.guestAccessToken || recoverableOrder?.guestAccessToken);
       return;
     }
-    completeVerifiedOrder(verifyRes.order, verifyRes.guestAccessToken);
+    // Fallback to authoritative server reconciliation if browser proof check hit a transient issue
+    if (recoverableOrder) {
+      const rec = await recoverPaymentOrderStatus(
+        {
+          orderNumber: recoverableOrder.orderNumber,
+          gatewayOrderId: recoverableOrder.gatewayOrderId,
+          accessToken: recoverableOrder.guestAccessToken,
+        },
+        accessToken,
+      );
+      if (rec.ok && rec.order && rec.paymentStatus === 'paid') {
+        setIsProcessing(false);
+        setStatusMessage(null);
+        completeVerifiedOrder(rec.order, recoverableOrder.guestAccessToken);
+        return;
+      }
+    }
+    setIsProcessing(false);
+    setStatusMessage(null);
+    setErrorBanner(
+      verifyRes.error ||
+        'Payment verification is still pending. Please wait a moment and click Retry Verification again, or contact support with your payment ID.',
+    );
   };
 
   const handlePayNow = async () => {
@@ -583,6 +750,25 @@ export function PaymentPage() {
 
     const orderSession = createRes.data;
 
+    // Persist pending order + idempotency key so browser drops or refreshes can recover without double-paying
+    if (orderSession.orderNumber && orderSession.gatewayOrderId && paymentIdempotencyKeyRef.current) {
+      const nextRecoverable = {
+        orderNumber: orderSession.orderNumber,
+        gatewayOrderId: orderSession.gatewayOrderId,
+        guestAccessToken: orderSession.guestAccessToken,
+      };
+      setRecoverableOrder(nextRecoverable);
+      writePersistedPendingAttempt({
+        fingerprint: paymentAttemptFingerprint,
+        idempotencyKey: paymentIdempotencyKeyRef.current,
+        orderNumber: orderSession.orderNumber,
+        gatewayOrderId: orderSession.gatewayOrderId,
+        guestAccessToken: orderSession.guestAccessToken,
+        verificationProof: null,
+        updatedAt: Date.now(),
+      });
+    }
+
     const isExecutableSession = orderSession.mode === 'live' || orderSession.mode === 'test';
 
     // 0. PayPal Hosted Checkout Redirect Flow (Live or Non-Prod Test)
@@ -634,7 +820,9 @@ export function PaymentPage() {
             if (!isAuthenticated) setTurnstileResetKey((k) => k + 1);
             setIsProcessing(false);
             setStatusMessage(null);
-            setErrorBanner('Payment window closed before completion. You can retry anytime.');
+            setErrorBanner(
+              'Payment window closed before completion. If you already completed payment in your UPI/bank app, click "Check Payment Status" before trying again.',
+            );
           },
         },
         handler: async (response: Record<string, string>) => {
@@ -644,6 +832,16 @@ export function PaymentPage() {
             razorpay_payment_id: response.razorpay_payment_id,
             razorpay_signature: response.razorpay_signature,
           };
+          // Save verification proof immediately before network call so browser drop can recover
+          writePersistedPendingAttempt({
+            fingerprint: paymentAttemptFingerprint,
+            idempotencyKey: paymentIdempotencyKeyRef.current || generatePaymentIdempotencyKey(),
+            orderNumber: orderSession.orderNumber,
+            gatewayOrderId: orderSession.gatewayOrderId,
+            guestAccessToken: orderSession.guestAccessToken,
+            verificationProof,
+            updatedAt: Date.now(),
+          });
           setStatusMessage('Confirming your payment...');
           const verifyRes = await verifyPaymentOrder(verificationProof, accessToken);
           setIsProcessing(false);
@@ -657,7 +855,10 @@ export function PaymentPage() {
             );
             return;
           }
-          completeVerifiedOrder(verifyRes.order, verifyRes.guestAccessToken);
+          completeVerifiedOrder(
+            verifyRes.order,
+            verifyRes.guestAccessToken || orderSession.guestAccessToken,
+          );
         },
       });
 
@@ -854,6 +1055,16 @@ export function PaymentPage() {
                   </button>
                 ) : (
                   <>
+                    {recoverableOrder && (
+                      <button
+                        type="button"
+                        disabled={isProcessing}
+                        onClick={handleCheckPendingPaymentStatus}
+                        className="px-4 py-2 bg-[#173F32] text-white text-xs font-bold hover:bg-[#102B24] disabled:opacity-60 whitespace-nowrap cursor-pointer rounded-lg"
+                      >
+                        {isProcessing ? 'Checking...' : 'Check Payment Status'}
+                      </button>
+                    )}
                     <Link
                       href={checkoutPath}
                       className="px-3.5 py-2 bg-white border border-red-300 text-xs font-bold text-red-900 hover:bg-red-100 whitespace-nowrap rounded-lg"
@@ -870,6 +1081,27 @@ export function PaymentPage() {
                   </>
                 )}
               </div>
+            </div>
+          )}
+
+          {!errorBanner && recoverableOrder && (
+            <div className="mb-6 p-4 bg-[#FAF4E8] border border-[#D7B97F] text-[#141914] flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl">
+              <div className="text-xs">
+                <p className="font-bold text-sm">
+                  Pending Payment Session Found ({recoverableOrder.orderNumber})
+                </p>
+                <p className="text-[#4A5248] mt-0.5">
+                  If you already authorized payment before a disconnect or refresh, check your order status before paying again.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isProcessing}
+                onClick={handleCheckPendingPaymentStatus}
+                className="px-4 py-2 bg-[#173F32] text-white text-xs font-bold hover:bg-[#102B24] disabled:opacity-60 whitespace-nowrap cursor-pointer rounded-lg shrink-0"
+              >
+                {isProcessing ? 'Checking...' : 'Check Payment Status'}
+              </button>
             </div>
           )}
 

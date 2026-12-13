@@ -72,7 +72,14 @@ import type {
 } from '../types';
 import { requireAdmin, verifySupabaseCustomerJwt } from './auth';
 import { sendLowStockAdminNotification, sendOrderNotification } from './notifications';
-import { buildPublicTrackingUrl, detectGatewayConfig, isCodEnabled } from './payments';
+import {
+  buildPublicTrackingUrl,
+  detectGatewayConfig,
+  isCodEnabled,
+  isLocalReservationSafeToAutoExpire,
+  reconcileSinglePendingOrder,
+  releaseStockReservationForPayment,
+} from './payments';
 import { dispatchAdminAlertPush, dispatchCustomerOrderPush } from './push';
 
 export const VALID_FULFILLMENT_STATUSES = new Set<FulfillmentStatusValue>([
@@ -95,6 +102,53 @@ export const VALID_PAYMENT_STATUSES = new Set<PaymentStatusValue>([
   'partially_refunded',
   'refunded',
 ]);
+
+const ALLOWED_FULFILLMENT_TRANSITIONS: Record<FulfillmentStatusValue, ReadonlySet<FulfillmentStatusValue>> = {
+  pending: new Set(['confirmed', 'packed', 'shipped', 'delivered', 'cancelled']),
+  confirmed: new Set(['packed', 'shipped', 'delivered', 'cancelled']),
+  packed: new Set(['shipped', 'delivered', 'cancelled']),
+  shipped: new Set(['delivered', 'failed_delivery', 'returned']),
+  failed_delivery: new Set(['shipped', 'delivered', 'returned', 'cancelled']),
+  delivered: new Set(['returned']),
+  returned: new Set([]),
+  cancelled: new Set([]),
+};
+
+export function isFulfillmentTransitionAllowed(fromRaw: string, toRaw: string): boolean {
+  const rawFrom = fromRaw.trim().toLowerCase();
+  const from = (rawFrom === 'processing' ? 'confirmed' : rawFrom) as FulfillmentStatusValue;
+  const to = toRaw.trim().toLowerCase() as FulfillmentStatusValue;
+  if (rawFrom === to || from === to) return true;
+  const allowed = ALLOWED_FULFILLMENT_TRANSITIONS[from];
+  if (!allowed) return false;
+  return allowed.has(to);
+}
+
+const PAID_OR_REFUNDED_PAYMENT_STATES = new Set(['paid', 'sandbox_paid', 'partially_refunded', 'refunded']);
+const UNPAID_PAYMENT_STATES = new Set(['pending', 'failed', 'abandoned']);
+const ONLINE_GATEWAY_PROVIDERS = new Set(['razorpay', 'paypal', 'stripe', 'cashfree']);
+
+export function isPaymentStatusRegression(fromRaw: string, toRaw: string): boolean {
+  const from = fromRaw.trim().toLowerCase();
+  const to = toRaw.trim().toLowerCase();
+  if (from === to) return false;
+  if (PAID_OR_REFUNDED_PAYMENT_STATES.has(from) && UNPAID_PAYMENT_STATES.has(to)) {
+    return true;
+  }
+  if (from === 'refunded' && to !== 'refunded') {
+    return true;
+  }
+  if (from === 'partially_refunded' && (to === 'paid' || to === 'sandbox_paid')) {
+    return true;
+  }
+  return false;
+}
+
+function shouldReleaseReservationInsteadOfRestock(order: Record<string, unknown>): boolean {
+  const provider = String(order.paymentProvider || '').trim().toLowerCase();
+  const paymentStatus = String(order.paymentStatus || '').trim().toLowerCase();
+  return ONLINE_GATEWAY_PROVIDERS.has(provider) && UNPAID_PAYMENT_STATES.has(paymentStatus);
+}
 
 const ONLINE_PAYMENT_METHODS = new Set<PaymentMethodKey>([
   'upi',
@@ -789,10 +843,14 @@ async function deductLocalInventoryAtomically(
     `${a.productId}:${a.variantId || ''}`.localeCompare(`${b.productId}:${b.variantId || ''}`),
   );
 
-  // Release expired local reservations before checking free stock
+  // Release ONLY verified-safe expired local reservations before checking free stock.
+  // NEVER blindly expire an un-reconciled pending online payment or a paid/refunded order.
   const nowMs = Date.now();
   for (const res of runtimeState.stockReservations.values()) {
     if (res.status === 'reserved' && res.expiresAt < nowMs) {
+      if (!isLocalReservationSafeToAutoExpire(res.orderNumber)) {
+        continue;
+      }
       res.status = 'expired';
       for (const rItem of res.items) {
         const k = getStockKey(rItem.productId, rItem.variantId);
@@ -2575,7 +2633,22 @@ export async function handleOrderRoutes(
       );
     }
 
-    return jsonResponse(formatTrackedOrderResponse(order));
+    let authoritativeOrder = order;
+    const orderProv = String(order.paymentProvider || '').trim().toLowerCase();
+    if (
+      String(order.paymentStatus || '').toLowerCase() === 'pending' &&
+      ONLINE_GATEWAY_PROVIDERS.has(orderProv) &&
+      String(order.gatewayOrderId || '').trim()
+    ) {
+      try {
+        const rec = await reconcileSinglePendingOrder(env, order, { allowAbandon: false });
+        authoritativeOrder = rec.order;
+      } catch {
+        // Best-effort live recovery; fall back to persisted order state
+      }
+    }
+
+    return jsonResponse(formatTrackedOrderResponse(authoritativeOrder));
   }
 
   // 2. Authoritative Server-Side Order Creation (Atomic DB Idempotency + Stock Locking)
@@ -3039,7 +3112,22 @@ export async function handleOrderRoutes(
       );
     }
 
-    return jsonResponse(formatTrackedOrderResponse(order));
+    let authoritativeOrder = order;
+    const orderProv = String(order.paymentProvider || '').trim().toLowerCase();
+    if (
+      String(order.paymentStatus || '').toLowerCase() === 'pending' &&
+      ONLINE_GATEWAY_PROVIDERS.has(orderProv) &&
+      String(order.gatewayOrderId || '').trim()
+    ) {
+      try {
+        const rec = await reconcileSinglePendingOrder(env, order, { allowAbandon: false });
+        authoritativeOrder = rec.order;
+      } catch {
+        // Best-effort live recovery; fall back to persisted order state
+      }
+    }
+
+    return jsonResponse(formatTrackedOrderResponse(authoritativeOrder));
   }
 
   // 4. Admin list orders with server-side pagination, search, and filters (`orders:manage`)
@@ -3189,11 +3277,23 @@ export async function handleOrderRoutes(
       if (!existing) continue;
       const prevStatus = String(existing.fulfillmentStatus || 'pending');
       if (prevStatus === targetStatus) continue;
+      if (!isFulfillmentTransitionAllowed(prevStatus, targetStatus)) {
+        failedOrders.push(orderNumber);
+        continue;
+      }
+
+      const nowIso = new Date().toISOString();
+      const willRestockOnCancel =
+        targetStatus === 'cancelled' &&
+        PRE_DISPATCH_STATUSES.has(prevStatus) &&
+        !shouldReleaseReservationInsteadOfRestock(existing) &&
+        !existing.cancellationRestockedAt;
 
       const updated: Record<string, unknown> = {
         ...existing,
         fulfillmentStatus: targetStatus,
-        updatedAt: new Date().toISOString(),
+        ...(willRestockOnCancel ? { cancellationRestockedAt: nowIso } : {}),
+        updatedAt: nowIso,
       };
       const persisted = await updateAuthoritativeOrder(env, updated);
       if (!persisted.ok) {
@@ -3201,17 +3301,24 @@ export async function handleOrderRoutes(
         continue;
       }
 
-      // Only auto-restock when cancelling an unshipped order
+      // Safely release reservation for unpaid online orders, or restock once for paid/COD pre-dispatch orders
       if (targetStatus === 'cancelled' && PRE_DISPATCH_STATUSES.has(prevStatus)) {
-        await applyOrderStockDelta(
-          env,
-          existing.items,
-          1,
-          'Unshipped order cancelled — stock restocked',
-          orderNumber,
-          { id: guard.actor.id, role: guard.actor.role },
-          'restock',
-        );
+        if (shouldReleaseReservationInsteadOfRestock(existing)) {
+          const gwOrderId = String(existing.gatewayOrderId || '').trim();
+          if (gwOrderId) {
+            await releaseStockReservationForPayment(env, gwOrderId, 'Unpaid online order cancelled in bulk');
+          }
+        } else if (willRestockOnCancel) {
+          await applyOrderStockDelta(
+            env,
+            existing.items,
+            1,
+            'Unshipped order cancelled — stock restocked',
+            orderNumber,
+            { id: guard.actor.id, role: guard.actor.role },
+            'restock',
+          );
+        }
       }
 
       await recordOrderEvent(env, {
@@ -4318,7 +4425,7 @@ export async function handleOrderRoutes(
 
     // PHASE 2: Call gateway with stable idempotency key and classify outcome strictly
     let gatewayRefundId: string | null = null;
-    let gatewayOutcome: 'processed' | 'failed' | 'unknown' = 'processed';
+    let gatewayOutcome: 'processed' | 'pending' | 'failed' | 'unknown' = 'processed';
     let gatewayErrorMsg: string | null = null;
     let gatewayErrorCode = `${provider.toUpperCase()}_REFUND_FAILED`;
     let gatewayReferenceMismatchReason: string | null = null;
@@ -4360,6 +4467,7 @@ export async function handleOrderRoutes(
         );
         const data = (await res.json().catch(() => null)) as {
           id?: string;
+          status?: string;
           payment_id?: string;
           currency?: string;
           amount?: number;
@@ -4367,6 +4475,7 @@ export async function handleOrderRoutes(
         } | null;
 
         const rzpId = normalizeGatewayRefundId(data?.id);
+        const rzpStatus = typeof data?.status === 'string' ? data.status.trim().toLowerCase() : '';
         if (res.ok && rzpId) {
           if (data?.payment_id && gatewayPaymentId && String(data.payment_id).trim() !== gatewayPaymentId) {
             gatewayReferenceMismatchReason = `Razorpay returned payment_id ${data.payment_id} which does not match ${gatewayPaymentId}.`;
@@ -4384,6 +4493,14 @@ export async function handleOrderRoutes(
             gatewayOutcome = 'unknown';
             gatewayErrorCode = 'GATEWAY_REFUND_REFERENCE_MISMATCH';
             gatewayErrorMsg = `${gatewayReferenceMismatchReason} Reservation held pending reconciliation.`;
+          } else if (rzpStatus === 'pending' || rzpStatus === 'created') {
+            // Razorpay accepted the refund asynchronously — keep status 'pending' until refund.processed webhook or reconciliation!
+            gatewayRefundId = rzpId;
+            gatewayOutcome = 'pending';
+          } else if (rzpStatus === 'failed') {
+            gatewayRefundId = rzpId;
+            gatewayOutcome = 'failed';
+            gatewayErrorMsg = data?.error?.description || 'Razorpay reported refund failed.';
           } else {
             gatewayRefundId = rzpId;
             gatewayOutcome = 'processed';
@@ -4597,6 +4714,106 @@ export async function handleOrderRoutes(
     let cumulativeRefundedSubunits = 0;
     let cumulativeRefundedINR = Number(sumProcessedINR.toFixed(2));
     let nextPaymentStatus: PaymentStatusValue = (existing.paymentStatus as PaymentStatusValue) || 'paid';
+
+    // Asynchronous pending refund (e.g. Razorpay status: 'pending' | 'created'):
+    // Do NOT prematurely mark order as refunded! Attach gateway_refund_id on the pending reservation
+    // and wait for `refund.processed` webhook or cron reconciliation to finalize it.
+    if (gatewayOutcome === 'pending') {
+      if (isSupabaseConfigured(env)) {
+        await supabaseAdminFetch(
+          env,
+          `order_refunds?id=eq.${encodeURIComponent(reservedRefundId)}&status=eq.pending`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({
+              gateway_refund_id: gatewayRefundId,
+              raw_meta: {
+                provider,
+                currency: orderCurrency,
+                initiatedAt: finalizedAt,
+                gatewayStatus: 'pending',
+              },
+              updated_at: finalizedAt,
+            }),
+          },
+        );
+      } else {
+        await withKeyLock(`order_refund:${orderNumber}`, async () => {
+          const target = runtimeState.orderRefunds.find((r) => r.id === reservedRefundId);
+          if (target && target.status === 'pending') {
+            target.gatewayRefundId = gatewayRefundId;
+            target.rawMeta = {
+              ...(target.rawMeta || {}),
+              provider,
+              currency: orderCurrency,
+              initiatedAt: finalizedAt,
+              gatewayStatus: 'pending',
+            };
+            target.updatedAt = finalizedAt;
+          }
+        });
+      }
+
+      const pendingRefundRecord: OrderRefundRecord = {
+        id: reservedRefundId,
+        orderNumber,
+        provider,
+        gatewayRefundId,
+        amountINR: requestedAmountINR,
+        refundCurrency: orderCurrency,
+        refundAmountSubunits: refundSubunits,
+        idempotencyKey: refundIdempotencyKey || stableIdempotencyKey,
+        reason,
+        status: 'pending',
+        errorMessage: null,
+        actorUserId: guard.actor.id,
+        createdAt: now,
+        updatedAt: finalizedAt,
+      };
+
+      await recordOrderEvent(env, {
+        orderNumber,
+        eventType: 'refund_pending_confirmation',
+        title: `Refund initiated with ${provider.toUpperCase()} (${formatCurrencyMinorUnits(refundSubunits, orderCurrency)}) — awaiting confirmation`,
+        details: {
+          refundId: reservedRefundId,
+          gatewayRefundId,
+          currency: orderCurrency,
+          amountSubunits: refundSubunits,
+          status: 'pending',
+        },
+        actorUserId: guard.actor.id,
+        actorRole: guard.actor.role,
+      });
+
+      await recordAuditLog(env, {
+        actorUserId: guard.actor.id,
+        actorRole: guard.actor.role,
+        action: 'order_refund_pending_confirmation',
+        entityType: 'payment',
+        entityId: orderNumber,
+        changes: {
+          refundId: reservedRefundId,
+          provider,
+          gatewayRefundId,
+          amountSubunits: refundSubunits,
+          currency: orderCurrency,
+          status: 'pending',
+        },
+      });
+
+      return jsonResponse(
+        {
+          ok: true,
+          pendingConfirmation: true,
+          message:
+            'Refund has been accepted by the payment gateway and is pending settlement confirmation.',
+          refund: pendingRefundRecord,
+          order: stripSensitiveOrderFields(existing),
+        },
+        202,
+      );
+    }
 
     const ADMIN_GATEWAY_CONFLICT_CODES = new Set([
       'CROSS_ORDER_GATEWAY_REFUND_CONFLICT',
@@ -5479,14 +5696,22 @@ export async function handleOrderRoutes(
     const prevFulfillment = String(existing.fulfillmentStatus || 'pending');
     const prevPayment = String(existing.paymentStatus || 'pending');
 
+    const nowIso = new Date().toISOString();
     const updated: Record<string, unknown> = {
       ...existing,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     };
 
     if (typeof patch.fulfillmentStatus === 'string') {
       if (!VALID_FULFILLMENT_STATUSES.has(patch.fulfillmentStatus as FulfillmentStatusValue)) {
         return jsonError('Invalid fulfillment status.', 400, 'INVALID_FULFILLMENT_STATUS');
+      }
+      if (!isFulfillmentTransitionAllowed(prevFulfillment, patch.fulfillmentStatus)) {
+        return jsonError(
+          `Cannot transition order fulfillment status from "${prevFulfillment}" to "${patch.fulfillmentStatus}".`,
+          409,
+          'INVALID_ORDER_TRANSITION',
+        );
       }
       updated.fulfillmentStatus = patch.fulfillmentStatus;
     }
@@ -5494,6 +5719,13 @@ export async function handleOrderRoutes(
     if (typeof patch.paymentStatus === 'string') {
       if (!VALID_PAYMENT_STATUSES.has(patch.paymentStatus as PaymentStatusValue)) {
         return jsonError('Invalid payment status.', 400, 'INVALID_PAYMENT_STATUS');
+      }
+      if (isPaymentStatusRegression(prevPayment, patch.paymentStatus)) {
+        return jsonError(
+          `Cannot regress payment status from "${prevPayment}" to "${patch.paymentStatus}".`,
+          409,
+          'INVALID_PAYMENT_TRANSITION',
+        );
       }
       const orderProvider = String(existing.paymentProvider || '').trim().toLowerCase();
       const onlineGatewayProviders = new Set(['razorpay', 'stripe', 'paypal', 'cashfree']);
@@ -5527,6 +5759,17 @@ export async function handleOrderRoutes(
 
     if (typeof patch.fulfillmentNotes === 'string') {
       updated.fulfillmentNotes = patch.fulfillmentNotes.trim().slice(0, 1000);
+    }
+
+    const becameCancelled =
+      updated.fulfillmentStatus === 'cancelled' && prevFulfillment !== 'cancelled';
+    const willRestockOnCancel =
+      becameCancelled &&
+      PRE_DISPATCH_STATUSES.has(prevFulfillment) &&
+      !shouldReleaseReservationInsteadOfRestock(existing) &&
+      !existing.cancellationRestockedAt;
+    if (willRestockOnCancel) {
+      updated.cancellationRestockedAt = nowIso;
     }
 
     const saveRes = await updateAuthoritativeOrder(env, updated);
@@ -5565,19 +5808,27 @@ export async function handleOrderRoutes(
       });
     }
 
-    // Only auto-restock when cancelling a pre-dispatch order; refunds NEVER auto-restock without return approval
-    const becameCancelled =
-      updated.fulfillmentStatus === 'cancelled' && prevFulfillment !== 'cancelled';
+    // Safely handle inventory when cancelling a pre-dispatch order:
+    // - Unpaid online orders only held a reservation -> release reservation (NEVER inflate available stock!)
+    // - Paid/COD pre-dispatch orders -> restock available stock at most ONCE (`cancellationRestockedAt`)
+    // - Refunds NEVER auto-restock without explicit return inspection approval
     if (becameCancelled && PRE_DISPATCH_STATUSES.has(prevFulfillment)) {
-      await applyOrderStockDelta(
-        env,
-        existing.items,
-        1,
-        'Unshipped order cancelled — stock restocked',
-        orderNumber,
-        { id: guard.actor.id, role: guard.actor.role },
-        'restock',
-      );
+      if (shouldReleaseReservationInsteadOfRestock(existing)) {
+        const gwOrderId = String(existing.gatewayOrderId || '').trim();
+        if (gwOrderId) {
+          await releaseStockReservationForPayment(env, gwOrderId, 'Unpaid online order cancelled by admin');
+        }
+      } else if (willRestockOnCancel) {
+        await applyOrderStockDelta(
+          env,
+          existing.items,
+          1,
+          'Unshipped order cancelled — stock restocked',
+          orderNumber,
+          { id: guard.actor.id, role: guard.actor.role },
+          'restock',
+        );
+      }
     }
 
     const becameRefunded =

@@ -292,7 +292,7 @@ export interface WorkerRuntimeState {
   pendingPayments: Map<string, PendingPaymentSession>;
   paymentCreateIdempotency: Map<
     string,
-    { requestHash: string; responseBody: Record<string, unknown>; createdAt: number }
+    { requestHash: string; responseBody: Record<string, unknown> | null; createdAt: number }
   >;
   idempotentOrders: Map<string, IdempotentOrderRecord>;
   customerProfiles: Map<string, Record<string, unknown>>;
@@ -356,7 +356,7 @@ function createInitialRuntimeState(): WorkerRuntimeState {
     pendingPayments: new Map<string, PendingPaymentSession>(),
     paymentCreateIdempotency: new Map<
       string,
-      { requestHash: string; responseBody: Record<string, unknown>; createdAt: number }
+      { requestHash: string; responseBody: Record<string, unknown> | null; createdAt: number }
     >(),
     idempotentOrders: new Map<string, IdempotentOrderRecord>(),
     customerProfiles: new Map<string, Record<string, unknown>>(),
@@ -2515,6 +2515,173 @@ export async function saveIdempotentOrder(
   }
 
   return !isProductionEnv(env);
+}
+
+export type CheckoutIdempotencyClaimResult =
+  | { outcome: 'claimed' }
+  | {
+      outcome: 'replay';
+      orderNumber: string | null;
+      gatewayOrderId: string | null;
+      responsePayload: Record<string, unknown>;
+    }
+  | { outcome: 'conflict' }
+  | { outcome: 'in_progress' }
+  | { outcome: 'error'; error: string };
+
+/**
+ * Atomic cross-instance idempotency claim for online payment checkout (`/api/payments/create-order`).
+ * Uses PostgreSQL `claim_checkout_idempotency_atomic` RPC (Migration 0037) in Supabase mode,
+ * with local in-process lock parity for non-production development & unit tests.
+ */
+export async function claimCheckoutIdempotency(
+  env: Env,
+  idempotencyKey: string,
+  requestHash: string,
+  provider?: string | null,
+): Promise<CheckoutIdempotencyClaimResult> {
+  const key = idempotencyKey.trim();
+  const hash = requestHash.trim();
+  if (!key || !hash) return { outcome: 'claimed' };
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(env, 'rpc/claim_checkout_idempotency_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_idempotency_key: key,
+        p_request_hash: hash,
+        p_provider: provider || null,
+        p_ttl_minutes: 120,
+      }),
+    });
+
+    if (res && res.ok) {
+      const rows = (await res.json().catch(() => [])) as Array<{
+        outcome?: string;
+        order_number?: string | null;
+        gateway_order_id?: string | null;
+        response_payload?: Record<string, unknown> | null;
+      }>;
+      const row = Array.isArray(rows) ? rows[0] : rows;
+      if (row?.outcome === 'claimed') return { outcome: 'claimed' };
+      if (row?.outcome === 'conflict') return { outcome: 'conflict' };
+      if (row?.outcome === 'in_progress') return { outcome: 'in_progress' };
+      if (row?.outcome === 'replay' && row.response_payload && typeof row.response_payload === 'object') {
+        return {
+          outcome: 'replay',
+          orderNumber: row.order_number || null,
+          gatewayOrderId: row.gateway_order_id || null,
+          responsePayload: row.response_payload,
+        };
+      }
+      return { outcome: 'error', error: 'Unexpected checkout idempotency response.' };
+    }
+
+    const inspected = await inspectSupabaseError(
+      'claim_checkout_idempotency_atomic',
+      res,
+      'Could not verify checkout idempotency state.',
+    );
+    // In production, NEVER silently fall back to isolate-local memory if DB idempotency fails
+    if (isProductionEnv(env)) {
+      return { outcome: 'error', error: inspected.safeMessage };
+    }
+  }
+
+  // Local dev / unit-test parity
+  const nowMs = Date.now();
+  for (const [k, v] of runtimeState.paymentCreateIdempotency.entries()) {
+    if (nowMs - v.createdAt > 120 * 60 * 1000) {
+      runtimeState.paymentCreateIdempotency.delete(k);
+    }
+  }
+  const existing = runtimeState.paymentCreateIdempotency.get(key);
+  if (existing) {
+    if (existing.requestHash !== hash) {
+      return { outcome: 'conflict' };
+    }
+    if (existing.responseBody && typeof existing.responseBody === 'object') {
+      const rb = existing.responseBody as Record<string, unknown>;
+      return {
+        outcome: 'replay',
+        orderNumber: typeof rb.orderNumber === 'string' ? rb.orderNumber : null,
+        gatewayOrderId: typeof rb.gatewayOrderId === 'string' ? rb.gatewayOrderId : null,
+        responsePayload: rb,
+      };
+    }
+    if (nowMs - existing.createdAt < 2 * 60 * 1000) {
+      return { outcome: 'in_progress' };
+    }
+  }
+  runtimeState.paymentCreateIdempotency.set(key, {
+    requestHash: hash,
+    responseBody: null,
+    createdAt: nowMs,
+  });
+  return { outcome: 'claimed' };
+}
+
+export async function completeCheckoutIdempotency(
+  env: Env,
+  params: {
+    idempotencyKey: string;
+    requestHash: string;
+    orderNumber: string;
+    gatewayOrderId: string | null;
+    provider: string;
+    responsePayload: Record<string, unknown>;
+  },
+): Promise<boolean> {
+  const key = params.idempotencyKey.trim();
+  const hash = params.requestHash.trim();
+  if (!key || !hash) return true;
+
+  runtimeState.paymentCreateIdempotency.set(key, {
+    requestHash: hash,
+    responseBody: params.responsePayload,
+    createdAt: Date.now(),
+  });
+
+  if (isSupabaseConfigured(env)) {
+    const res = await supabaseAdminFetch(env, 'rpc/complete_checkout_idempotency_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_idempotency_key: key,
+        p_request_hash: hash,
+        p_order_number: params.orderNumber,
+        p_gateway_order_id: params.gatewayOrderId,
+        p_provider: params.provider,
+        p_response_payload: params.responsePayload,
+      }),
+    });
+    return Boolean(res && res.ok);
+  }
+  return !isProductionEnv(env);
+}
+
+export async function failCheckoutIdempotency(
+  env: Env,
+  idempotencyKey: string,
+  requestHash: string,
+): Promise<void> {
+  const key = idempotencyKey.trim();
+  const hash = requestHash.trim();
+  if (!key || !hash) return;
+
+  const existing = runtimeState.paymentCreateIdempotency.get(key);
+  if (existing && existing.requestHash === hash && !existing.responseBody) {
+    runtimeState.paymentCreateIdempotency.delete(key);
+  }
+
+  if (isSupabaseConfigured(env)) {
+    await supabaseAdminFetch(env, 'rpc/fail_checkout_idempotency_atomic', {
+      method: 'POST',
+      body: JSON.stringify({
+        p_idempotency_key: key,
+        p_request_hash: hash,
+      }),
+    }).catch(() => undefined);
+  }
 }
 
 export async function getPersistedCustomerCart(

@@ -236,9 +236,18 @@ describe('authoritative order pricing and request hashing', () => {
       if (url.includes('/rest/v1/rpc/reserve_stock_atomic')) {
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
+      if (url.includes('/rest/v1/rpc/bind_stock_reservation_gateway_order')) {
+        return new Response(JSON.stringify(1), { status: 200 });
+      }
       if (url.includes('/rest/v1/rpc/create_order_atomic')) {
         return new Response(
           JSON.stringify([{ order_id: '00000000-0000-0000-0000-000000000111', order_number: 'MKT-2026-AUTH', was_duplicate: false, conflict: false }]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/rest/v1/orders?')) {
+        return new Response(
+          JSON.stringify([{ id: '00000000-0000-0000-0000-000000000111', order_number: 'MKT-2026-AUTH' }]),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
