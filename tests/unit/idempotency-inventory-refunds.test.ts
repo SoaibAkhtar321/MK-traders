@@ -237,7 +237,7 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
 
   it('handles variant reservation concurrency, expiry, failure release, and capture commit', async () => {
     const env = makeDevEnv();
-    const key = 'prod-honey-forest::v-hny-for-25kg';
+    const key = 'test-prod-honey-forest::v-hny-for-25kg';
     runtimeState.stockLedger.set(key, {
       available: 2,
       reserved: 0,
