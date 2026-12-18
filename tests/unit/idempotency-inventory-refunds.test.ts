@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PRODUCTS } from '../fixtures/legacyProducts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PRODUCTS, seedTestProducts } from '../fixtures/isolatedProducts';
 import { hmacSha256Hex } from '../../worker/lib/crypto';
 import {
   beginWebhookProcessing,
@@ -78,7 +78,7 @@ function makeCodOrderRequest(opts: {
       orderNotes: opts.orderNotes || '',
       items: [
         {
-          productId: opts.productId || 'prod-honey-forest',
+          productId: opts.productId || 'test-prod-honey-forest',
           variantId: opts.variantId || 'v-hny-for-25kg',
           quantity: opts.quantity ?? 1,
         },
@@ -86,6 +86,10 @@ function makeCodOrderRequest(opts: {
     }),
   });
 }
+
+beforeEach(() => {
+  seedTestProducts();
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -151,9 +155,9 @@ describe('order idempotency (local worker runtime)', () => {
   it('allows clean retry with the same Idempotency-Key after an earlier failed attempt', async () => {
     const env = makeDevEnv();
     const key = `idem_retry_after_fail_${Date.now()}`;
-    const honey = PRODUCTS.find((p) => p.id === 'prod-honey-forest')!;
+    const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-forest')!;
     runtimeState.products.push({ ...honey, stockQuantity: 0 });
-    runtimeState.stockLedger.set('prod-honey-forest', {
+    runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 0,
       reserved: 0,
       sold: 0,
@@ -173,7 +177,7 @@ describe('order idempotency (local worker runtime)', () => {
 
     // Restock product and retry with the exact same Idempotency-Key
     runtimeState.products[0].stockQuantity = 5;
-    runtimeState.stockLedger.set('prod-honey-forest', {
+    runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 5,
       reserved: 0,
       sold: 0,
@@ -195,9 +199,9 @@ describe('order idempotency (local worker runtime)', () => {
 describe('inventory concurrency, reservations, cancellation vs refund restock rules', () => {
   it('allows only 1 winner when concurrent buyers purchase the final remaining unit', async () => {
     const env = makeDevEnv();
-    const honey = PRODUCTS.find((p) => p.id === 'prod-honey-forest')!;
+    const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-forest')!;
     runtimeState.products.push({ ...honey, stockQuantity: 1 });
-    runtimeState.stockLedger.set('prod-honey-forest', {
+    runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 1,
       reserved: 0,
       sold: 0,
@@ -227,7 +231,7 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
     const statuses = results.map((r) => r?.status);
     expect(statuses.filter((s) => s === 201).length).toBe(1);
     expect(statuses.filter((s) => s === 409).length).toBe(2);
-    expect(runtimeState.stockLedger.get('prod-honey-forest')?.available).toBe(0);
+    expect(runtimeState.stockLedger.get('test-prod-honey-forest')?.available).toBe(0);
     expect(runtimeState.orders.length).toBe(1);
   });
 
@@ -243,7 +247,7 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
       returned: 0,
     });
 
-    const items = [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 2 }];
+    const items = [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 2 }];
 
     // Concurrent reservations for all 2 units -> only 1 succeeds
     const [r1, r2] = await Promise.all([
@@ -259,7 +263,7 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
     winnerRsv.expiresAt = Date.now() - 10_000;
 
     const r3 = await reserveStockForPendingPayment(env, 'gw_ord_3', 'MKT-RSV-3', [
-      { productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 1 },
+      { productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 1 },
     ]);
     expect(r3.ok).toBe(true);
     expect(runtimeState.stockLedger.get(key)?.reserved).toBe(1);
@@ -271,7 +275,7 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
 
     // Reserve and commit on capture deducts available & records sold
     const r4 = await reserveStockForPendingPayment(env, 'gw_ord_4', 'MKT-RSV-4', [
-      { productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 1 },
+      { productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 1 },
     ]);
     expect(r4.ok).toBe(true);
     const commit = await commitStockReservationForPayment(env, 'gw_ord_4');
@@ -284,7 +288,7 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
   it('handles unlimited (null) stock products cleanly without negative errors', async () => {
     const env = makeDevEnv();
     const res = await reserveStockForPendingPayment(env, 'gw_unlimited', 'MKT-UNL-1', [
-      { productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 },
+      { productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 },
     ]);
     expect(res.ok).toBe(true);
   });
@@ -295,9 +299,9 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
       SUPABASE_SERVICE_ROLE_KEY: '',
     });
 
-    const honey = PRODUCTS.find((p) => p.id === 'prod-honey-forest')!;
+    const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-forest')!;
     runtimeState.products.push({ ...honey, stockQuantity: 10 });
-    runtimeState.stockLedger.set('prod-honey-forest', {
+    runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 10,
       reserved: 0,
       sold: 0,
@@ -309,24 +313,24 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
     // Deduct 3 units for an order
     const deduct = await applyOrderStockDelta(
       env,
-      [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 3 }],
+      [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 3 }],
       -1,
       'Order placed',
       'MKT-CAN-1',
     );
     expect(deduct.ok).toBe(true);
-    expect(runtimeState.stockLedger.get('prod-honey-forest')?.available).toBe(7);
+    expect(runtimeState.stockLedger.get('test-prod-honey-forest')?.available).toBe(7);
 
     // Pre-dispatch cancellation restocks the 3 units
     const restock = await applyOrderStockDelta(
       env,
-      [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 3 }],
+      [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 3 }],
       1,
       'Pre-dispatch cancellation',
       'MKT-CAN-1',
     );
     expect(restock.ok).toBe(true);
-    expect(runtimeState.stockLedger.get('prod-honey-forest')?.available).toBe(10);
+    expect(runtimeState.stockLedger.get('test-prod-honey-forest')?.available).toBe(10);
   });
 });
 
@@ -507,7 +511,7 @@ describe('payment refunds, two-phase webhook retries, out-of-order events, and l
       refundedINR: 0,
       currency: 'INR',
       customer: { fullName: 'Refund Buyer', email: 'buyer@mktraders.in', phone: '+91 98765 43210' },
-      items: [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 2 }],
+      items: [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 2 }],
       createdAt: new Date().toISOString(),
     };
 
@@ -757,7 +761,7 @@ describe('database error response sanitization', () => {
   it('never leaks raw PostgreSQL/PostgREST SQL errors in product creation responses', async () => {
     const env = makeDevEnv({
       APP_ENV: 'production',
-      SESSION_SECRET: 'prod-session-secret-0123456789abcdef',
+      SESSION_SECRET: 'test-prod-session-secret-0123456789abcdef',
       SUPABASE_URL: 'https://test.supabase.co',
       SUPABASE_ANON_KEY: 'anon-test',
       SUPABASE_SERVICE_ROLE_KEY: 'srv-test',
@@ -829,13 +833,13 @@ describe('database error response sanitization', () => {
   it('never leaks raw PostgreSQL errors in order creation RPC failures', async () => {
     const env = makeDevEnv({
       APP_ENV: 'production',
-      SESSION_SECRET: 'prod-session-secret-0123456789abcdef',
+      SESSION_SECRET: 'test-prod-session-secret-0123456789abcdef',
       TURNSTILE_SECRET_KEY: 'turnstile-test-secret',
       SUPABASE_URL: 'https://test.supabase.co',
       SUPABASE_SERVICE_ROLE_KEY: 'srv-test',
     });
 
-    const honey = PRODUCTS.find((p) => p.id === 'prod-honey-forest')!;
+    const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-forest')!;
     let hitCreateOrderRpc = false;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
@@ -880,7 +884,7 @@ describe('database error response sanitization', () => {
         acceptedTerms: true,
         turnstileToken: 'valid-turnstile-token',
         customer: VALID_CUSTOMER,
-        items: [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 1 }],
+        items: [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 1 }],
       }),
     });
 
