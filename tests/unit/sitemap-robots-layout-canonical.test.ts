@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import nextConfig from '../../next.config';
 import robots from '../../src/app/robots';
@@ -16,7 +18,19 @@ import {
   getSiteUrl,
   resolveCanonicalUrl,
 } from '../../src/lib/seo';
+import {
+  DEFAULT_LAYOUT_CATALOG_LIMIT,
+  getAllPublishedServerCatalog,
+  getServerApprovedProductReviews,
+  getServerCatalog,
+} from '../../src/lib/server/catalog';
 import { resolveCanonicalDomainRedirect } from '../../worker/lib/canonicalRedirect';
+import {
+  applyPreviewNoIndexHeader,
+  isNonIndexablePreviewHost,
+  PREVIEW_DISALLOW_ROBOTS_TXT,
+  resolvePreviewRobotsResponse,
+} from '../../worker/lib/previewIndexingGuard';
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -132,11 +146,38 @@ describe('Canonical domain https://mktraders.cc & redirect enforcement', () => {
     );
     expect(cfVisitorHttps).toBeNull();
 
-    const postWwwRes = resolveCanonicalDomainRedirect(
-      new Request('https://www.mktraders.cc/api/contact', { method: 'POST' }),
+    const headLegacyRes = resolveCanonicalDomainRedirect(
+      new Request('https://mktraders.in/shop?category=rice', { method: 'HEAD' }),
     );
-    expect(postWwwRes?.status).toBe(308);
-    expect(postWwwRes?.headers.get('Location')).toBe('https://mktraders.cc/api/contact');
+    expect(headLegacyRes?.status).toBe(301);
+    expect(headLegacyRes?.headers.get('Location')).toBe('https://mktraders.cc/shop?category=rice');
+
+    // Non-GET/HEAD requests, webhooks, APIs, auth/OAuth callbacks, and payment callbacks never redirect
+    expect(
+      resolveCanonicalDomainRedirect(
+        new Request('https://www.mktraders.cc/api/contact', { method: 'POST' }),
+      ),
+    ).toBeNull();
+    expect(
+      resolveCanonicalDomainRedirect(
+        new Request('https://www.mktraders.cc/api/payments/webhook/razorpay', { method: 'POST' }),
+      ),
+    ).toBeNull();
+    expect(
+      resolveCanonicalDomainRedirect(
+        new Request('https://www.mktraders.cc/api/catalog', { method: 'GET' }),
+      ),
+    ).toBeNull();
+    expect(
+      resolveCanonicalDomainRedirect(
+        new Request('https://www.mktraders.cc/auth/callback?code=pkce-123', { method: 'GET' }),
+      ),
+    ).toBeNull();
+    expect(
+      resolveCanonicalDomainRedirect(
+        new Request('https://www.mktraders.cc/payment?session_id=cs_test_1', { method: 'GET' }),
+      ),
+    ).toBeNull();
 
     expect(
       resolveCanonicalDomainRedirect(new Request('https://mktraders.cc/sitemap.xml')),
@@ -265,5 +306,156 @@ describe('Production XML Sitemap and robots.txt', () => {
     }
     expect(disallow).not.toContain('/_next/');
     expect(disallow).not.toContain('/assets/');
+  });
+});
+
+describe('Bounded layout catalog vs paginated sitemap & exact reviews', () => {
+  it('caps getServerCatalog() for root layout hydration while getAllPublishedServerCatalog() paginates all published rows', async () => {
+    process.env.APP_ENV = 'production';
+    process.env.SUPABASE_URL = 'https://testproj.supabase.co';
+    process.env.SUPABASE_ANON_KEY = 'anon-key-test';
+
+    const makeRows = (count: number, offset: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `p-${offset + idx}`,
+        slug: `product-${offset + idx}`,
+        name: `Product ${offset + idx}`,
+        category_slug: 'rice',
+        status: 'published',
+        updated_at: '2026-10-01T10:00:00.000Z',
+        payload: {
+          variants: [
+            {
+              id: `v-${offset + idx}`,
+              label: '1 kg',
+              sellingUnit: 'kg',
+              weightOrSize: '1 kg',
+              priceINR: 150,
+              sku: `SKU-${offset + idx}`,
+              minOrderQty: 1,
+              inStock: true,
+            },
+          ],
+        },
+      }));
+
+    const productFetchUrls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : String(input);
+      if (url.includes('/rest/v1/products')) {
+        productFetchUrls.push(url);
+        const parsed = new URL(url);
+        const limit = Number(parsed.searchParams.get('limit') ?? '0');
+        const offset = Number(parsed.searchParams.get('offset') ?? '0');
+        if (limit === 500 && offset === 0) {
+          return new Response(JSON.stringify(makeRows(500, 0)), { status: 200 });
+        }
+        if (limit === 500 && offset === 500) {
+          return new Response(JSON.stringify(makeRows(30, 500)), { status: 200 });
+        }
+        return new Response(JSON.stringify(makeRows(Math.min(limit, 10), offset)), { status: 200 });
+      }
+      if (url.includes('/rest/v1/categories')) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response('[]', { status: 200 });
+    });
+
+    const layoutSnapshot = await getServerCatalog();
+    expect(productFetchUrls).toHaveLength(1);
+    expect(productFetchUrls[0]).toContain(`limit=${DEFAULT_LAYOUT_CATALOG_LIMIT}`);
+    expect(layoutSnapshot.length).toBeLessThanOrEqual(DEFAULT_LAYOUT_CATALOG_LIMIT);
+
+    productFetchUrls.length = 0;
+    const fullSnapshot = await getAllPublishedServerCatalog();
+    expect(productFetchUrls).toHaveLength(2);
+    expect(fullSnapshot).toHaveLength(530);
+  });
+
+  it('computes exact reviewCount and averageRating across >50 approved reviews via Content-Range + pagination', async () => {
+    process.env.SUPABASE_URL = 'https://testproj.supabase.co';
+    process.env.SUPABASE_ANON_KEY = 'anon-key-test';
+
+    const first50 = Array.from({ length: 50 }, (_, idx) => ({
+      id: `rev-${idx}`,
+      product_id: 'prod-1',
+      reviewer_name: `Buyer ${idx}`,
+      rating: 5,
+      title: 'Great',
+      body: 'Very good',
+      verified_purchase: true,
+      created_at: '2026-10-01T10:00:00.000Z',
+    }));
+    const remaining20Ratings = Array.from({ length: 20 }, () => ({ rating: 3 }));
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : String(input);
+      if (url.includes('limit=50')) {
+        return new Response(JSON.stringify(first50), {
+          status: 200,
+          headers: { 'content-range': '0-49/70' },
+        });
+      }
+      if (url.includes('select=rating') && url.includes('offset=50')) {
+        return new Response(JSON.stringify(remaining20Ratings), { status: 200 });
+      }
+      return new Response('[]', { status: 200 });
+    });
+
+    const summary = await getServerApprovedProductReviews('prod-1');
+    expect(summary.reviewCount).toBe(70);
+    // (50 * 5 + 20 * 3) / 70 = 310 / 70 = 4.428... -> 4.4
+    expect(summary.averageRating).toBe(4.4);
+    expect(summary.reviews).toHaveLength(50);
+  });
+});
+
+describe('Preview / workers.dev / staging indexing protection & worker exports', () => {
+  it('blocks indexing on *.workers.dev, *.run.app, and non-production hosts while leaving https://mktraders.cc indexable', () => {
+    expect(isNonIndexablePreviewHost('mk-traders.workers.dev', { APP_ENV: 'production' })).toBe(true);
+    expect(isNonIndexablePreviewHost('mk-traders-dev.workers.dev', { APP_ENV: 'development' })).toBe(true);
+    expect(isNonIndexablePreviewHost('mk-traders-staging.workers.dev', { APP_ENV: 'staging' })).toBe(true);
+    expect(isNonIndexablePreviewHost('ais-dev-preview.asia-east1.run.app', { APP_ENV: 'production' })).toBe(true);
+    expect(isNonIndexablePreviewHost('staging.mktraders.cc', { APP_ENV: 'staging' })).toBe(true);
+    expect(isNonIndexablePreviewHost('mktraders.cc', { APP_ENV: 'production' })).toBe(false);
+
+    const previewRobots = resolvePreviewRobotsResponse(
+      new Request('https://mk-traders-dev.workers.dev/robots.txt'),
+      { APP_ENV: 'development' },
+    );
+    expect(previewRobots?.status).toBe(200);
+    expect(previewRobots?.headers.get('X-Robots-Tag')).toBe('noindex, nofollow');
+
+    const prodRobots = resolvePreviewRobotsResponse(
+      new Request('https://mktraders.cc/robots.txt'),
+      { APP_ENV: 'production' },
+    );
+    expect(prodRobots).toBeNull();
+
+    const prodHtml = applyPreviewNoIndexHeader(
+      new Request('https://mktraders.cc/shop'),
+      new Response('<html></html>', { status: 200 }),
+      { APP_ENV: 'production' },
+    );
+    expect(prodHtml.headers.get('X-Robots-Tag')).toBeNull();
+
+    const workersDevHtml = applyPreviewNoIndexHeader(
+      new Request('https://mk-traders.workers.dev/shop'),
+      new Response('<html></html>', { status: 200 }),
+      { APP_ENV: 'production' },
+    );
+    expect(workersDevHtml.headers.get('X-Robots-Tag')).toBe('noindex, nofollow');
+    expect(PREVIEW_DISALLOW_ROBOTS_TXT).toBe('User-agent: *\nDisallow: /\n');
+  });
+
+  it('exports only OpenNext required classes from worker/open-next-entry.ts (not resolveCanonicalDomainRedirect)', () => {
+    const entrySrc = fs.readFileSync(
+      path.join(process.cwd(), 'worker', 'open-next-entry.ts'),
+      'utf8',
+    );
+    expect(entrySrc).toContain(
+      'export { BucketCachePurge, DOQueueHandler, DOShardedTagCache };',
+    );
+    expect(entrySrc).not.toMatch(/export\s*\{[^}]*resolveCanonicalDomainRedirect[^}]*\}/);
   });
 });

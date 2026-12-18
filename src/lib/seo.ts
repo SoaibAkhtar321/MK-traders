@@ -228,14 +228,14 @@ export function buildPageMetadata({
 /**
  * Generates Organization / LocalBusiness JSON-LD from live business settings.
  * Strictly omits email, telephone, address, contactPoint, hours, and sameAs whenever values
- * are empty, unverified, or placeholders.
+ * are empty, unverified, or placeholders, and never publishes personal names or hardcoded
+ * address subfields that could conflict with admin-configured address updates.
  */
 export function buildOrganizationJsonLd(
   settings?: Partial<BusinessSettings>,
 ): Record<string, unknown> {
   const siteUrl = getSiteUrl();
   const brandName = sanitizeBusinessValue(settings?.brandName) || BUSINESS_CONFIG.brandName;
-  const legalName = sanitizeBusinessValue(BUSINESS_CONFIG.legalNamePlaceholder);
   const gstin = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.gstin);
   const salesEmail = sanitizeBusinessValue(
     settings?.salesEmail ?? DEFAULT_BUSINESS_SETTINGS.salesEmail,
@@ -272,8 +272,6 @@ export function buildOrganizationJsonLd(
           ...(salesEmail ? { email: salesEmail } : {}),
           ...(phoneNumber ? { telephone: phoneNumber } : {}),
           contactType: 'sales',
-          areaServed: ['IN', 'US', 'GB', 'AE', 'SG', 'AU', 'CA', 'JP', 'KW'],
-          availableLanguage: ['English', 'Hindi'],
         }
       : undefined;
 
@@ -281,7 +279,6 @@ export function buildOrganizationJsonLd(
     '@context': 'https://schema.org',
     '@type': ['Organization', 'LocalBusiness'],
     name: brandName,
-    ...(legalName ? { legalName } : {}),
     ...(gstin ? { taxID: gstin } : {}),
     url: siteUrl,
     logo: toAbsoluteUrl('/assets/images/mk_traders_emblem_1796147041374.jpg'),
@@ -320,10 +317,6 @@ export function buildOrganizationJsonLd(
           address: {
             '@type': 'PostalAddress',
             streetAddress: address,
-            addressLocality: 'Rampur',
-            addressRegion: 'Uttar Pradesh',
-            postalCode: '244927',
-            addressCountry: 'IN',
           },
         }
       : {}),
@@ -338,14 +331,6 @@ export function buildWebSiteJsonLd(): Record<string, unknown> {
     '@type': 'WebSite',
     name: BUSINESS_CONFIG.brandName,
     url: siteUrl,
-    potentialAction: {
-      '@type': 'SearchAction',
-      target: {
-        '@type': 'EntryPoint',
-        urlTemplate: `${siteUrl}/search?q={search_term_string}`,
-      },
-      'query-input': 'required name=search_term_string',
-    },
   };
 }
 
@@ -420,7 +405,7 @@ export function buildProductJsonLd(
     product.availability === 'out_of_stock' || allVariantsOutOfStock
       ? 'https://schema.org/OutOfStock'
       : product.availability === 'bulk_enquiry'
-      ? 'https://schema.org/PreOrder'
+      ? undefined
       : 'https://schema.org/InStock';
 
   const offers =
@@ -434,25 +419,28 @@ export function buildProductJsonLd(
           lowPrice,
           highPrice,
           offerCount: pricedVariants.length,
-          availability,
+          ...(availability ? { availability } : {}),
           url: productUrl,
-          offers: pricedVariants.map((variant) => ({
-            '@type': 'Offer',
-            sku: variant.sku || firstSku,
-            priceCurrency: 'INR',
-            price: variant.priceINR,
-            availability:
+          offers: pricedVariants.map((variant) => {
+            const variantAvailability =
               product.availability === 'out_of_stock' || variant.inStock === false
                 ? 'https://schema.org/OutOfStock'
                 : product.availability === 'bulk_enquiry'
-                ? 'https://schema.org/PreOrder'
-                : 'https://schema.org/InStock',
-            url: productUrl,
-            seller: {
-              '@type': 'Organization',
-              name: BUSINESS_CONFIG.brandName,
-            },
-          })),
+                ? undefined
+                : 'https://schema.org/InStock';
+            return {
+              '@type': 'Offer',
+              sku: variant.sku || firstSku,
+              priceCurrency: 'INR',
+              price: variant.priceINR,
+              ...(variantAvailability ? { availability: variantAvailability } : {}),
+              url: productUrl,
+              seller: {
+                '@type': 'Organization',
+                name: BUSINESS_CONFIG.brandName,
+              },
+            };
+          }),
         }
       : lowPrice !== undefined
       ? {
@@ -460,7 +448,7 @@ export function buildProductJsonLd(
           sku: firstSku,
           priceCurrency: 'INR',
           price: lowPrice,
-          availability,
+          ...(availability ? { availability } : {}),
           url: productUrl,
           seller: {
             '@type': 'Organization',

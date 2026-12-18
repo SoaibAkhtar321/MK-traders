@@ -18,11 +18,10 @@ export async function GET(): Promise<Response> {
   const [settings, categories, products] = await Promise.all([
     getServerBusinessSettings(),
     getServerCategories(),
-    getServerCatalog(),
+    getServerCatalog({ limit: 24 }),
   ]);
 
   const brandName = sanitizeBusinessValue(settings.brandName) || 'MK Traders';
-  const legalName = sanitizeBusinessValue(BUSINESS_CONFIG.legalNamePlaceholder);
   const gstin = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.gstin);
   const iec = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.iec);
   const udyam = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.msme);
@@ -54,7 +53,7 @@ export async function GET(): Promise<Response> {
       (cat) => `- [${cat.name}](${siteUrl}/category/${cat.slug}): ${cat.tagline}`,
     ),
     '',
-    `## Featured Published Products (${products.length} total)`,
+    `## Featured Published Products`,
     ...products.slice(0, 24).map((p) => {
       const prices = p.variants.map((v) => v.priceINR).filter((n) => Number.isFinite(n) && n > 0);
       const minPrice = prices.length > 0 ? Math.min(...prices) : null;
@@ -72,7 +71,6 @@ export async function GET(): Promise<Response> {
   ];
 
   const contactLines: string[] = [];
-  if (legalName) contactLines.push(`- Legal Entity: ${legalName}`);
   if (gstin) contactLines.push(`- GSTIN: ${gstin}`);
   if (iec) contactLines.push(`- Import Export Code (IEC): ${iec}`);
   if (udyam) contactLines.push(`- Udyam Registration (MSME): ${udyam}`);

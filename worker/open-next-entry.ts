@@ -4,10 +4,14 @@ import openNextWorker, {
   DOShardedTagCache,
 } from '../.open-next/worker.js';
 import { resolveCanonicalDomainRedirect } from './lib/canonicalRedirect';
+import {
+  applyPreviewNoIndexHeader,
+  resolvePreviewRobotsResponse,
+} from './lib/previewIndexingGuard';
 import workerHandler from './index';
 import type { Env } from './types';
 
-export { BucketCachePurge, DOQueueHandler, DOShardedTagCache, resolveCanonicalDomainRedirect };
+export { BucketCachePurge, DOQueueHandler, DOShardedTagCache };
 
 const cloudflareUnifiedEntry = {
   async fetch(
@@ -20,12 +24,19 @@ const cloudflareUnifiedEntry = {
       return canonicalRedirect;
     }
 
+    const previewRobots = resolvePreviewRobotsResponse(request, env);
+    if (previewRobots) {
+      return previewRobots;
+    }
+
     const pathname = new URL(request.url).pathname;
     const externalApiUrl = typeof env.API_WORKER_URL === 'string' ? env.API_WORKER_URL.trim() : '';
-    if ((pathname === '/api' || pathname.startsWith('/api/')) && !externalApiUrl) {
-      return workerHandler.fetch(request, env, ctx);
-    }
-    return openNextWorker.fetch(request, env, ctx);
+    const response =
+      (pathname === '/api' || pathname.startsWith('/api/')) && !externalApiUrl
+        ? await workerHandler.fetch(request, env, ctx)
+        : await openNextWorker.fetch(request, env, ctx);
+
+    return applyPreviewNoIndexHeader(request, response, env);
   },
 
   async scheduled(

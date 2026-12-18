@@ -88,21 +88,40 @@ describe('Technical & On-Page SEO helpers (src/lib/seo.ts)', () => {
     expect(filteredMeta.other).toEqual({ 'product:price:currency': 'INR' });
   });
 
-  it('builds valid Organization + LocalBusiness JSON-LD with ISO country codes and omits placeholder contacts', () => {
+  it('builds valid Organization + LocalBusiness JSON-LD without personal legal names, unverified areas/languages, hardcoded address subfields, or placeholders', () => {
     const orgLd = buildOrganizationJsonLd();
     expect(orgLd['@type']).toEqual(['Organization', 'LocalBusiness']);
+    expect(orgLd.name).toBe('MK Traders');
+    expect(orgLd.legalName).toBeUndefined();
     expect(orgLd.url).toBe('https://mktraders.cc');
     expect(orgLd.logo).toBe('https://mktraders.cc/assets/images/mk_traders_emblem_1796147041374.jpg');
     expect(orgLd.image).toBe(
       'https://mktraders.cc/assets/images/storefront_dual_proprietor_banner_1796926801319.jpg',
     );
 
-    const contactPoint = orgLd.contactPoint as { areaServed?: string[] };
-    expect(contactPoint?.areaServed).toBeTruthy();
-    expect(contactPoint?.areaServed).not.toContain('EU');
-    for (const code of contactPoint?.areaServed ?? []) {
-      expect(code).toMatch(/^[A-Z]{2}$/);
-    }
+    const contactPoint = orgLd.contactPoint as Record<string, unknown> | undefined;
+    expect(contactPoint).toMatchObject({
+      '@type': 'ContactPoint',
+      contactType: 'sales',
+    });
+    expect(contactPoint?.areaServed).toBeUndefined();
+    expect(contactPoint?.availableLanguage).toBeUndefined();
+
+    const defaultAddress = orgLd.address as Record<string, unknown> | undefined;
+    expect(defaultAddress?.['@type']).toBe('PostalAddress');
+    expect(typeof defaultAddress?.streetAddress).toBe('string');
+    expect(defaultAddress?.addressLocality).toBeUndefined();
+    expect(defaultAddress?.addressRegion).toBeUndefined();
+    expect(defaultAddress?.postalCode).toBeUndefined();
+    expect(defaultAddress?.addressCountry).toBeUndefined();
+
+    const customAddressLd = buildOrganizationJsonLd({
+      address: 'Plot 14, Trade Market, Moradabad, Uttar Pradesh',
+    });
+    expect(customAddressLd.address).toEqual({
+      '@type': 'PostalAddress',
+      streetAddress: 'Plot 14, Trade Market, Moradabad, Uttar Pradesh',
+    });
 
     const withPlaceholders = buildOrganizationJsonLd({
       salesEmail: 'info@example.com',
@@ -116,18 +135,11 @@ describe('Technical & On-Page SEO helpers (src/lib/seo.ts)', () => {
     expect(withPlaceholders.openingHoursSpecification).toBeUndefined();
   });
 
-  it('builds WebSite JSON-LD with SearchAction EntryPoint target', () => {
+  it('builds WebSite JSON-LD without SearchAction since /search is disallowed/noindexed', () => {
     const siteLd = buildWebSiteJsonLd();
     expect(siteLd['@type']).toBe('WebSite');
     expect(siteLd.url).toBe('https://mktraders.cc');
-    expect(siteLd.potentialAction).toMatchObject({
-      '@type': 'SearchAction',
-      target: {
-        '@type': 'EntryPoint',
-        urlTemplate: 'https://mktraders.cc/search?q={search_term_string}',
-      },
-      'query-input': 'required name=search_term_string',
-    });
+    expect(siteLd.potentialAction).toBeUndefined();
   });
 
   it('builds strictly truthful Product JSON-LD with AggregateOffer/Offer, real availability, and no fake ratings', () => {
@@ -239,6 +251,27 @@ describe('Technical & On-Page SEO helpers (src/lib/seo.ts)', () => {
       ratingValue: 5,
       reviewCount: 1,
     });
+
+    const bulkEnquiryProduct = {
+      ...PRODUCTS[0],
+      availability: 'bulk_enquiry' as const,
+      variants: [
+        {
+          id: 'v-bulk',
+          label: '100 kg Lot',
+          sellingUnit: 'lot',
+          weightOrSize: '100 kg',
+          priceINR: 8500,
+          sku: 'SKU-BULK',
+          minOrderQty: 1,
+          inStock: true,
+        },
+      ],
+    };
+    const bulkLd = buildProductJsonLd(bulkEnquiryProduct);
+    const bulkOffer = bulkLd.offers as { availability?: string };
+    expect(bulkOffer.availability).toBeUndefined();
+    expect(JSON.stringify(bulkLd)).not.toContain('PreOrder');
   });
 
   it('builds WebPage and Categories CollectionPage JSON-LD with canonical URLs', () => {
@@ -350,5 +383,19 @@ describe('Route Metadata, Private Noindex Headers, and View Hygiene', () => {
       'Shop quality rice, natural honey, spices, clothing, copper and brass utensils, and gate hardware at MK Traders. Explore retail and wholesale products with bulk enquiry and delivery across India.',
     );
     expect(homePageModule.metadata.alternates?.canonical).toBe('https://mktraders.cc/');
+  });
+
+  it('does not wrap category, product, contact, shop, or search routes in outer Suspense fallback H1 shells', () => {
+    for (const relPath of [
+      'src/app/category/[slug]/page.tsx',
+      'src/app/product/[slug]/page.tsx',
+      'src/app/contact/page.tsx',
+      'src/app/shop/page.tsx',
+      'src/app/search/page.tsx',
+    ]) {
+      const source = fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+      expect(source).not.toContain('<h1');
+      expect(source).not.toContain('<Suspense');
+    }
   });
 });

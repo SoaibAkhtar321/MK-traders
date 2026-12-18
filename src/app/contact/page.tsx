@@ -1,4 +1,3 @@
-import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { JsonLd } from '../../components/JsonLd';
 import { ContactPage } from '../../views/ContactPage';
@@ -37,23 +36,7 @@ export default function Page() {
           ]),
         ]}
       />
-      <Suspense
-        fallback={
-          <section className="bg-[#102B24] text-[#F6F1E7] border-b border-[#C4A46A]/25">
-            <div className="mk-container py-14 sm:py-16">
-              <p className="eyebrow-label text-[#F0D89B] mb-2">Retail · Wholesale · Export Desk</p>
-              <h1 className="font-serif text-4xl sm:text-5xl font-semibold text-white mb-4">
-                Contact MK Traders
-              </h1>
-              <p className="text-sm sm:text-base text-[#EAF1EC] max-w-2xl leading-relaxed">
-                {CONTACT_DESCRIPTION}
-              </p>
-            </div>
-          </section>
-        }
-      >
-        <ContactPage />
-      </Suspense>
+      <ContactPage />
     </>
   );
 }

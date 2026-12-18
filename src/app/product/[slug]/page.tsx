@@ -1,5 +1,3 @@
-import { Suspense } from 'react';
-import Link from 'next/link';
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { JsonLd } from '../../../components/JsonLd';
@@ -12,15 +10,15 @@ import {
 } from '../../../lib/seo';
 import {
   getServerApprovedProductReviews,
-  getServerCatalog,
   getServerProductBySlug,
+  getServerPublishedProductSlugs,
 } from '../../../lib/server/catalog';
 
 export const revalidate = 120;
 
 export async function generateStaticParams() {
-  const products = await getServerCatalog();
-  return products.map((product) => ({ slug: product.slug }));
+  const slugs = await getServerPublishedProductSlugs();
+  return slugs.map((slug) => ({ slug }));
 }
 
 export async function generateMetadata({
@@ -105,50 +103,10 @@ export default async function Page({
     jsonLdItems.push(buildFaqJsonLd(validFaqs));
   }
 
-  const validPrices = product.variants
-    .map((v) => v.priceINR)
-    .filter((n) => Number.isFinite(n) && n > 0);
-  const startingPriceINR = validPrices.length > 0 ? Math.min(...validPrices) : null;
-
   return (
     <>
       <JsonLd data={jsonLdItems} />
-      <Suspense
-        fallback={
-          <div className="min-h-[85vh] bg-[#F8F6F1] py-6">
-            <div className="mk-container space-y-4">
-              <nav aria-label="Breadcrumb" className="text-xs text-[#2E352D] flex items-center gap-2">
-                <Link href="/" className="hover:text-[#173F32]">Home</Link>
-                <span aria-hidden="true">/</span>
-                <Link href={`/category/${product.category}`} className="hover:text-[#173F32]">
-                  {product.categoryName}
-                </Link>
-                <span aria-hidden="true">/</span>
-                <span className="font-semibold text-[#141914]">{product.name}</span>
-              </nav>
-              <div className="bg-white rounded-2xl border border-[#E6E0D4] p-6 space-y-3">
-                <p className="text-xs font-semibold text-[#6B4C1A]">{product.categoryName}</p>
-                <h1 className="text-xl sm:text-2xl lg:text-[1.75rem] font-bold text-[#1F241E] leading-snug">
-                  {product.name}
-                </h1>
-                {product.shortSubtitle && (
-                  <p className="text-sm text-[#262D25]">{product.shortSubtitle}</p>
-                )}
-                {startingPriceINR !== null && (
-                  <p className="text-xl font-bold text-[#173F32]">
-                    ₹{startingPriceINR.toLocaleString('en-IN')}
-                  </p>
-                )}
-                {product.description && (
-                  <p className="text-sm text-[#262D25] leading-relaxed">{product.description}</p>
-                )}
-              </div>
-            </div>
-          </div>
-        }
-      >
-        <ProductDetailPage slug={product.slug} />
-      </Suspense>
+      <ProductDetailPage slug={product.slug} initialProduct={product} />
     </>
   );
 }

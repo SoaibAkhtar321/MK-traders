@@ -1,6 +1,6 @@
 import type { MetadataRoute } from 'next';
 import { getSiteUrl } from '../lib/seo';
-import { getServerCatalog, getServerCategories } from '../lib/server/catalog';
+import { getAllPublishedServerCatalog, getServerCategories } from '../lib/server/catalog';
 
 // Render dynamically at request time so Cloudflare Workers / OpenNext always serves
 // live Supabase products & categories instead of a stale/empty build-time cache snapshot.
@@ -67,7 +67,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const siteUrl = getSiteUrl();
 
   const [catalogResult, categoriesResult] = await Promise.allSettled([
-    getServerCatalog(),
+    getAllPublishedServerCatalog(),
     getServerCategories(),
   ]);
 

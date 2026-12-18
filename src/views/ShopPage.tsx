@@ -1,10 +1,11 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { type ReadonlyURLSearchParams } from 'next/navigation';
 import { Clock, Heart, Search, SlidersHorizontal, Tag, X } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
+import { SearchParamsSync } from '../components/SearchParamsSync';
 import { SeoHead } from '../components/SeoHead';
 import { useStore } from '../context/StoreContext';
 import { useSearchParamUpdater } from '../lib/navigation';
@@ -24,7 +25,6 @@ type CollectionFilter = 'all' | 'new' | 'popular';
 const PAGE_SIZE = 16;
 
 export function ShopPage() {
-  const searchParams = useSearchParams();
   const setSearchParams = useSearchParamUpdater();
   const {
     products: allProducts,
@@ -42,13 +42,10 @@ export function ShopPage() {
     [managedCategories],
   );
 
-  const initialCategory = (searchParams?.get('category') as CategorySlug | 'all') || 'all';
-  const initialFilter = (searchParams?.get('filter') as CollectionFilter) || 'all';
-
-  const [selectedCategory, setSelectedCategory] = useState<CategorySlug | 'all'>(initialCategory);
-  const [collectionFilter, setCollectionFilter] = useState<CollectionFilter>(initialFilter);
-  const [savedOnly, setSavedOnly] = useState(searchParams?.get('saved') === '1');
-  const [searchQuery, setSearchQuery] = useState(searchParams?.get('q') || '');
+  const [selectedCategory, setSelectedCategory] = useState<CategorySlug | 'all'>('all');
+  const [collectionFilter, setCollectionFilter] = useState<CollectionFilter>('all');
+  const [savedOnly, setSavedOnly] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [priceBand, setPriceBand] = useState<PriceBand>('all');
   const [sortBy, setSortBy] = useState<SortOption>('featured');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -59,24 +56,26 @@ export function ShopPage() {
     setRecentSearches(loadRecentSearches());
   }, []);
 
-  useEffect(() => {
-    setSavedOnly(searchParams?.get('saved') === '1');
-    const urlQuery = searchParams?.get('q') || '';
+  const handleSearchParamsSync = useCallback((sp: ReadonlyURLSearchParams) => {
+    setSavedOnly(sp.get('saved') === '1');
+    const urlQuery = sp.get('q') || '';
     setSearchQuery(urlQuery);
     if (urlQuery.trim()) {
       setRecentSearches(saveRecentSearch(urlQuery));
     }
-    const catParam = (searchParams?.get('category') as CategorySlug | 'all') || 'all';
+    const catParam = (sp.get('category') as CategorySlug | 'all') || 'all';
     setSelectedCategory(catParam);
-    const filterParam = (searchParams?.get('filter') as CollectionFilter) || 'all';
+    const filterParam = (sp.get('filter') as CollectionFilter) || 'all';
     setCollectionFilter(filterParam === 'new' || filterParam === 'popular' ? filterParam : 'all');
     setVisibleCount(PAGE_SIZE);
-  }, [searchParams]);
+  }, []);
 
   const updateQueryParam = (val: string) => {
     setSearchQuery(val);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams?.toString() || '');
+    const next = new URLSearchParams(
+      typeof window !== 'undefined' ? window.location.search : '',
+    );
     if (val.trim()) next.set('q', val.trim());
     else next.delete('q');
     setSearchParams(next);
@@ -94,7 +93,9 @@ export function ShopPage() {
   const handleCategoryChange = (cat: CategorySlug | 'all') => {
     setSelectedCategory(cat);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams?.toString() || '');
+    const next = new URLSearchParams(
+      typeof window !== 'undefined' ? window.location.search : '',
+    );
     if (cat === 'all') next.delete('category');
     else next.set('category', cat);
     setSearchParams(next);
@@ -104,7 +105,9 @@ export function ShopPage() {
     const nextVal = collectionFilter === f ? 'all' : f;
     setCollectionFilter(nextVal);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams?.toString() || '');
+    const next = new URLSearchParams(
+      typeof window !== 'undefined' ? window.location.search : '',
+    );
     if (nextVal === 'all') next.delete('filter');
     else next.set('filter', nextVal);
     setSearchParams(next);
@@ -114,7 +117,9 @@ export function ShopPage() {
     const nextVal = !savedOnly;
     setSavedOnly(nextVal);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams?.toString() || '');
+    const next = new URLSearchParams(
+      typeof window !== 'undefined' ? window.location.search : '',
+    );
     if (nextVal) next.set('saved', '1');
     else next.delete('saved');
     setSearchParams(next);
@@ -381,6 +386,7 @@ export function ShopPage() {
 
   return (
     <div className="bg-[#F8F6F1] pb-12">
+      <SearchParamsSync onChange={handleSearchParamsSync} />
       <SeoHead
         title={seoTitle}
         description={seoDescription}

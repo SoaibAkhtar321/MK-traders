@@ -276,33 +276,131 @@ function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
   };
 }
 
-export async function getServerCatalog(): Promise<Product[]> {
-  const devSeed = PRODUCTS.filter((p) => (p.status || 'published') === 'published');
+export const DEFAULT_LAYOUT_CATALOG_LIMIT = 100;
+const MAX_SINGLE_PAGE_LIMIT = 500;
+const FULL_CATALOG_PAGE_SIZE = 500;
+const FULL_CATALOG_MAX_PRODUCTS = 50_000;
+
+function deduplicatePublishedProducts(items: Product[]): Product[] {
+  const seenIds = new Set<string>();
+  const seenSlugs = new Set<string>();
+  const result: Product[] = [];
+
+  for (const item of items) {
+    if ((item.status || 'published') !== 'published') continue;
+    const idKey = item.id.trim();
+    const slugKey = item.slug.trim().toLowerCase();
+    if (!idKey || !slugKey) continue;
+    if (seenIds.has(idKey) || seenSlugs.has(slugKey)) continue;
+    seenIds.add(idKey);
+    seenSlugs.add(slugKey);
+    result.push(item);
+  }
+  return result;
+}
+
+function parseExactContentRangeTotal(
+  contentRange: string | null,
+  fallbackCount: number,
+): number {
+  if (!contentRange) return fallbackCount;
+  const slashIdx = contentRange.lastIndexOf('/');
+  if (slashIdx < 0) return fallbackCount;
+  const totalPart = contentRange.slice(slashIdx + 1).trim();
+  if (!totalPart || totalPart === '*') return fallbackCount;
+  const parsed = Number(totalPart);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallbackCount;
+}
+
+/**
+ * Lightweight, bounded server catalog fetch intended for RootLayout hydration and summary routes.
+ * Never loads tens of thousands of products per page request.
+ */
+export async function getServerCatalog(options?: { limit?: number }): Promise<Product[]> {
+  const requestedLimit = options?.limit ?? DEFAULT_LAYOUT_CATALOG_LIMIT;
+  const limit = Math.max(1, Math.min(MAX_SINGLE_PAGE_LIMIT, Math.floor(requestedLimit)));
+  const devSeed = deduplicatePublishedProducts(
+    PRODUCTS.filter((p) => (p.status || 'published') === 'published'),
+  ).slice(0, limit);
   const sb = getSupabasePublicConfig();
 
   if (!sb) {
     return isProductionRuntime() ? [] : devSeed;
   }
 
-  const PAGE_SIZE = 500;
-  const MAX_PRODUCTS = 50_000;
+  try {
+    const res = await fetch(
+      `${sb.url}/rest/v1/products?select=*,product_images(*)&status=eq.published&order=updated_at.desc&limit=${limit}&offset=0`,
+      {
+        headers: {
+          apikey: sb.anonKey,
+          Authorization: `Bearer ${sb.anonKey}`,
+        },
+        next: { revalidate: 60, tags: ['catalog', 'products'] },
+      },
+    );
+
+    if (!res.ok) {
+      console.error(`[catalog] getServerCatalog HTTP ${res.status}`);
+      return isProductionRuntime() ? [] : devSeed;
+    }
+
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    if (!Array.isArray(rows)) {
+      return isProductionRuntime() ? [] : devSeed;
+    }
+
+    const hydrated: Product[] = [];
+    for (const row of rows) {
+      const product = hydrateSupabaseProduct(row);
+      if (product) hydrated.push(product);
+    }
+
+    const deduped = deduplicatePublishedProducts(hydrated);
+    if (isProductionRuntime()) {
+      return deduped;
+    }
+    return deduped.length > 0 ? deduped : devSeed;
+  } catch (err) {
+    console.error(
+      '[catalog] getServerCatalog failed:',
+      err instanceof Error ? err.message : 'unknown error',
+    );
+    return isProductionRuntime() ? [] : devSeed;
+  }
+}
+
+/**
+ * Full paginated server-side fetch for routes that genuinely require the complete public catalog
+ * (e.g. XML sitemap and llms-full.txt). Preserves published filtering and deduplication.
+ */
+export async function getAllPublishedServerCatalog(): Promise<Product[]> {
+  const devSeed = deduplicatePublishedProducts(
+    PRODUCTS.filter((p) => (p.status || 'published') === 'published'),
+  );
+  const sb = getSupabasePublicConfig();
+
+  if (!sb) {
+    return isProductionRuntime() ? [] : devSeed;
+  }
+
   const hydratedAll: Product[] = [];
 
   try {
-    for (let offset = 0; offset < MAX_PRODUCTS; offset += PAGE_SIZE) {
+    for (let offset = 0; offset < FULL_CATALOG_MAX_PRODUCTS; offset += FULL_CATALOG_PAGE_SIZE) {
       const res = await fetch(
-        `${sb.url}/rest/v1/products?select=*,product_images(*)&status=eq.published&order=updated_at.desc&limit=${PAGE_SIZE}&offset=${offset}`,
+        `${sb.url}/rest/v1/products?select=*,product_images(*)&status=eq.published&order=updated_at.desc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
         {
           headers: {
             apikey: sb.anonKey,
             Authorization: `Bearer ${sb.anonKey}`,
           },
-          next: { revalidate: 60, tags: ['catalog', 'products'] },
+          next: { revalidate: 300, tags: ['catalog', 'products'] },
         },
       );
 
       if (!res.ok) {
-        console.error(`[catalog] getServerCatalog HTTP ${res.status}`);
+        console.error(`[catalog] getAllPublishedServerCatalog HTTP ${res.status}`);
         if (offset === 0) {
           return isProductionRuntime() ? [] : devSeed;
         }
@@ -322,22 +420,88 @@ export async function getServerCatalog(): Promise<Product[]> {
         if (product) hydratedAll.push(product);
       }
 
-      if (rows.length < PAGE_SIZE) {
+      if (rows.length < FULL_CATALOG_PAGE_SIZE) {
         break;
       }
     }
 
-    // In production, live Supabase is authoritative (even when 0 rows exist).
+    const deduped = deduplicatePublishedProducts(hydratedAll);
     if (isProductionRuntime()) {
-      return hydratedAll;
+      return deduped;
     }
-    return hydratedAll.length > 0 ? hydratedAll : devSeed;
+    return deduped.length > 0 ? deduped : devSeed;
   } catch (err) {
     console.error(
-      '[catalog] getServerCatalog failed:',
+      '[catalog] getAllPublishedServerCatalog failed:',
       err instanceof Error ? err.message : 'unknown error',
     );
     return isProductionRuntime() ? [] : devSeed;
+  }
+}
+
+/**
+ * Lightweight paginated slug fetch for Next.js `generateStaticParams()`.
+ */
+export async function getServerPublishedProductSlugs(): Promise<string[]> {
+  const devSlugs = Array.from(
+    new Set(
+      PRODUCTS.filter((p) => (p.status || 'published') === 'published')
+        .map((p) => p.slug.trim())
+        .filter(Boolean),
+    ),
+  );
+  const sb = getSupabasePublicConfig();
+
+  if (!sb) {
+    return isProductionRuntime() ? [] : devSlugs;
+  }
+
+  const slugs: string[] = [];
+  const seen = new Set<string>();
+
+  try {
+    for (let offset = 0; offset < FULL_CATALOG_MAX_PRODUCTS; offset += FULL_CATALOG_PAGE_SIZE) {
+      const res = await fetch(
+        `${sb.url}/rest/v1/products?select=slug&status=eq.published&order=updated_at.desc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
+        {
+          headers: {
+            apikey: sb.anonKey,
+            Authorization: `Bearer ${sb.anonKey}`,
+          },
+          next: { revalidate: 300, tags: ['catalog', 'products'] },
+        },
+      );
+
+      if (!res.ok) {
+        if (offset === 0) return isProductionRuntime() ? [] : devSlugs;
+        break;
+      }
+
+      const rows = (await res.json()) as Array<{ slug?: unknown }>;
+      if (!Array.isArray(rows)) {
+        if (offset === 0) return isProductionRuntime() ? [] : devSlugs;
+        break;
+      }
+
+      for (const row of rows) {
+        const slug = typeof row.slug === 'string' ? row.slug.trim() : '';
+        if (!slug) continue;
+        const key = slug.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          slugs.push(slug);
+        }
+      }
+
+      if (rows.length < FULL_CATALOG_PAGE_SIZE) {
+        break;
+      }
+    }
+
+    if (isProductionRuntime()) return slugs;
+    return slugs.length > 0 ? slugs : devSlugs;
+  } catch {
+    return isProductionRuntime() ? [] : devSlugs;
   }
 }
 
@@ -412,8 +576,47 @@ export async function getServerCategories(): Promise<CategoryInfo[]> {
 }
 
 export async function getServerProductBySlug(slug: string): Promise<Product | null> {
-  const catalog = await getServerCatalog();
-  return catalog.find((p) => p.slug === slug) || null;
+  const cleanSlug = slug.trim();
+  if (!cleanSlug) return null;
+
+  const devMatch =
+    PRODUCTS.find((p) => (p.status || 'published') === 'published' && p.slug === cleanSlug) || null;
+  const sb = getSupabasePublicConfig();
+
+  if (!sb) {
+    return isProductionRuntime() ? null : devMatch;
+  }
+
+  try {
+    const res = await fetch(
+      `${sb.url}/rest/v1/products?select=*,product_images(*)&slug=eq.${encodeURIComponent(cleanSlug)}&status=eq.published&limit=1`,
+      {
+        headers: {
+          apikey: sb.anonKey,
+          Authorization: `Bearer ${sb.anonKey}`,
+        },
+        next: { revalidate: 120, tags: ['catalog', 'products', `product:${cleanSlug}`] },
+      },
+    );
+
+    if (!res.ok) {
+      return isProductionRuntime() ? null : devMatch;
+    }
+
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    if (!row) {
+      return isProductionRuntime() ? null : devMatch;
+    }
+
+    const hydrated = hydrateSupabaseProduct(row);
+    if (hydrated && (hydrated.status || 'published') === 'published') {
+      return hydrated;
+    }
+    return isProductionRuntime() ? null : devMatch;
+  } catch {
+    return isProductionRuntime() ? null : devMatch;
+  }
 }
 
 export async function getServerCategoryBySlug(slug: string): Promise<CategoryInfo | null> {
@@ -421,21 +624,75 @@ export async function getServerCategoryBySlug(slug: string): Promise<CategoryInf
   return categories.find((c) => c.slug === slug) || null;
 }
 
-export async function getServerProductsByCategory(slug: CategorySlug): Promise<Product[]> {
-  const catalog = await getServerCatalog();
-  return catalog.filter((p) => p.category === slug);
+export async function getServerProductsByCategory(
+  slug: CategorySlug,
+  options?: { limit?: number },
+): Promise<Product[]> {
+  const cap = options?.limit ? Math.max(1, Math.min(FULL_CATALOG_MAX_PRODUCTS, options.limit)) : 500;
+  const devMatches = deduplicatePublishedProducts(
+    PRODUCTS.filter((p) => (p.status || 'published') === 'published' && p.category === slug),
+  ).slice(0, cap);
+  const sb = getSupabasePublicConfig();
+
+  if (!sb) {
+    return isProductionRuntime() ? [] : devMatches;
+  }
+
+  const hydratedAll: Product[] = [];
+
+  try {
+    for (let offset = 0; offset < cap; offset += FULL_CATALOG_PAGE_SIZE) {
+      const pageLimit = Math.min(FULL_CATALOG_PAGE_SIZE, cap - offset);
+      const res = await fetch(
+        `${sb.url}/rest/v1/products?select=*,product_images(*)&category_slug=eq.${encodeURIComponent(slug)}&status=eq.published&order=updated_at.desc&limit=${pageLimit}&offset=${offset}`,
+        {
+          headers: {
+            apikey: sb.anonKey,
+            Authorization: `Bearer ${sb.anonKey}`,
+          },
+          next: { revalidate: 120, tags: ['catalog', 'products', `category:${slug}`] },
+        },
+      );
+
+      if (!res.ok) {
+        if (offset === 0) return isProductionRuntime() ? [] : devMatches;
+        break;
+      }
+
+      const rows = (await res.json()) as Array<Record<string, unknown>>;
+      if (!Array.isArray(rows)) {
+        if (offset === 0) return isProductionRuntime() ? [] : devMatches;
+        break;
+      }
+
+      for (const row of rows) {
+        const product = hydrateSupabaseProduct(row);
+        if (product) hydratedAll.push(product);
+      }
+
+      if (rows.length < pageLimit) {
+        break;
+      }
+    }
+
+    const deduped = deduplicatePublishedProducts(hydratedAll);
+    if (isProductionRuntime()) return deduped;
+    return deduped.length > 0 ? deduped : devMatches;
+  } catch {
+    return isProductionRuntime() ? [] : devMatches;
+  }
 }
 
 export async function getServerRelatedProducts(product: Product, limit = 4): Promise<Product[]> {
-  const catalog = await getServerCatalog();
-  const sameCategory = catalog.filter(
-    (p) => p.id !== product.id && p.category === product.category,
-  );
+  const categoryItems = await getServerProductsByCategory(product.category, { limit: limit + 8 });
+  const sameCategory = categoryItems.filter((p) => p.id !== product.id);
   if (sameCategory.length >= limit) {
     return sameCategory.slice(0, limit);
   }
+  const catalog = await getServerCatalog({ limit: Math.max(24, limit * 4) });
+  const seen = new Set(sameCategory.map((p) => p.id));
   const otherBestsellers = catalog.filter(
-    (p) => p.id !== product.id && p.category !== product.category && p.bestseller,
+    (p) => p.id !== product.id && !seen.has(p.id) && p.category !== product.category && p.bestseller,
   );
   return [...sameCategory, ...otherBestsellers].slice(0, limit);
 }
@@ -557,7 +814,8 @@ export interface ProductReviewSummary {
 
 /**
  * Fetches strictly approved verified-purchaser reviews from Supabase for truthful Product JSON-LD.
- * Never fabricates ratings or reviews.
+ * Uses exact counts and paginates ratings whenever total reviews exceed the display page size
+ * so `reviewCount` and `averageRating` are never truncated or skewed by query limits.
  */
 export async function getServerApprovedProductReviews(
   productId: string,
@@ -567,13 +825,18 @@ export async function getServerApprovedProductReviews(
     return { reviews: [], reviewCount: 0, averageRating: null };
   }
 
+  const DISPLAY_LIMIT = 50;
+  const RATING_PAGE_SIZE = 1000;
+  const MAX_RATING_ROWS = 20_000;
+
   try {
     const res = await fetch(
-      `${sb.url}/rest/v1/product_reviews?select=id,product_id,reviewer_name,rating,title,body,verified_purchase,status,created_at&product_id=eq.${encodeURIComponent(productId)}&status=eq.approved&order=created_at.desc&limit=50`,
+      `${sb.url}/rest/v1/product_reviews?select=id,product_id,reviewer_name,rating,title,body,verified_purchase,status,created_at&product_id=eq.${encodeURIComponent(productId)}&status=eq.approved&order=created_at.desc&limit=${DISPLAY_LIMIT}&offset=0`,
       {
         headers: {
           apikey: sb.anonKey,
           Authorization: `Bearer ${sb.anonKey}`,
+          Prefer: 'count=exact',
         },
         next: { revalidate: 120, tags: ['reviews', `reviews:${productId}`] },
       },
@@ -587,6 +850,11 @@ export async function getServerApprovedProductReviews(
     if (!Array.isArray(rows) || rows.length === 0) {
       return { reviews: [], reviewCount: 0, averageRating: null };
     }
+
+    const exactTotal = parseExactContentRangeTotal(
+      res.headers.get('content-range'),
+      rows.length,
+    );
 
     const reviews: ProductReviewRecord[] = rows
       .filter((r) => typeof r.rating === 'number' && r.rating >= 1 && r.rating <= 5)
@@ -606,12 +874,41 @@ export async function getServerApprovedProductReviews(
       return { reviews: [], reviewCount: 0, averageRating: null };
     }
 
-    const sum = reviews.reduce((acc, r) => acc + r.rating, 0);
-    const averageRating = Math.round((sum / reviews.length) * 10) / 10;
+    let totalSum = reviews.reduce((acc, r) => acc + r.rating, 0);
+    let totalRatedCount = reviews.length;
+
+    // If more approved reviews exist beyond DISPLAY_LIMIT, fetch remaining ratings so
+    // aggregateRating and reviewCount reflect the entire approved review population accurately.
+    if (exactTotal > rows.length) {
+      for (let offset = rows.length; offset < MAX_RATING_ROWS; offset += RATING_PAGE_SIZE) {
+        const extraRes = await fetch(
+          `${sb.url}/rest/v1/product_reviews?select=rating&product_id=eq.${encodeURIComponent(productId)}&status=eq.approved&order=created_at.desc&limit=${RATING_PAGE_SIZE}&offset=${offset}`,
+          {
+            headers: {
+              apikey: sb.anonKey,
+              Authorization: `Bearer ${sb.anonKey}`,
+            },
+            next: { revalidate: 120, tags: ['reviews', `reviews:${productId}`] },
+          },
+        );
+        if (!extraRes.ok) break;
+        const extraRows = (await extraRes.json()) as Array<{ rating?: unknown }>;
+        if (!Array.isArray(extraRows) || extraRows.length === 0) break;
+        for (const r of extraRows) {
+          if (typeof r.rating === 'number' && r.rating >= 1 && r.rating <= 5) {
+            totalSum += r.rating;
+            totalRatedCount += 1;
+          }
+        }
+        if (extraRows.length < RATING_PAGE_SIZE) break;
+      }
+    }
+
+    const averageRating = Math.round((totalSum / totalRatedCount) * 10) / 10;
 
     return {
       reviews,
-      reviewCount: reviews.length,
+      reviewCount: Math.max(totalRatedCount, exactTotal > totalRatedCount ? totalRatedCount : exactTotal),
       averageRating,
     };
   } catch {

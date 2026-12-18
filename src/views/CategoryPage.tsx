@@ -1,18 +1,19 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
-import { useParams, useSearchParams } from 'next/navigation';
+import { useParams, type ReadonlyURLSearchParams } from 'next/navigation';
 import { ArrowRight, Search, SlidersHorizontal, X } from 'lucide-react';
 import { ProductCard } from '../components/ProductCard';
 import { ResilientImage } from '../components/ResilientImage';
+import { SearchParamsSync } from '../components/SearchParamsSync';
 import { SeoHead } from '../components/SeoHead';
 import { useStore } from '../context/StoreContext';
 import { CATEGORY_THEMES } from '../data/categories';
 import { getProductsByCategory } from '../data/products';
 import { useSearchParamUpdater } from '../lib/navigation';
 import { searchProducts } from '../lib/search';
-import { CategorySlug, Product } from '../types/store';
+import { CategoryInfo, CategorySlug, Product } from '../types/store';
 
 type PriceFilter = 'all' | 'under_500' | '500_1500' | '1500_5000' | 'above_5000';
 type AvailabilityFilter = 'all' | 'in_stock' | 'bulk_enquiry';
@@ -37,11 +38,18 @@ function matchesPackTier(product: Product, tier: PackTierFilter): boolean {
   );
 }
 
-export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
+export function CategoryPage({
+  slug: propSlug,
+  initialCategory,
+  initialCategoryProducts,
+}: {
+  slug?: string;
+  initialCategory?: CategoryInfo;
+  initialCategoryProducts?: Product[];
+} = {}) {
   const params = useParams<{ slug?: string | string[] }>();
   const rawSlug = propSlug ?? params?.slug;
   const slug = Array.isArray(rawSlug) ? rawSlug[0] : rawSlug;
-  const searchParams = useSearchParams();
   const setSearchParams = useSearchParamUpdater();
   const { products, catalogLoading, managedCategories, openQuoteModal, formatPrice } = useStore();
 
@@ -55,11 +63,13 @@ export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
 
   const resolvedSlug = slug === 'brass-utensils' ? 'copper-brass' : slug;
   const category = useMemo(
-    () => activeCategories.find((c) => c.slug === (resolvedSlug as CategorySlug)),
-    [activeCategories, resolvedSlug],
+    () =>
+      activeCategories.find((c) => c.slug === (resolvedSlug as CategorySlug)) ??
+      (initialCategory?.slug === resolvedSlug ? initialCategory : undefined),
+    [activeCategories, resolvedSlug, initialCategory],
   );
 
-  const [selectedSub, setSelectedSub] = useState<string>(searchParams?.get('sub') || 'all');
+  const [selectedSub, setSelectedSub] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [unitFilter, setUnitFilter] = useState<string>('all');
   const [sizeFilter, setSizeFilter] = useState<string>('all');
@@ -71,8 +81,16 @@ export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
+  const handleSearchParamsSync = useCallback((sp: ReadonlyURLSearchParams) => {
+    setSelectedSub(sp.get('sub') || 'all');
+  }, []);
+
   useEffect(() => {
-    setSelectedSub(searchParams?.get('sub') || 'all');
+    const urlSub =
+      typeof window !== 'undefined'
+        ? new URLSearchParams(window.location.search).get('sub') || 'all'
+        : 'all';
+    setSelectedSub(urlSub);
     setSearchQuery('');
     setUnitFilter('all');
     setSizeFilter('all');
@@ -83,12 +101,25 @@ export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
     setSortBy('featured');
     setVisibleCount(PAGE_SIZE);
     setMobileFiltersOpen(false);
-  }, [resolvedSlug, searchParams]);
+  }, [resolvedSlug]);
 
   const allCategoryProducts = useMemo(() => {
     if (!category) return [];
-    return getProductsByCategory(category.slug, products);
-  }, [category, products]);
+    const fromContext = getProductsByCategory(category.slug, products);
+    if (!initialCategoryProducts || initialCategoryProducts.length === 0) {
+      return fromContext;
+    }
+    const mergedById = new Map<string, Product>();
+    for (const p of initialCategoryProducts) {
+      if ((p.status || 'published') === 'published' && p.category === category.slug) {
+        mergedById.set(p.id, p);
+      }
+    }
+    for (const p of fromContext) {
+      mergedById.set(p.id, p);
+    }
+    return Array.from(mergedById.values());
+  }, [category, products, initialCategoryProducts]);
 
   // Dynamic category-specific filter facets derived strictly from actual configured product data
   const packagingOptions = useMemo(() => {
@@ -176,7 +207,9 @@ export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
   const handleSubChange = (sub: string) => {
     setSelectedSub(sub);
     setVisibleCount(PAGE_SIZE);
-    const next = new URLSearchParams(searchParams?.toString() || '');
+    const next = new URLSearchParams(
+      typeof window !== 'undefined' ? window.location.search : '',
+    );
     if (sub === 'all') next.delete('sub');
     else next.set('sub', sub);
     setSearchParams(next);
@@ -554,6 +587,7 @@ export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
 
   return (
     <div className="bg-[#F8F6F1] pb-12">
+      <SearchParamsSync onChange={handleSearchParamsSync} />
       <SeoHead
         title={category.seoTitle}
         description={category.seoDescription}

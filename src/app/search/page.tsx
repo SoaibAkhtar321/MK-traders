@@ -1,4 +1,3 @@
-import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { ShopPage } from '../../views/ShopPage';
 import { buildPageMetadata } from '../../lib/seo';
@@ -13,9 +12,5 @@ export const metadata: Metadata = buildPageMetadata({
 });
 
 export default function Page() {
-  return (
-    <Suspense fallback={null}>
-      <ShopPage />
-    </Suspense>
-  );
+  return <ShopPage />;
 }

@@ -1,14 +1,15 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import Link from 'next/link';
-import { useSearchParams } from 'next/navigation';
+import { type ReadonlyURLSearchParams } from 'next/navigation';
 import { ExternalLink, Mail, MapPin, MessageSquare, Navigation, Phone } from 'lucide-react';
 import {
   AnimatedSuccessMark,
   RevealBlock,
   TactileButton,
 } from '../components/MotionPrimitives';
+import { SearchParamsSync } from '../components/SearchParamsSync';
 import { SeoHead } from '../components/SeoHead';
 import {
   TurnstileWidget,
@@ -37,31 +38,20 @@ type EnquiryTab = 'wholesale' | 'international' | 'general';
 export function ContactPage() {
   const { businessSettings } = useStore();
   const { accessToken } = useAuth();
-  const searchParams = useSearchParams();
   const setSearchParams = useSearchParamUpdater();
-  const tabParam = searchParams?.get('tab') || searchParams?.get('type');
-  const initialTab: EnquiryTab =
-    tabParam === 'general' || tabParam === 'international' ? tabParam : 'wholesale';
 
-  const [activeTab, setActiveTab] = useState<EnquiryTab>(initialTab);
+  const [activeTab, setActiveTab] = useState<EnquiryTab>('wholesale');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [company, setCompany] = useState('');
-  const [country, setCountry] = useState(
-    initialTab === 'international' ? 'United Arab Emirates' : 'India'
-  );
+  const [country, setCountry] = useState('India');
   const [destinationPort, setDestinationPort] = useState('');
   const [incoterms, setIncoterms] = useState('FOB India');
-  const [categoryInterest, setCategoryInterest] = useState(
-    searchParams?.get('category') || 'rice'
-  );
+  const [categoryInterest, setCategoryInterest] = useState('rice');
   const [estimatedQuantity, setEstimatedQuantity] = useState('');
   const [packagingPreference, setPackagingPreference] = useState('Bulk Sacks / Master Cartons');
-  const [message, setMessage] = useState(() => {
-    const prod = searchParams?.get('product');
-    return prod ? `Requesting quotation & supply details for: ${prod}\n` : '';
-  });
+  const [message, setMessage] = useState('');
 
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState('');
@@ -71,21 +61,34 @@ export function ContactPage() {
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
-  useEffect(() => {
+  const handleSearchParamsSync = useCallback((sp: ReadonlyURLSearchParams) => {
+    const tabParam = sp.get('tab') || sp.get('type');
     if (tabParam === 'wholesale' || tabParam === 'international' || tabParam === 'general') {
       setActiveTab(tabParam);
-      if (tabParam === 'international' && country === 'India') {
-        setCountry('United Arab Emirates');
+      if (tabParam === 'international') {
+        setCountry((prev) => (prev === 'India' ? 'United Arab Emirates' : prev));
       }
     }
-  }, [tabParam, country]);
+    const catParam = sp.get('category');
+    if (catParam) {
+      setCategoryInterest(catParam);
+    }
+    const prodParam = sp.get('product');
+    if (prodParam) {
+      setMessage((prev) =>
+        prev ? prev : `Requesting quotation & supply details for: ${prodParam}\n`,
+      );
+    }
+  }, []);
 
   const handleTabChange = (tab: EnquiryTab) => {
     setActiveTab(tab);
     setReceipt(null);
     setErrors({});
     setSubmitError('');
-    const next = new URLSearchParams(searchParams?.toString() || '');
+    const next = new URLSearchParams(
+      typeof window !== 'undefined' ? window.location.search : '',
+    );
     next.set('tab', tab);
     setSearchParams(next);
     if (tab === 'international' && country === 'India') {
@@ -184,6 +187,7 @@ export function ContactPage() {
 
   return (
     <>
+      <SearchParamsSync onChange={handleSearchParamsSync} />
       <SeoHead
         title="Contact MK Traders | Wholesale, Export & Retail Desk"
         description="Contact MK Traders in Rampur, UP for retail support, wholesale quotations, custom bulk packaging, export freight enquiries, and showroom directions."

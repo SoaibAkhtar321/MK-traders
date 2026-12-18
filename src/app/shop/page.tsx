@@ -1,4 +1,3 @@
-import { Suspense } from 'react';
 import type { Metadata } from 'next';
 import { JsonLd } from '../../components/JsonLd';
 import { ShopPage } from '../../views/ShopPage';
@@ -77,9 +76,7 @@ export default function Page() {
           ]),
         ]}
       />
-      <Suspense fallback={null}>
-        <ShopPage />
-      </Suspense>
+      <ShopPage />
     </>
   );
 }

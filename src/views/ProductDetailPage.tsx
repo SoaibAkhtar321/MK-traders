@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { useParams, useRouter, useSearchParams } from 'next/navigation';
+import { useParams, useRouter, type ReadonlyURLSearchParams } from 'next/navigation';
 import {
   ArrowLeft,
   Bell,
@@ -27,6 +27,7 @@ import {
 import { ProductBulkEnquiryCard } from '../components/ProductBulkEnquiryCard';
 import { ProductCard } from '../components/ProductCard';
 import { ResilientImage } from '../components/ResilientImage';
+import { SearchParamsSync } from '../components/SearchParamsSync';
 import { SeoHead } from '../components/SeoHead';
 import { buildWhatsAppEnquiryUrl, getCanonicalSiteOrigin } from '../config/business';
 import {
@@ -46,7 +47,7 @@ import {
   subscribeBackInStock,
   submitVerifiedProductReview,
 } from '../services/paymentGateway';
-import type { ProductReviewRecord } from '../types/store';
+import type { Product, ProductReviewRecord } from '../types/store';
 
 type DetailTab = 'specifications' | 'packaging' | 'shipping';
 
@@ -69,11 +70,16 @@ function getVariantSelectorHeading(category: string): string {
   }
 }
 
-export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
+export function ProductDetailPage({
+  slug: propSlug,
+  initialProduct,
+}: {
+  slug?: string;
+  initialProduct?: Product;
+} = {}) {
   const params = useParams<{ slug?: string | string[] }>();
   const rawSlug = propSlug ?? params?.slug;
   const slug = Array.isArray(rawSlug) ? rawSlug[0] : rawSlug;
-  const searchParams = useSearchParams();
   const setSearchParams = useSearchParamUpdater();
   const router = useRouter();
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -95,9 +101,16 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
   } = useStore();
   const { isAuthenticated, accessToken, profile } = useAuth();
 
-  const product = slug ? getProductBySlug(slug, products) : undefined;
-  const requestedVariantId = searchParams?.get('variant');
-  const isBuyFocus = searchParams?.get('buy') === '1';
+  const product =
+    (slug ? getProductBySlug(slug, products) : undefined) ??
+    (initialProduct && initialProduct.slug === slug ? initialProduct : undefined);
+  const [requestedVariantId, setRequestedVariantId] = useState<string | null>(null);
+  const [isBuyFocus, setIsBuyFocus] = useState(false);
+
+  const handleSearchParamsSync = useCallback((sp: ReadonlyURLSearchParams) => {
+    setRequestedVariantId(sp.get('variant'));
+    setIsBuyFocus(sp.get('buy') === '1');
+  }, []);
 
   const [activeImageIdx, setActiveImageIdx] = useState(0);
   const [isLightboxOpen, setIsLightboxOpen] = useState(false);
@@ -311,7 +324,9 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
     if (nextVariant) {
       setQuantity((q) => Math.max(nextVariant.minOrderQty || 1, q));
     }
-    const nextParams = new URLSearchParams(searchParams?.toString() || '');
+    const nextParams = new URLSearchParams(
+      typeof window !== 'undefined' ? window.location.search : '',
+    );
     nextParams.set('variant', variantId);
     setSearchParams(nextParams);
   };
@@ -487,6 +502,7 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
 
   return (
     <div className="bg-[#F8F6F1] pb-28 md:pb-14 overflow-x-clip">
+      <SearchParamsSync onChange={handleSearchParamsSync} />
       <SeoHead
         title={product.seoTitle?.trim() || `${product.name} | MK Traders`}
         description={effectiveSeoDescription}
