@@ -347,7 +347,7 @@ describe('Production XML Sitemap and robots.txt', () => {
     expect(requested).toHaveLength(2);
     for (const url of requested) {
       expect(url).toContain('order=updated_at.desc,id.asc');
-      expect(url).toContain('select=slug,category_slug,status,updated_at');
+      expect(url).toContain('select=id,slug,category_slug,status,updated_at');
       expect(url).not.toContain('product_images');
     }
   });
