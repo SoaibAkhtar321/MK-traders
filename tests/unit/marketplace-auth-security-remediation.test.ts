@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { seedTestProducts } from '../fixtures/isolatedProducts';
 import {
   isAdminPath,
   resolvePostAuthDestination,
@@ -288,6 +289,7 @@ describe('MK Traders Marketplace Auth, Security, Catalog & R2 Remediation', () =
         SUPABASE_SERVICE_ROLE_KEY: undefined,
       });
 
+      seedTestProducts();
       // Inject a draft product into in-memory catalog overrides for verification
       const sample = runtimeState.products[0];
       runtimeState.products.push({
