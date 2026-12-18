@@ -277,12 +277,79 @@ describe('Production XML Sitemap and robots.txt', () => {
     expect(urls).not.toContain('https://mktraders.cc/product/secret-draft-item');
     expect(urls.some((u) => u.includes('invalid?query'))).toBe(false);
 
-    // Graceful degradation when Supabase returns 500
+    // FAIL-CLOSED: when Supabase returns 500 in production the sitemap must error (so crawlers
+    // retry) instead of serving a 200 sitemap that silently has no products.
     vi.restoreAllMocks();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('Internal Error', { status: 500 }));
-    const fallbackEntries = await sitemap();
-    expect(fallbackEntries.map((e) => e.url)).toContain('https://mktraders.cc/');
-    expect(fallbackEntries.map((e) => e.url)).toContain('https://mktraders.cc/shop');
+    await expect(sitemap()).rejects.toThrow(/Supabase products HTTP 500/);
+  });
+
+  it('fails closed when a LATER pagination page fails instead of returning a truncated product list', async () => {
+    process.env.APP_ENV = 'production';
+    process.env.SUPABASE_URL = 'https://testproj.supabase.co';
+    process.env.SUPABASE_ANON_KEY = 'anon-key-test';
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const fullPage = Array.from({ length: 500 }, (_, i) => ({
+      id: `p-${i}`,
+      slug: `product-${i}`,
+      category_slug: 'rice',
+      status: 'published',
+      updated_at: '2026-10-01T10:00:00.000Z',
+    }));
+    const requested: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : String(input);
+      if (url.includes('/rest/v1/products')) {
+        requested.push(url);
+        if (url.includes('offset=0')) {
+          return new Response(JSON.stringify(fullPage), { status: 200 });
+        }
+        return new Response('upstream error', { status: 502 });
+      }
+      return new Response('[]', { status: 200 });
+    });
+
+    await expect(sitemap()).rejects.toThrow(/offset 500/);
+    expect(requested).toHaveLength(2);
+  });
+
+  it('paginates >500 published products with a stable (updated_at, id) order and a light column select', async () => {
+    process.env.APP_ENV = 'production';
+    process.env.SUPABASE_URL = 'https://testproj.supabase.co';
+    process.env.SUPABASE_ANON_KEY = 'anon-key-test';
+
+    const mk = (from: number, n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        id: `p-${from + i}`,
+        slug: `item-${from + i}`,
+        category_slug: 'rice',
+        status: 'published',
+        updated_at: '2026-10-01T10:00:00.000Z',
+      }));
+    const requested: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : String(input);
+      if (url.includes('/rest/v1/products')) {
+        requested.push(url);
+        if (url.includes('offset=0')) return new Response(JSON.stringify(mk(0, 500)), { status: 200 });
+        if (url.includes('offset=500')) return new Response(JSON.stringify(mk(500, 120)), { status: 200 });
+        return new Response('[]', { status: 200 });
+      }
+      return new Response('[]', { status: 200 });
+    });
+
+    const urls = (await sitemap()).map((e) => e.url);
+    const productUrls = urls.filter((u) => u.includes('/product/'));
+    expect(productUrls).toHaveLength(620);
+    expect(new Set(productUrls).size).toBe(620);
+    expect(requested).toHaveLength(2);
+    for (const url of requested) {
+      expect(url).toContain('order=updated_at.desc,id.asc');
+      expect(url).toContain('select=slug,category_slug,status,updated_at');
+      expect(url).not.toContain('product_images');
+    }
   });
 
   it('generates valid robots.txt referencing https://mktraders.cc/sitemap.xml and disallowing private routes only', () => {
@@ -457,5 +524,22 @@ describe('Preview / workers.dev / staging indexing protection & worker exports',
       'export { BucketCachePurge, DOQueueHandler, DOShardedTagCache };',
     );
     expect(entrySrc).not.toMatch(/export\s*\{[^}]*resolveCanonicalDomainRedirect[^}]*\}/);
+  });
+});
+
+
+describe('Organization JSON-LD privacy', () => {
+  it('never publishes the GSTIN (it embeds the proprietor PAN) or the proprietor legal name', async () => {
+    const { buildOrganizationJsonLd } = await import('../../src/lib/seo');
+    const { DEFAULT_BUSINESS_SETTINGS } = await import('../../src/config/business');
+    const ld = buildOrganizationJsonLd(DEFAULT_BUSINESS_SETTINGS);
+    const json = JSON.stringify(ld);
+    expect(ld).not.toHaveProperty('taxID');
+    expect(ld).not.toHaveProperty('legalName');
+    expect(json).not.toContain(BUSINESS_CONFIG.credentialsPlaceholders.gstin);
+    expect(json).not.toContain('Khalid');
+    const address = ld.address as { addressCountry?: string; addressLocality?: string };
+    expect(address.addressCountry).toBe('IN');
+    expect(address.addressLocality).toBeUndefined();
   });
 });

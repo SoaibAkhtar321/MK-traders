@@ -1425,7 +1425,9 @@ describe('security hardening, mixed-currency analytics & Cloudflare deployment i
     expect(wrangler.env.staging.triggers.crons).toEqual(['*/15 * * * *']);
 
     expect(wrangler.env.production.name).toBe('mk-traders');
-    expect(wrangler.env.production.workers_dev).toBe(false);
+    // Production keeps workers.dev enabled on purpose (f03cc13); it is protected by the
+    // preview indexing guard (noindex + Disallow) instead of being disabled.
+    expect(wrangler.env.production.workers_dev).toBe(true);
     expect(wrangler.env.production.vars.APP_ENV).toBe('production');
     // Production R2 binding may be disabled until R2 is activated; when present it must stay isolated.
     const prodBucketName = wrangler.env.production.r2_buckets?.[0]?.bucket_name;

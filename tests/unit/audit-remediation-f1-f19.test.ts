@@ -1659,7 +1659,7 @@ describe('F8 — Cross-account browser push endpoint ownership transfer & scope 
 });
 
 describe('F6, F7, F17, F19 — Wrangler environments, dev cron disabled, direct API routing, and production feature flags', () => {
-  it('disables dev cron, enables staging/prod crons, hides prod workers_dev, and defaults all 4 international/wallet flags to false', () => {
+  it('disables dev cron, enables staging/prod crons, keeps prod workers_dev guarded by the preview guard, and defaults all 4 international/wallet flags to false', () => {
     const raw = readFileSync(join(process.cwd(), 'wrangler.jsonc'), 'utf8');
     const stripped = raw.replace(/^\s*\/\/.*$/gm, '');
     const cfg = JSON.parse(stripped) as {
@@ -1671,7 +1671,9 @@ describe('F6, F7, F17, F19 — Wrangler environments, dev cron disabled, direct 
     expect(cfg.triggers?.crons).toEqual([]);
     expect(cfg.env?.staging?.triggers?.crons).toEqual(['*/15 * * * *']);
     expect(cfg.env?.production?.triggers?.crons).toEqual(['*/15 * * * *']);
-    expect(cfg.env?.production?.workers_dev).toBe(false);
+    // Production keeps workers.dev enabled on purpose (f03cc13); it is protected by the
+    // preview indexing guard (noindex + Disallow) instead of being disabled.
+    expect(cfg.env?.production?.workers_dev).toBe(true);
 
     for (const vars of [cfg.vars, cfg.env?.staging?.vars, cfg.env?.production?.vars]) {
       expect(vars?.RAZORPAY_INTERNATIONAL_ENABLED).toBe('false');

@@ -113,7 +113,9 @@ describe('Technical & On-Page SEO helpers (src/lib/seo.ts)', () => {
     expect(defaultAddress?.addressLocality).toBeUndefined();
     expect(defaultAddress?.addressRegion).toBeUndefined();
     expect(defaultAddress?.postalCode).toBeUndefined();
-    expect(defaultAddress?.addressCountry).toBeUndefined();
+    // Only the country is emitted (the business is always in India); locality, region and postal
+    // code stay out because they must not contradict an admin-edited address.
+    expect(defaultAddress?.addressCountry).toBe('IN');
 
     const customAddressLd = buildOrganizationJsonLd({
       address: 'Plot 14, Trade Market, Moradabad, Uttar Pradesh',
@@ -121,6 +123,7 @@ describe('Technical & On-Page SEO helpers (src/lib/seo.ts)', () => {
     expect(customAddressLd.address).toEqual({
       '@type': 'PostalAddress',
       streetAddress: 'Plot 14, Trade Market, Moradabad, Uttar Pradesh',
+      addressCountry: 'IN',
     });
 
     const withPlaceholders = buildOrganizationJsonLd({

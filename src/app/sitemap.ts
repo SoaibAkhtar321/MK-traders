@@ -1,6 +1,6 @@
 import type { MetadataRoute } from 'next';
 import { getSiteUrl } from '../lib/seo';
-import { getAllPublishedServerCatalog, getServerCategories } from '../lib/server/catalog';
+import { getPublishedProductsForSitemap, getServerCategories } from '../lib/server/catalog';
 
 // Render dynamically at request time so Cloudflare Workers / OpenNext always serves
 // live Supabase products & categories instead of a stale/empty build-time cache snapshot.
@@ -66,30 +66,31 @@ function isExcludedSitemapPathname(pathname: string): boolean {
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const siteUrl = getSiteUrl();
 
-  const [catalogResult, categoriesResult] = await Promise.allSettled([
-    getAllPublishedServerCatalog(),
-    getServerCategories(),
-  ]);
-
-  if (catalogResult.status === 'rejected') {
+  // Products are FAIL-CLOSED: if the live catalog cannot be read in production this throws, so
+  // crawlers get an error and retry instead of a 200 sitemap that silently has no products.
+  // Categories keep their built-in fallback (the six static categories always exist).
+  let products: Awaited<ReturnType<typeof getPublishedProductsForSitemap>>;
+  try {
+    products = await getPublishedProductsForSitemap();
+  } catch (err) {
     console.error(
-      '[sitemap] catalog fetch rejected:',
-      catalogResult.reason instanceof Error ? catalogResult.reason.message : 'unknown',
+      '[sitemap] aborting: catalog unavailable:',
+      err instanceof Error ? err.message : 'unknown',
     );
-  }
-  if (categoriesResult.status === 'rejected') {
-    console.error(
-      '[sitemap] categories fetch rejected:',
-      categoriesResult.reason instanceof Error ? categoriesResult.reason.message : 'unknown',
-    );
+    throw err;
   }
 
-  const products = catalogResult.status === 'fulfilled' ? catalogResult.value : [];
-  const categories = categoriesResult.status === 'fulfilled' ? categoriesResult.value : [];
+  let categories: Awaited<ReturnType<typeof getServerCategories>> = [];
+  try {
+    categories = await getServerCategories();
+  } catch (err) {
+    console.error(
+      '[sitemap] categories fetch failed:',
+      err instanceof Error ? err.message : 'unknown',
+    );
+  }
 
-  const publishedProducts = products.filter(
-    (p) => (p.status || 'published') === 'published' && isValidPublicSlug(p.slug),
-  );
+  const publishedProducts = products.filter((p) => isValidPublicSlug(p.slug));
 
   const activeCategories = categories.filter(
     (c) =>
@@ -100,7 +101,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const productTimestampsByCategory = new Map<string, Date>();
   const productRoutes: MetadataRoute.Sitemap = publishedProducts.map((product) => {
     const updated = parseValidTimestamp(product.updatedAt);
-    if (updated) {
+    if (updated && product.category) {
       const existing = productTimestampsByCategory.get(product.category);
       if (!existing || updated.getTime() > existing.getTime()) {
         productTimestampsByCategory.set(product.category, updated);
@@ -166,8 +167,12 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   ];
 
   const deduped = new Map<string, MetadataRoute.Sitemap[number]>();
+  let droppedForSizeLimit = 0;
   for (const entry of [...staticRoutes, ...categoryRoutes, ...productRoutes]) {
-    if (deduped.size >= MAX_SITEMAP_URLS) break;
+    if (deduped.size >= MAX_SITEMAP_URLS) {
+      droppedForSizeLimit += 1;
+      continue;
+    }
     try {
       const parsed = new URL(entry.url);
       if (parsed.search || parsed.hash) continue;
@@ -184,6 +189,12 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     } catch {
       continue;
     }
+  }
+
+  if (droppedForSizeLimit > 0) {
+    console.error(
+      `[sitemap] ${droppedForSizeLimit} URL(s) exceeded the ${MAX_SITEMAP_URLS}-URL sitemap limit and were NOT included. Split into a sitemap index.`,
+    );
   }
 
   return Array.from(deduped.values());

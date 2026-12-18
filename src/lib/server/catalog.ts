@@ -334,7 +334,6 @@ export async function getServerCatalog(options?: { limit?: number }): Promise<Pr
       {
         headers: {
           apikey: sb.anonKey,
-          Authorization: `Bearer ${sb.anonKey}`,
         },
         next: { revalidate: 60, tags: ['catalog', 'products'] },
       },
@@ -389,11 +388,10 @@ export async function getAllPublishedServerCatalog(): Promise<Product[]> {
   try {
     for (let offset = 0; offset < FULL_CATALOG_MAX_PRODUCTS; offset += FULL_CATALOG_PAGE_SIZE) {
       const res = await fetch(
-        `${sb.url}/rest/v1/products?select=*,product_images(*)&status=eq.published&order=updated_at.desc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
+        `${sb.url}/rest/v1/products?select=*,product_images(*)&status=eq.published&order=updated_at.desc,id.asc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
         {
           headers: {
             apikey: sb.anonKey,
-            Authorization: `Bearer ${sb.anonKey}`,
           },
           next: { revalidate: 300, tags: ['catalog', 'products'] },
         },
@@ -439,6 +437,109 @@ export async function getAllPublishedServerCatalog(): Promise<Product[]> {
   }
 }
 
+export interface SitemapProductEntry {
+  slug: string;
+  category: string;
+  updatedAt?: string;
+}
+
+/**
+ * Thrown when the live catalog cannot be read reliably in production. The sitemap lets this
+ * propagate so crawlers receive an error (and retry later) instead of a "valid" sitemap that
+ * silently has no products.
+ */
+export class CatalogUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CatalogUnavailableError';
+  }
+}
+
+/**
+ * Lightweight, FAIL-CLOSED product list for the XML sitemap.
+ * - Selects only the columns the sitemap needs (no images / payload blobs).
+ * - Stable pagination order (updated_at desc, id asc) so rows are not skipped across pages.
+ * - In production, any HTTP/shape failure on ANY page throws instead of returning a partial list.
+ * - Logs loudly if the 50,000 product safety cap is hit (no silent truncation).
+ */
+export async function getPublishedProductsForSitemap(): Promise<SitemapProductEntry[]> {
+  const devEntries: SitemapProductEntry[] = deduplicatePublishedProducts(
+    PRODUCTS.filter((p) => (p.status || 'published') === 'published'),
+  ).map((p) => ({ slug: p.slug, category: p.category, updatedAt: p.updatedAt }));
+  const sb = getSupabasePublicConfig();
+
+  if (!sb) {
+    if (isProductionRuntime()) {
+      throw new CatalogUnavailableError('Supabase is not configured for the sitemap');
+    }
+    return devEntries;
+  }
+
+  const entries: SitemapProductEntry[] = [];
+  const seen = new Set<string>();
+  let hitCap = false;
+
+  try {
+    for (let offset = 0; ; offset += FULL_CATALOG_PAGE_SIZE) {
+      if (offset >= FULL_CATALOG_MAX_PRODUCTS) {
+        hitCap = true;
+        break;
+      }
+      const res = await fetch(
+        `${sb.url}/rest/v1/products?select=slug,category_slug,status,updated_at&status=eq.published&order=updated_at.desc,id.asc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
+        {
+          headers: {
+            apikey: sb.anonKey,
+          },
+          next: { revalidate: 300, tags: ['catalog', 'products'] },
+        },
+      );
+      if (!res.ok) {
+        throw new CatalogUnavailableError(`Supabase products HTTP ${res.status} at offset ${offset}`);
+      }
+      const rows = (await res.json()) as Array<Record<string, unknown>>;
+      if (!Array.isArray(rows)) {
+        throw new CatalogUnavailableError(`Supabase products returned a non-array at offset ${offset}`);
+      }
+      for (const row of rows) {
+        if (typeof row.status === 'string' && row.status !== 'published') continue;
+        const slug = typeof row.slug === 'string' ? row.slug.trim() : '';
+        if (!slug) continue;
+        const key = slug.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        entries.push({
+          slug,
+          category: typeof row.category_slug === 'string' ? row.category_slug : '',
+          ...(typeof row.updated_at === 'string' && row.updated_at
+            ? { updatedAt: row.updated_at }
+            : {}),
+        });
+      }
+      if (rows.length < FULL_CATALOG_PAGE_SIZE) break;
+    }
+  } catch (err) {
+    if (isProductionRuntime()) {
+      console.error(
+        '[sitemap] product fetch failed:',
+        err instanceof Error ? err.message : 'unknown error',
+      );
+      throw err instanceof CatalogUnavailableError
+        ? err
+        : new CatalogUnavailableError('Supabase product fetch failed');
+    }
+    return devEntries;
+  }
+
+  if (hitCap) {
+    console.error(
+      `[sitemap] product list reached the ${FULL_CATALOG_MAX_PRODUCTS}-row safety cap; remaining products are NOT in the sitemap. Split into a sitemap index.`,
+    );
+  }
+  if (isProductionRuntime()) return entries;
+  return entries.length > 0 ? entries : devEntries;
+}
+
 /**
  * Lightweight paginated slug fetch for Next.js `generateStaticParams()`.
  */
@@ -462,11 +563,10 @@ export async function getServerPublishedProductSlugs(): Promise<string[]> {
   try {
     for (let offset = 0; offset < FULL_CATALOG_MAX_PRODUCTS; offset += FULL_CATALOG_PAGE_SIZE) {
       const res = await fetch(
-        `${sb.url}/rest/v1/products?select=slug&status=eq.published&order=updated_at.desc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
+        `${sb.url}/rest/v1/products?select=slug&status=eq.published&order=updated_at.desc,id.asc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
         {
           headers: {
             apikey: sb.anonKey,
-            Authorization: `Bearer ${sb.anonKey}`,
           },
           next: { revalidate: 300, tags: ['catalog', 'products'] },
         },
@@ -515,7 +615,6 @@ export async function getServerCategories(): Promise<CategoryInfo[]> {
       {
         headers: {
           apikey: sb.anonKey,
-          Authorization: `Bearer ${sb.anonKey}`,
         },
         next: { revalidate: 120, tags: ['catalog', 'categories'] },
       },
@@ -593,7 +692,6 @@ export async function getServerProductBySlug(slug: string): Promise<Product | nu
       {
         headers: {
           apikey: sb.anonKey,
-          Authorization: `Bearer ${sb.anonKey}`,
         },
         next: { revalidate: 120, tags: ['catalog', 'products', `product:${cleanSlug}`] },
       },
@@ -644,11 +742,10 @@ export async function getServerProductsByCategory(
     for (let offset = 0; offset < cap; offset += FULL_CATALOG_PAGE_SIZE) {
       const pageLimit = Math.min(FULL_CATALOG_PAGE_SIZE, cap - offset);
       const res = await fetch(
-        `${sb.url}/rest/v1/products?select=*,product_images(*)&category_slug=eq.${encodeURIComponent(slug)}&status=eq.published&order=updated_at.desc&limit=${pageLimit}&offset=${offset}`,
+        `${sb.url}/rest/v1/products?select=*,product_images(*)&category_slug=eq.${encodeURIComponent(slug)}&status=eq.published&order=updated_at.desc,id.asc&limit=${pageLimit}&offset=${offset}`,
         {
           headers: {
             apikey: sb.anonKey,
-            Authorization: `Bearer ${sb.anonKey}`,
           },
           next: { revalidate: 120, tags: ['catalog', 'products', `category:${slug}`] },
         },
@@ -712,7 +809,6 @@ export async function getServerBusinessSettings(): Promise<BusinessSettings> {
       {
         headers: {
           apikey: sb.anonKey,
-          Authorization: `Bearer ${sb.anonKey}`,
         },
         next: { revalidate: 120, tags: ['settings'] },
       },
@@ -835,7 +931,6 @@ export async function getServerApprovedProductReviews(
       {
         headers: {
           apikey: sb.anonKey,
-          Authorization: `Bearer ${sb.anonKey}`,
           Prefer: 'count=exact',
         },
         next: { revalidate: 120, tags: ['reviews', `reviews:${productId}`] },
@@ -886,7 +981,6 @@ export async function getServerApprovedProductReviews(
           {
             headers: {
               apikey: sb.anonKey,
-              Authorization: `Bearer ${sb.anonKey}`,
             },
             next: { revalidate: 120, tags: ['reviews', `reviews:${productId}`] },
           },

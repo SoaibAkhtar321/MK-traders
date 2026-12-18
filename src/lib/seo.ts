@@ -228,15 +228,15 @@ export function buildPageMetadata({
 /**
  * Generates Organization / LocalBusiness JSON-LD from live business settings.
  * Strictly omits email, telephone, address, contactPoint, hours, and sameAs whenever values
- * are empty, unverified, or placeholders, and never publishes personal names or hardcoded
- * address subfields that could conflict with admin-configured address updates.
+ * are empty, unverified, or placeholders, and never publishes personal names, tax identifiers
+ * (a GSTIN embeds the proprietor's PAN) or hardcoded address subfields that could conflict with
+ * admin-configured address updates. Only the country (always India) is added to the address.
  */
 export function buildOrganizationJsonLd(
   settings?: Partial<BusinessSettings>,
 ): Record<string, unknown> {
   const siteUrl = getSiteUrl();
   const brandName = sanitizeBusinessValue(settings?.brandName) || BUSINESS_CONFIG.brandName;
-  const gstin = sanitizeBusinessValue(BUSINESS_CONFIG.credentialsPlaceholders.gstin);
   const salesEmail = sanitizeBusinessValue(
     settings?.salesEmail ?? DEFAULT_BUSINESS_SETTINGS.salesEmail,
   );
@@ -279,7 +279,6 @@ export function buildOrganizationJsonLd(
     '@context': 'https://schema.org',
     '@type': ['Organization', 'LocalBusiness'],
     name: brandName,
-    ...(gstin ? { taxID: gstin } : {}),
     url: siteUrl,
     logo: toAbsoluteUrl('/assets/images/mk_traders_emblem_1796147041374.jpg'),
     image: toAbsoluteUrl('/assets/images/storefront_dual_proprietor_banner_1796926801319.jpg'),
@@ -317,6 +316,7 @@ export function buildOrganizationJsonLd(
           address: {
             '@type': 'PostalAddress',
             streetAddress: address,
+            addressCountry: 'IN',
           },
         }
       : {}),
