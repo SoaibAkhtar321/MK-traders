@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PRODUCTS } from '../../src/data/products';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PRODUCTS, seedTestProducts } from '../fixtures/isolatedProducts';
 import { hmacSha256Hex } from '../../worker/lib/crypto';
 import { resetRuntimeState, runtimeState } from '../../worker/lib/state';
 import { handleAuthRoutes } from '../../worker/modules/auth';
@@ -29,13 +29,16 @@ const VALID_IN_CUSTOMER = {
 
 const SAMPLE_ITEMS = [
   {
-    productId: 'prod-rice-1121',
+    productId: 'test-prod-rice-1121',
     variantId: 'v-rice-1121-25kg',
     quantity: 2,
   },
 ];
 
 describe('security, auth, catalog, and payment verification hardening', () => {
+  beforeEach(() => {
+    seedTestProducts();
+  });
   afterEach(() => {
     vi.restoreAllMocks();
     resetRuntimeState();
@@ -164,7 +167,7 @@ describe('security, auth, catalog, and payment verification hardening', () => {
 
   it('blocks duplicate line-item stock bypass and bulk_enquiry direct checkout in validateAndPriceOrderItems', async () => {
     const env = makeEnv();
-    const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121');
+    const baseProduct = PRODUCTS.find((p) => p.id === 'test-prod-rice-1121');
     expect(baseProduct).toBeDefined();
 
     runtimeState.products = [
@@ -184,8 +187,8 @@ describe('security, auth, catalog, and payment verification hardening', () => {
     const splitRes = await validateAndPriceOrderItems(
       env,
       [
-        { productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2, selectedSize: 'A' },
-        { productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2, selectedSize: 'B' },
+        { productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2, selectedSize: 'A' },
+        { productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2, selectedSize: 'B' },
       ],
       { shippingMethod: 'domestic_standard', countryCode: 'IN' },
     );
