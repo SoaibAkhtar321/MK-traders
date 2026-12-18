@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PRODUCTS } from '../fixtures/legacyProducts';
+import { PRODUCTS, seedTestProducts } from '../fixtures/isolatedProducts';
 import { hmacSha256Hex, sha256Hex } from '../../worker/lib/crypto';
 import { resetDevRateLimitBuckets } from '../../worker/lib/rateLimit';
 import {
@@ -162,6 +162,7 @@ function createPaymentOrderRequest(
 describe('MK Traders — Order, Inventory & Payment Reliability (20 Production Scenarios)', () => {
   beforeEach(() => {
     resetRuntimeState();
+    seedTestProducts();
     resetDevRateLimitBuckets();
     vi.restoreAllMocks();
   });
@@ -186,6 +187,7 @@ describe('MK Traders — Order, Inventory & Payment Reliability (20 Production S
 
     // 1b. Concurrent Razorpay checkouts for final 1 unit
     resetRuntimeState();
+    seedTestProducts();
     seedProductStock(1);
     let rzpCreateCalls = 0;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
