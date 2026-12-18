@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
 import { CATEGORIES } from '../../src/data/categories';
 import { FAQ_GROUPS } from '../../src/data/faqs';
-import { PRODUCTS } from '../fixtures/legacyProducts';
+import { PRODUCTS, seedTestProducts } from '../fixtures/isolatedProducts';
 import { resetRuntimeState, runtimeState } from '../../worker/lib/state';
 import { handleAuthRoutes } from '../../worker/modules/auth';
 import { handleCustomerRoutes } from '../../worker/modules/customer';
@@ -44,6 +44,7 @@ describe('MK Traders Branding, About Us, Legal Pages & Customer Consent', () => 
 
   beforeEach(() => {
     resetRuntimeState();
+    seedTestProducts();
   });
 
   afterEach(() => {
