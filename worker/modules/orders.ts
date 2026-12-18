@@ -12,6 +12,7 @@ import {
 } from '../../src/config/currency';
 import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
 import { PRODUCTS } from '../../src/data/products';
+import { isRemovedSampleProduct } from '../../src/data/removedSampleProducts';
 import type { Product, ProductVariant } from '../../src/types/store';
 import { randomHex, sha256Hex, timingSafeEqualString } from '../lib/crypto';
 import { assertProductionPersistence, isProductionEnv } from '../lib/env';
@@ -212,7 +213,7 @@ function findLocalCatalogProduct(productId: string): Product | null {
   const runtimeMatch = runtimeState.products.find(
     (p) => String(p.id) === productId,
   ) as Product | undefined;
-  if (runtimeMatch && Array.isArray(runtimeMatch.variants)) {
+  if (runtimeMatch && !isRemovedSampleProduct(runtimeMatch) && Array.isArray(runtimeMatch.variants)) {
     return runtimeMatch;
   }
   return PRODUCTS.find((p) => p.id === productId) || null;
@@ -294,6 +295,7 @@ export async function loadAuthoritativeProducts(
     }
 
     for (const row of rows) {
+      if (isRemovedSampleProduct({ id: row.id, slug: row.payload?.slug })) continue;
       if (row.payload && Array.isArray(row.payload.variants)) {
         result.set(row.id, {
           ...row.payload,

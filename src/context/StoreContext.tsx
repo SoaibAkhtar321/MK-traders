@@ -9,6 +9,8 @@ import {
 } from '../config/business';
 import { ASSETS, CATEGORIES } from '../data/categories';
 import { PRODUCTS } from '../data/products';
+import { sanitizeSavedProductCatalog } from '../lib/catalogCleanup';
+import { isRemovedSampleProduct } from '../data/removedSampleProducts';
 import {
   buildCartItemFromProduct,
   extractBaseVariantId,
@@ -257,16 +259,7 @@ function loadSavedProducts(): Product[] | null {
   try {
     const saved = localStorage.getItem(CATALOG_KEY);
     if (!saved) return null;
-    const parsed = JSON.parse(saved);
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-    return parsed.map((p: Product) => ({
-      ...p,
-      status: p.status || 'published',
-      enableBuyNow: p.enableBuyNow ?? true,
-      enableBulkEnquiry: p.enableBulkEnquiry ?? true,
-      images: Array.isArray(p.images) && p.images.length > 0 ? p.images : PRODUCTS[0].images,
-      variants: Array.isArray(p.variants) && p.variants.length > 0 ? p.variants : PRODUCTS[0].variants,
-    }));
+    return sanitizeSavedProductCatalog(JSON.parse(saved));
   } catch {
     return null;
   }
@@ -323,12 +316,12 @@ export function StoreProvider({
   // Deterministic initial state on SSR and first client render prevents React hydration mismatches
   const [hasHydrated, setHasHydrated] = useState(false);
   const [allProducts, setProducts] = useState<Product[]>(() =>
-    initialProducts ? initialProducts : getDefaultProducts(),
+    initialProducts !== undefined ? initialProducts : getDefaultProducts(),
   );
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogSource, setCatalogSource] = useState<'supabase' | 'dev-seed' | 'local'>(
-    initialProducts ? 'supabase' : 'dev-seed',
+    initialProducts !== undefined ? 'supabase' : 'dev-seed',
   );
   const [managedCategories, setManagedCategories] = useState<ManagedCategory[]>(
     DEFAULT_MANAGED_CATEGORIES,
@@ -375,16 +368,15 @@ export function StoreProvider({
       if (Array.isArray(data?.products)) {
         const src = data?.source === 'supabase' ? 'supabase' : 'dev-seed';
         setCatalogSource(src);
-        if (src === 'supabase' || data.products.length > 0) {
-          setProducts(
-            (data.products as Product[]).map((p) => ({
-              ...p,
-              status: p.status || 'published',
-              enableBuyNow: p.enableBuyNow ?? true,
-              enableBulkEnquiry: p.enableBulkEnquiry ?? true,
-            })),
-          );
-        }
+        // A successful empty catalogue is valid and must evict old browser listings.
+        setProducts(
+          (data.products as Product[]).filter((p) => !isRemovedSampleProduct(p)).map((p) => ({
+            ...p,
+            status: p.status || 'published',
+            enableBuyNow: p.enableBuyNow ?? true,
+            enableBulkEnquiry: p.enableBulkEnquiry ?? true,
+          })),
+        );
       }
     } catch {
       setCatalogError('Network error while refreshing product catalog.');
@@ -396,7 +388,7 @@ export function StoreProvider({
   // Hydrate persisted client-only storage safely on mount (preserves guest cart & checkout session)
   useEffect(() => {
     try {
-      if (!initialProducts) {
+      if (initialProducts === undefined) {
         const savedProds = loadSavedProducts();
         if (savedProds) {
           setProducts(savedProds);
@@ -1107,13 +1099,18 @@ export function StoreProvider({
   );
 
   const resetCatalogToDefaults = useCallback(() => {
-    setProducts(PRODUCTS.map((p) => ({ ...p, status: 'published' })));
+    // Never wipe genuine admin-created catalogue records.
+    setProducts((current) => current.filter((p) => !isRemovedSampleProduct(p)));
     try {
-      localStorage.removeItem(CATALOG_KEY);
+      const saved = localStorage.getItem(CATALOG_KEY);
+      if (saved !== null) {
+        const safe = sanitizeSavedProductCatalog(JSON.parse(saved));
+        if (safe) localStorage.setItem(CATALOG_KEY, JSON.stringify(safe));
+      }
     } catch {
-      // ignore
+      // Ignore malformed catalogue storage; preserve unrelated customer data.
     }
-    showToast('Restored default MK Traders catalog.');
+    showToast('Old sample listings removed; genuine products preserved.');
   }, [showToast]);
 
   const updateManagedCategory = useCallback(

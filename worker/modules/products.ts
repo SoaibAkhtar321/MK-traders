@@ -4,6 +4,7 @@ import {
   validateCategoryAttributesServer,
 } from '../../src/config/categoryAttributes';
 import { PRODUCTS } from '../../src/data/products';
+import { isRemovedSampleProduct } from '../../src/data/removedSampleProducts';
 import { parseCsvText } from '../lib/csv';
 import { assertProductionPersistence, isProductionEnv } from '../lib/env';
 import {
@@ -467,7 +468,7 @@ function getDevRuntimeCatalogPool(sortPrimaryFirst = true): Record<string, unkno
     byId.set(seed.id, { ...seed, status: seed.status || 'published' } as unknown as Record<string, unknown>);
   }
   for (const item of runtimeState.products) {
-    if (item.id) byId.set(String(item.id), item);
+    if (item.id && !isRemovedSampleProduct(item)) byId.set(String(item.id), item);
   }
   for (const [id, item] of byId.entries()) {
     const syncedImgs = runtimeState.productImages.get(id);
@@ -555,9 +556,8 @@ export async function handleProductRoutes(
       );
       if (supaRes && supaRes.ok) {
         const rows = (await supaRes.json()) as Record<string, unknown>[];
-        const normalized = rows.map((row) =>
-          normalizeSupabaseProductRow(row, { sortPrimaryFirst: true }),
-        );
+        const normalized = rows.filter((row) => !isRemovedSampleProduct({ id: row.id, slug: row.slug }))
+          .map((row) => normalizeSupabaseProductRow(row, { sortPrimaryFirst: true }));
         return jsonResponse({ products: normalized, source: 'supabase' });
       }
 
@@ -636,9 +636,8 @@ export async function handleProductRoutes(
         const rows = (await supaRes.json()) as Record<string, unknown>[];
         const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
         return jsonResponse({
-          products: rows.map((row) =>
-            normalizeSupabaseProductRow(row, { sortPrimaryFirst: false }),
-          ),
+          products: rows.filter((row) => !isRemovedSampleProduct({ id: row.id, slug: row.slug }))
+            .map((row) => normalizeSupabaseProductRow(row, { sortPrimaryFirst: false })),
           pagination: buildPaginationMeta(page, limit, total),
           source: 'supabase',
         });
@@ -817,6 +816,16 @@ export async function handleProductRoutes(
         return;
       }
 
+      const imageUrl = (row.image_url || '').trim();
+      if (imageUrl && !isSafeHttpOrMediaUrl(imageUrl)) {
+        errors.push({ row: rowNum, message: 'Invalid product image URL.' });
+        return;
+      }
+      if (status === 'published' && !imageUrl) {
+        errors.push({ row: rowNum, message: 'Published products need a genuine product image URL.' });
+        return;
+      }
+
       const id = (row.id || '').trim().slice(0, 80) || `csv-${Date.now()}-${index}`;
       const slug = sanitizeSlug(row.slug || name) || `product-${Date.now()}-${index}`;
       const packLabel = (row.variant_label || row.pack_label || 'Standard Pack').trim().slice(0, 60);
@@ -847,15 +856,7 @@ export async function handleProductRoutes(
         packagingSummary: packLabel,
         description: (row.description || `${name} supplied by MK Traders.`).trim().slice(0, 2000),
         highlights: ['Quality-checked by MK Traders before dispatch'],
-        images: [
-          {
-            src: isSafeHttpOrMediaUrl(row.image_url || '')
-              ? row.image_url
-              : '/assets/images/rice_traditional_sona_bowls_1795811240925.jpg',
-            alt: (row.image_alt || name).trim().slice(0, 160),
-            caption: name,
-          },
-        ],
+        images: imageUrl ? [{ src: imageUrl, alt: (row.image_alt || name).trim().slice(0, 160), caption: name }] : [],
         variants: [
           {
             id: `var-${id}-1`,

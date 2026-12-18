@@ -6,7 +6,7 @@ import {
   isValidSellingUnitForCategory,
   validateCategoryAttributesServer,
 } from '../../src/config/categoryAttributes';
-import { PRODUCTS } from '../../src/data/products';
+import { PRODUCTS } from '../fixtures/legacyProducts';
 import {
   buildCartItemFromProduct,
   buildStableCartItemKey,

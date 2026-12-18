@@ -4,6 +4,7 @@ import {
   type ConsentSource,
 } from '../../src/config/legal';
 import { PRODUCTS } from '../../src/data/products';
+import { isRemovedSampleProduct } from '../../src/data/removedSampleProducts';
 import type { Product } from '../../src/types/store';
 import { randomInt } from '../lib/crypto';
 import { assertProductionPersistence } from '../lib/env';
@@ -49,7 +50,7 @@ function normalizePhoneDigits(raw: string): string {
 
 function findCatalogProduct(productId?: string, productSlug?: string): Product | null {
   const runtimeCatalog = runtimeState.products as unknown as Product[];
-  const pool = [...runtimeCatalog, ...PRODUCTS];
+  const pool = [...runtimeCatalog, ...PRODUCTS].filter((p) => !isRemovedSampleProduct(p));
   if (productId) {
     const byId = pool.find((p) => p && String(p.id) === productId);
     if (byId) return byId;

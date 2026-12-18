@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
 import { CATEGORIES } from '../../src/data/categories';
 import { FAQ_GROUPS } from '../../src/data/faqs';
-import { PRODUCTS } from '../../src/data/products';
+import { PRODUCTS } from '../fixtures/legacyProducts';
 import { resetRuntimeState, runtimeState } from '../../worker/lib/state';
 import { handleAuthRoutes } from '../../worker/modules/auth';
 import { handleCustomerRoutes } from '../../worker/modules/customer';

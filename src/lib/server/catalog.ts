@@ -3,6 +3,7 @@ import { sanitizeCategoryAttributes } from '../../config/categoryAttributes';
 import { DEFAULT_BUSINESS_SETTINGS } from '../../config/business';
 import { CATEGORIES } from '../../data/categories';
 import { PRODUCTS } from '../../data/products';
+import { isRemovedSampleProduct } from '../../data/removedSampleProducts';
 import type {
   BusinessSettings,
   CategoryInfo,
@@ -63,7 +64,7 @@ function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
   const slug = String(row.slug || payload.slug || '').trim();
   const name = String(row.name || payload.name || '').trim();
   const category = String(row.category_slug || payload.category || '') as CategorySlug;
-  if (!id || !slug || !name || !category) return null;
+  if (!id || !slug || !name || !category || isRemovedSampleProduct({ id, slug })) return null;
 
   const availability =
     row.availability === 'in_stock' ||
@@ -157,22 +158,11 @@ function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
     if (mapped.length > 0 && !mapped.some((m) => m.isPrimary)) {
       mapped[0].isPrimary = true;
     }
-    images =
-      mapped.length > 0
-        ? mapped
-        : [
-            {
-              src: '/assets/images/rice_traditional_sona_bowls_1795811240925.jpg',
-              alt: name,
-              caption: name,
-              isPrimary: true,
-              sortOrder: 0,
-            },
-          ];
+    images = mapped;
   } else if (payloadImages.length > 0) {
     const firstPrimaryIdx = payloadImages.findIndex((i) => Boolean(i?.isPrimary));
     const primaryIdx = firstPrimaryIdx >= 0 ? firstPrimaryIdx : 0;
-    const normalizedLegacy = payloadImages.map((img, idx) => ({
+    const normalizedLegacy = payloadImages.filter((img) => typeof img?.src === 'string' && img.src.trim().length > 0).map((img, idx) => ({
       ...img,
       sortOrder: typeof img.sortOrder === 'number' ? img.sortOrder : idx,
       isPrimary: idx === primaryIdx,
@@ -183,15 +173,7 @@ function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
     }
     images = normalizedLegacy;
   } else {
-    images = [
-      {
-        src: '/assets/images/rice_traditional_sona_bowls_1795811240925.jpg',
-        alt: name,
-        caption: name,
-        isPrimary: true,
-        sortOrder: 0,
-      },
-    ];
+    images = [];
   }
 
   const faqEntries = Array.isArray(row.faq_entries)
@@ -486,7 +468,7 @@ export async function getPublishedProductsForSitemap(): Promise<SitemapProductEn
         break;
       }
       const res = await fetch(
-        `${sb.url}/rest/v1/products?select=slug,category_slug,status,updated_at&status=eq.published&order=updated_at.desc,id.asc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
+        `${sb.url}/rest/v1/products?select=id,slug,category_slug,status,updated_at&status=eq.published&order=updated_at.desc,id.asc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
         {
           headers: {
             apikey: sb.anonKey,
@@ -504,7 +486,7 @@ export async function getPublishedProductsForSitemap(): Promise<SitemapProductEn
       for (const row of rows) {
         if (typeof row.status === 'string' && row.status !== 'published') continue;
         const slug = typeof row.slug === 'string' ? row.slug.trim() : '';
-        if (!slug) continue;
+        if (!slug || isRemovedSampleProduct({ id: row.id, slug })) continue;
         const key = slug.toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
@@ -563,7 +545,7 @@ export async function getServerPublishedProductSlugs(): Promise<string[]> {
   try {
     for (let offset = 0; offset < FULL_CATALOG_MAX_PRODUCTS; offset += FULL_CATALOG_PAGE_SIZE) {
       const res = await fetch(
-        `${sb.url}/rest/v1/products?select=slug&status=eq.published&order=updated_at.desc,id.asc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
+        `${sb.url}/rest/v1/products?select=id,slug&status=eq.published&order=updated_at.desc,id.asc&limit=${FULL_CATALOG_PAGE_SIZE}&offset=${offset}`,
         {
           headers: {
             apikey: sb.anonKey,
@@ -577,7 +559,7 @@ export async function getServerPublishedProductSlugs(): Promise<string[]> {
         break;
       }
 
-      const rows = (await res.json()) as Array<{ slug?: unknown }>;
+      const rows = (await res.json()) as Array<{ id?: unknown; slug?: unknown }>;
       if (!Array.isArray(rows)) {
         if (offset === 0) return isProductionRuntime() ? [] : devSlugs;
         break;
@@ -585,7 +567,7 @@ export async function getServerPublishedProductSlugs(): Promise<string[]> {
 
       for (const row of rows) {
         const slug = typeof row.slug === 'string' ? row.slug.trim() : '';
-        if (!slug) continue;
+        if (!slug || isRemovedSampleProduct({ id: row.id, slug })) continue;
         const key = slug.toLowerCase();
         if (!seen.has(key)) {
           seen.add(key);

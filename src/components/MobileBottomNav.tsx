@@ -257,8 +257,8 @@ export function MobileBottomNav({
                                 >
                                   <div className="w-12 h-12 rounded-lg shrink-0 overflow-hidden bg-[#F3EFE6]">
                                     <ResilientImage
-                                      src={product.images[0].src}
-                                      alt={product.images[0].alt}
+                                      src={product.images[0]?.src || ''}
+                                      alt={product.images[0]?.alt || product.name}
                                       fallbackLabel={product.name}
                                       className="w-full h-full object-cover"
                                     />

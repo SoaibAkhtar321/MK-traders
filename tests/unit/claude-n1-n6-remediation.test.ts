@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { PRODUCTS } from '../../src/data/products';
+import { PRODUCTS } from '../fixtures/legacyProducts';
 import { hmacSha256Base64, hmacSha256Hex } from '../../worker/lib/crypto';
 import { resetRuntimeState, runtimeState } from '../../worker/lib/state';
 import { toBase64Url } from '../../worker/lib/webPush';

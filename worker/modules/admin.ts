@@ -1,5 +1,6 @@
 import { BUSINESS_CONFIG } from '../../src/config/business';
 import { PRODUCTS } from '../../src/data/products';
+import { isRemovedSampleProduct } from '../../src/data/removedSampleProducts';
 import { parseCsvText } from '../lib/csv';
 import { assertProductionPersistence } from '../lib/env';
 import {
@@ -99,7 +100,7 @@ function getMergedInventoryPool(): Array<Record<string, unknown>> {
   }
   for (const prod of runtimeState.products) {
     const id = String(prod.id || '');
-    if (!id) continue;
+    if (!id || isRemovedSampleProduct(prod)) continue;
     const variants = Array.isArray(prod.variants) ? (prod.variants as Record<string, unknown>[]) : [];
     byId.set(id, {
       id,
@@ -356,7 +357,10 @@ export async function handleAdminRoutes(
       if (supaRes && supaRes.ok) {
         source = 'supabase';
         const rows = (await supaRes.json()) as Record<string, unknown>[];
-        items = rows.map((r) => {
+        items = rows.filter((r) => !isRemovedSampleProduct({
+          id: r.id,
+          slug: (r.payload && typeof r.payload === 'object' ? (r.payload as Record<string, unknown>).slug : undefined),
+        })).map((r) => {
           const payload = (r.payload && typeof r.payload === 'object' ? r.payload : {}) as Record<
             string,
             unknown

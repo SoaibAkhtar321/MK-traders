@@ -12,6 +12,7 @@ import {
 } from '../../src/config/currency';
 import { LEGAL_POLICY_VERSION } from '../../src/config/legal';
 import { PRODUCTS } from '../../src/data/products';
+import { isRemovedSampleProduct } from '../../src/data/removedSampleProducts';
 import type { Product } from '../../src/types/store';
 import {
   hmacSha256Base64,
@@ -195,7 +196,7 @@ function findDevLocalProductStock(productId: string): Product | null {
   const runtimeMatch = runtimeState.products.find(
     (p) => String(p.id) === productId,
   ) as unknown as Product | undefined;
-  if (runtimeMatch && Array.isArray(runtimeMatch.variants)) {
+  if (runtimeMatch && !isRemovedSampleProduct(runtimeMatch) && Array.isArray(runtimeMatch.variants)) {
     return runtimeMatch;
   }
   return PRODUCTS.find((p) => p.id === productId) || null;

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import nextConfig from '../../next.config';
 import { CATEGORIES } from '../../src/data/categories';
-import { PRODUCTS } from '../../src/data/products';
+import { PRODUCTS } from '../fixtures/legacyProducts';
 import {
   DEFAULT_OG_IMAGE,
   buildCategoriesCollectionJsonLd,

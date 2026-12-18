@@ -10,7 +10,7 @@ import {
   normalizeSiteOrigin,
 } from '../../src/config/business';
 import { CATEGORIES } from '../../src/data/categories';
-import { PRODUCTS } from '../../src/data/products';
+import { PRODUCTS } from '../fixtures/legacyProducts';
 import {
   buildCollectionJsonLd,
   buildPageMetadata,

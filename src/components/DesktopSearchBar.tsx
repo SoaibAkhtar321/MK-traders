@@ -182,8 +182,8 @@ export function DesktopSearchBar() {
                             >
                               <div className="w-11 h-11 rounded-lg shrink-0 bg-[#F3EFE6] overflow-hidden">
                                 <ResilientImage
-                                  src={product.images[0].src}
-                                  alt={product.images[0].alt}
+                                  src={product.images[0]?.src || ''}
+                                  alt={product.images[0]?.alt || product.name}
                                   fallbackLabel={product.name}
                                   className="w-full h-full object-cover"
                                 />

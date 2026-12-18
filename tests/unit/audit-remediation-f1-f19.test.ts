@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PRODUCTS } from '../../src/data/products';
+import { PRODUCTS } from '../fixtures/legacyProducts';
 import { sanitizeRedirectPath } from '../../src/services/authService';
 import { processAdminOrderRefund } from '../../src/services/paymentGateway';
 import { hmacSha256Base64, hmacSha256Hex, sha256Hex } from '../../worker/lib/crypto';
