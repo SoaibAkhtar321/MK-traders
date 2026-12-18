@@ -284,37 +284,59 @@ export async function getServerCatalog(): Promise<Product[]> {
     return isProductionRuntime() ? [] : devSeed;
   }
 
+  const PAGE_SIZE = 500;
+  const MAX_PRODUCTS = 50_000;
+  const hydratedAll: Product[] = [];
+
   try {
-    const res = await fetch(
-      `${sb.url}/rest/v1/products?select=*,product_images(*)&status=eq.published&order=updated_at.desc&limit=500`,
-      {
-        headers: {
-          apikey: sb.anonKey,
-          Authorization: `Bearer ${sb.anonKey}`,
+    for (let offset = 0; offset < MAX_PRODUCTS; offset += PAGE_SIZE) {
+      const res = await fetch(
+        `${sb.url}/rest/v1/products?select=*,product_images(*)&status=eq.published&order=updated_at.desc&limit=${PAGE_SIZE}&offset=${offset}`,
+        {
+          headers: {
+            apikey: sb.anonKey,
+            Authorization: `Bearer ${sb.anonKey}`,
+          },
+          next: { revalidate: 60, tags: ['catalog', 'products'] },
         },
-        next: { revalidate: 60, tags: ['catalog', 'products'] },
-      },
-    );
+      );
 
-    if (!res.ok) {
-      return isProductionRuntime() ? [] : devSeed;
+      if (!res.ok) {
+        console.error(`[catalog] getServerCatalog HTTP ${res.status}`);
+        if (offset === 0) {
+          return isProductionRuntime() ? [] : devSeed;
+        }
+        break;
+      }
+
+      const rows = (await res.json()) as Array<Record<string, unknown>>;
+      if (!Array.isArray(rows)) {
+        if (offset === 0) {
+          return isProductionRuntime() ? [] : devSeed;
+        }
+        break;
+      }
+
+      for (const row of rows) {
+        const product = hydrateSupabaseProduct(row);
+        if (product) hydratedAll.push(product);
+      }
+
+      if (rows.length < PAGE_SIZE) {
+        break;
+      }
     }
-
-    const rows = (await res.json()) as Array<Record<string, unknown>>;
-    if (!Array.isArray(rows)) {
-      return isProductionRuntime() ? [] : devSeed;
-    }
-
-    const hydrated = rows
-      .map(hydrateSupabaseProduct)
-      .filter((p): p is Product => p !== null);
 
     // In production, live Supabase is authoritative (even when 0 rows exist).
     if (isProductionRuntime()) {
-      return hydrated;
+      return hydratedAll;
     }
-    return hydrated.length > 0 ? hydrated : devSeed;
-  } catch {
+    return hydratedAll.length > 0 ? hydratedAll : devSeed;
+  } catch (err) {
+    console.error(
+      '[catalog] getServerCatalog failed:',
+      err instanceof Error ? err.message : 'unknown error',
+    );
     return isProductionRuntime() ? [] : devSeed;
   }
 }

@@ -278,30 +278,36 @@ export function MarketplaceHeroBanner() {
                 {/* Right Photo Collage (Compact 2-tile row on mobile, 4-tile collage on tablet/desktop) */}
                 <div className="md:col-span-6 px-3.5 pb-3.5 pt-0 sm:p-4 lg:p-5 flex items-center">
                   <div className="grid grid-cols-2 gap-2 sm:gap-2.5 w-full">
-                    {slide.images.map((img, idx) => (
-                      <Link
-                        key={img.label}
-                        href={img.to}
-                        className={`group relative aspect-[16/9.5] rounded-md sm:rounded-lg overflow-hidden bg-[#102B24] ${
-                          idx >= 2 ? 'hidden md:block' : 'block'
-                        }`}
-                      >
-                        <ResilientImage
-                          src={img.src}
-                          alt={img.alt}
-                          fallbackLabel={img.label}
-                          loading="eager"
-                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
-                        />
-                        <div
-                          aria-hidden="true"
-                          className="absolute inset-x-0 bottom-0 h-10 sm:h-12 bg-gradient-to-t from-black/75 via-black/30 to-transparent"
-                        />
-                        <span className="absolute bottom-1.5 left-2 right-2 sm:bottom-2 sm:left-2.5 sm:right-2.5 text-[11px] sm:text-xs font-semibold text-white truncate">
-                          {img.label}
-                        </span>
-                      </Link>
-                    ))}
+                    {slide.images.map((img, idx) => {
+                      const isWideBanner = img.src.includes('banner_');
+                      return (
+                        <Link
+                          key={img.label}
+                          href={img.to}
+                          className={`group relative aspect-[16/9.5] rounded-md sm:rounded-lg overflow-hidden bg-[#102B24] ${
+                            idx >= 2 ? 'hidden md:block' : 'block'
+                          }`}
+                        >
+                          <ResilientImage
+                            src={img.src}
+                            alt={img.alt}
+                            fallbackLabel={img.label}
+                            width={1000}
+                            height={isWideBanner ? 558 : 747}
+                            loading="eager"
+                            fetchPriority={activeSlide === 0 && idx < 2 ? 'high' : 'auto'}
+                            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                          />
+                          <div
+                            aria-hidden="true"
+                            className="absolute inset-x-0 bottom-0 h-10 sm:h-12 bg-gradient-to-t from-black/75 via-black/30 to-transparent"
+                          />
+                          <span className="absolute bottom-1.5 left-2 right-2 sm:bottom-2 sm:left-2.5 sm:right-2.5 text-[11px] sm:text-xs font-semibold text-white truncate">
+                            {img.label}
+                          </span>
+                        </Link>
+                      );
+                    })}
                   </div>
                 </div>
               </div>

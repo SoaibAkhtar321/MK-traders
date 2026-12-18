@@ -198,6 +198,25 @@ export function ShopPage() {
     ? 'Trending Products'
     : 'All Marketplace Products';
 
+  const trimmedQuery = searchQuery.trim();
+  const isFilteredShopView =
+    !savedOnly &&
+    (trimmedQuery !== '' || collectionFilter !== 'all' || selectedCategory !== 'all');
+
+  const seoTitle = savedOnly
+    ? 'Saved Wishlist | MK Traders'
+    : trimmedQuery
+    ? `Search "${trimmedQuery}" | MK Traders`
+    : collectionFilter === 'popular'
+    ? 'Trending Products | MK Traders'
+    : collectionFilter === 'new'
+    ? 'New Arrival Products | MK Traders'
+    : 'Shop All Marketplace Products | MK Traders';
+
+  const seoDescription = savedOnly
+    ? 'Your saved wishlist products on MK Traders.'
+    : 'Browse all MK Traders products across Basmati rice, natural honey, spices, clothing, copper & brass utensils, and gate hardware with retail & wholesale packs.';
+
   const sidebarContent = (
     <div className="space-y-5">
       <div>
@@ -363,9 +382,11 @@ export function ShopPage() {
   return (
     <div className="bg-[#F8F6F1] pb-12">
       <SeoHead
-        title={`${pageTitle} | MK Traders`}
-        description={`Browse and order all ${allProducts.length} MK Traders marketplace products across Rice & Grains, Honey, Spices & Masala, Clothing, Copper & Brass Utensils, and Gate Hardware & Fittings.`}
+        title={seoTitle}
+        description={seoDescription}
         path="/shop"
+        noIndex={savedOnly || isFilteredShopView}
+        followOnNoIndex={!savedOnly && isFilteredShopView}
         breadcrumbs={[
           { name: 'Home', path: '/' },
           { name: pageTitle, path: '/shop' },

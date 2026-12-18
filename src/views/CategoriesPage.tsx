@@ -23,13 +23,9 @@ export function CategoriesPage() {
   return (
     <div className="bg-[#F8F6F1] pb-12">
       <SeoHead
-        title="All Categories – Rice & Grains, Honey, Spices, Clothing, Copper & Brass, Gate Hardware | MK Traders"
-        description="Explore all six MK Traders marketplace categories: Rice & Grains, Honey, Spices & Masala, Clothing, Copper & Brass Utensils, and Gate Hardware & Fittings."
+        title="All Product Categories | MK Traders"
+        description="Explore all 6 MK Traders categories: Rice & Grains, Natural Honey, Spices & Masala, Clothing, Copper & Brass Utensils, and Gate Hardware & Fittings."
         path="/categories"
-        breadcrumbs={[
-          { name: 'Home', path: '/' },
-          { name: 'All Categories', path: '/categories' },
-        ]}
       />
 
       <div className="mk-container pt-3 sm:pt-4 space-y-3.5 sm:space-y-5">

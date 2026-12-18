@@ -28,7 +28,7 @@ import { ProductBulkEnquiryCard } from '../components/ProductBulkEnquiryCard';
 import { ProductCard } from '../components/ProductCard';
 import { ResilientImage } from '../components/ResilientImage';
 import { SeoHead } from '../components/SeoHead';
-import { buildWhatsAppEnquiryUrl } from '../config/business';
+import { buildWhatsAppEnquiryUrl, getCanonicalSiteOrigin } from '../config/business';
 import {
   formatCategoryAttributeEntries,
   getUnitOptionsForCategory,
@@ -289,9 +289,7 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
     ? `?variant=${encodeURIComponent(activeVariant.id)}`
     : '';
 
-  const siteOrigin = (process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in')
-    .trim()
-    .replace(/\/+$/, '');
+  const siteOrigin = getCanonicalSiteOrigin();
   const currentProductUrl = `${siteOrigin}/product/${product.slug}${variantQuerySuffix}`;
 
   const variantSummary = [
@@ -473,12 +471,25 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
   };
 
   const liked = isProductLiked(product.id);
+  const validPrices = product.variants
+    .map((v) => v.priceINR)
+    .filter((n) => Number.isFinite(n) && n > 0);
+  const minPriceINR = validPrices.length > 0 ? Math.min(...validPrices) : null;
+  const fallbackSeoDescription = `${product.name} in ${product.categoryName}${
+    minPriceINR !== null ? ` — starting at ₹${minPriceINR.toLocaleString('en-IN')}` : ''
+  }. Available in retail & bulk packs at MK Traders.`;
+  const effectiveSeoDescription =
+    product.seoDescription && product.seoDescription.trim() !== product.name
+      ? product.seoDescription.trim()
+      : product.shortSubtitle && product.shortSubtitle.trim() !== product.name
+      ? product.shortSubtitle.trim()
+      : product.description?.trim() || fallbackSeoDescription;
 
   return (
     <div className="bg-[#F8F6F1] pb-28 md:pb-14 overflow-x-clip">
       <SeoHead
-        title={product.seoTitle || `${product.name} | MK Traders`}
-        description={product.seoDescription || product.shortSubtitle}
+        title={product.seoTitle?.trim() || `${product.name} | MK Traders`}
+        description={effectiveSeoDescription}
         path={`/product/${product.slug}`}
         breadcrumbs={[
           { name: 'Home', path: '/' },
@@ -597,6 +608,8 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                         <ResilientImage
                           src={img.src}
                           alt={img.alt}
+                          width={64}
+                          height={64}
                           className={`w-full h-full object-cover ${img.cropClass || ''}`}
                         />
                       </button>
@@ -623,7 +636,10 @@ export function ProductDetailPage({ slug: propSlug }: { slug?: string } = {}) {
                       src={activeImage?.src || ''}
                       alt={activeImage?.alt || product.name}
                       fallbackLabel={product.name}
+                      width={1000}
+                      height={747}
                       loading="eager"
+                      fetchPriority="high"
                       className={`w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03] ${
                         activeImage?.cropClass || ''
                       }`}

@@ -90,7 +90,7 @@ export function FaqPage() {
     <>
       <SeoHead
         title="Frequently Asked Questions (FAQs) | MK Traders"
-        description="Find clear answers about MK Traders accounts, products, pricing, orders, checkout, payments, domestic and international shipping, returns, cancellations, bulk orders, and privacy."
+        description="Answers about MK Traders orders, minimum quantities, pricing, online payments, domestic shipping, international export quotes, returns, and policies."
         path="/faq"
         breadcrumbs={[
           { name: 'Home', path: '/' },

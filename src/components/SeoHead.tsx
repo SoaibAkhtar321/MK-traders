@@ -14,6 +14,7 @@ interface SeoHeadProps {
   breadcrumbs?: BreadcrumbItem[];
   structuredData?: Record<string, unknown> | Record<string, unknown>[];
   noIndex?: boolean;
+  followOnNoIndex?: boolean;
 }
 
 function upsertMetaTag(
@@ -35,9 +36,14 @@ function upsertMetaTag(
  * Client-side document metadata synchronization helper.
  * Primary SEO metadata, canonical URLs, OpenGraph, Twitter Cards, and Schema.org JSON-LD
  * are server-rendered by Next.js App Router (`generateMetadata` + `<JsonLd />`),
- * and this helper keeps fallback/not-found or dynamic client views synchronized.
+ * and this helper keeps dynamic client query views or fallback states synchronized.
  */
-export function SeoHead({ title, description, noIndex }: SeoHeadProps) {
+export function SeoHead({
+  title,
+  description,
+  noIndex,
+  followOnNoIndex = false,
+}: SeoHeadProps) {
   useEffect(() => {
     if (title) {
       document.title = title;
@@ -49,15 +55,17 @@ export function SeoHead({ title, description, noIndex }: SeoHeadProps) {
       upsertMetaTag('meta[property="og:description"]', 'property', 'og:description', description);
       upsertMetaTag('meta[name="twitter:description"]', 'name', 'twitter:description', description);
     }
-    if (typeof noIndex === 'boolean') {
+    if (noIndex === true) {
       upsertMetaTag(
         'meta[name="robots"]',
         'name',
         'robots',
-        noIndex ? 'noindex, nofollow' : 'index, follow',
+        followOnNoIndex ? 'noindex, follow' : 'noindex, nofollow',
       );
+    } else if (noIndex === false) {
+      upsertMetaTag('meta[name="robots"]', 'name', 'robots', 'index, follow');
     }
-  }, [title, description, noIndex]);
+  }, [title, description, noIndex, followOnNoIndex]);
 
   return null;
 }

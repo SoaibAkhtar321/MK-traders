@@ -11,7 +11,11 @@ import {
   Phone,
   Send,
 } from 'lucide-react';
-import { buildTelHref, buildWhatsAppEnquiryUrl } from '../config/business';
+import {
+  buildTelHref,
+  buildWhatsAppEnquiryUrl,
+  getCanonicalSiteOrigin,
+} from '../config/business';
 import { LEGAL_POLICY_VERSION } from '../config/legal';
 import { useAuth } from '../context/AuthContext';
 import { useStore } from '../context/StoreContext';
@@ -72,9 +76,7 @@ export function ProductBulkEnquiryCard({
   ]
     .filter(Boolean)
     .join(' | ');
-  const siteOrigin = (process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in')
-    .trim()
-    .replace(/\/+$/, '');
+  const siteOrigin = getCanonicalSiteOrigin();
   const productUrl = `${siteOrigin}/product/${product.slug}`;
   const whatsappHref = buildWhatsAppEnquiryUrl(
     businessSettings.whatsappNumber,

@@ -50,6 +50,7 @@ import {
   BUSINESS_CONFIG,
   buildTelHref,
   buildWhatsAppEnquiryUrl,
+  getCanonicalSiteOrigin,
 } from '../config/business';
 import { formatCategoryAttributeEntries } from '../config/categoryAttributes';
 import { useAuth } from '../context/AuthContext';
@@ -1082,9 +1083,7 @@ export function AdminPage({ section: propSection }: { section?: string } = {}) {
     'Royal 1121 Steam Basmati Rice',
     {
       variantLabel: '25 kg Sack',
-      productUrl: (process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in')
-        .trim()
-        .replace(/\/+$/, ''),
+      productUrl: getCanonicalSiteOrigin(),
     },
   );
 

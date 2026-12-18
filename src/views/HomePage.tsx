@@ -74,8 +74,8 @@ export function HomePage() {
   return (
     <div className="bg-[#F8F6F1]">
       <SeoHead
-        title="MK Traders – Indian Multi-Category Shopping Marketplace | Rice, Honey, Spices, Clothing, Copper & Brass, Gate Hardware"
-        description="Shop MK Traders' multi-category Indian marketplace across Rice & Grains, Honey, Spices & Masala, Clothing, Copper & Brass Utensils, and Gate Hardware & Fittings — retail packs and bulk wholesale supply."
+        title="MK Traders | Rice, Honey, Spices, Clothing & Wholesale Products"
+        description="Shop quality rice, natural honey, spices, clothing, copper and brass utensils, and gate hardware at MK Traders. Explore retail and wholesale products with bulk enquiry and delivery across India."
         path="/"
       />
 

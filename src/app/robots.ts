@@ -17,6 +17,8 @@ const PRIVATE_PATHS = [
   '/verify-email',
   '/auth/',
   '/api/',
+  '/search',
+  '/products',
 ];
 
 export default function robots(): MetadataRoute.Robots {

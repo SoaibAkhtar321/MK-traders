@@ -643,7 +643,10 @@ export function CategoryPage({ slug: propSlug }: { slug?: string } = {}) {
                 src={category.heroImage}
                 alt={category.heroImageAlt}
                 fallbackLabel={category.name}
+                width={1000}
+                height={747}
                 loading="eager"
+                fetchPriority="high"
                 className="w-full h-full object-cover"
               />
             </div>

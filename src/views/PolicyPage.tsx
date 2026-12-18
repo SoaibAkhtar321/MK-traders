@@ -418,7 +418,7 @@ function buildPolicies(
       path: '/bulk-orders',
       title: 'Bulk & Wholesale Ordering Guide',
       seoTitle: `Bulk & Wholesale Orders | ${brand}`,
-      seoDescription: `How to place wholesale, dealer, contractor, and export bulk orders across all six ${brand} product categories.`,
+      seoDescription: `Order 25 kg–50 kg bags, honey drums, wholesale apparel bundles, brassware dozens & hardware boxes or request custom B2B & export quotes from ${brand}.`,
       subtitle:
         'Bulk pack options plus dedicated quotation support via WhatsApp, phone, and enquiry forms for traders, retailers, contractors, and exporters.',
       requiresLegalReview: false,

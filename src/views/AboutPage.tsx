@@ -73,12 +73,12 @@ export function AboutPage() {
   return (
     <>
       <SeoHead
-        title="About MK Traders | Quality Products & Trusted Indian Trading Business"
-        description="Learn about MK Traders in Rampur, Uttar Pradesh — our genuine multi-category Indian trading shop supplying rice & grains, honey, spices, clothing, copper & brass utensils, and gate hardware."
+        title="About MK Traders | Rampur Multi-Category Trading Store"
+        description="Learn about MK Traders in Rampur, Uttar Pradesh — our shop, GST/IEC/MSME credentials, quality checks, and retail, wholesale & export fulfillment."
         path="/about"
         breadcrumbs={[
           { name: 'Home', path: '/' },
-          { name: 'About MK Traders', path: '/about' },
+          { name: 'About Us', path: '/about' },
         ]}
       />
 
@@ -126,6 +126,11 @@ export function AboutPage() {
               <img
                 src={STOREFRONT_HERO_IMAGE}
                 alt="MK Traders storefront featuring the forest-green and gold signboard with the proprietor portrait emblem, six product categories, and blue-shuttered trading bays"
+                width={1376}
+                height={768}
+                loading="eager"
+                fetchPriority="high"
+                decoding="async"
                 className="w-full h-auto block object-cover"
                 referrerPolicy="no-referrer"
               />
@@ -152,6 +157,10 @@ export function AboutPage() {
                 <img
                   src={SHOP_INTERIOR_AUTHENTIC_IMAGE}
                   alt="Inside the MK Traders shop with the proprietor seated on a traditional striped rug in front of shelves stocked with brass and copper vessels"
+                  width={896}
+                  height={1200}
+                  loading="lazy"
+                  decoding="async"
                   className="w-full h-auto block"
                   referrerPolicy="no-referrer"
                 />
@@ -287,6 +296,10 @@ export function AboutPage() {
                 <img
                   src={SHOP_PEOPLE_TRUST_IMAGE}
                   alt="MK Traders proprietor seated inside the trading shop in front of shelves stocked with rice, grains, pulses, flour sacks, and a digital weighing scale"
+                  width={1086}
+                  height={1448}
+                  loading="lazy"
+                  decoding="async"
                   className="w-full h-auto block"
                 />
                 <figcaption className="px-4 py-3 text-xs text-[#4A554E] bg-[#FAF8F4] border-t border-[#EFEAE0]">
@@ -335,8 +348,11 @@ export function AboutPage() {
                   <img
                     src={category.heroImage}
                     alt={category.heroImageAlt}
+                    width={1000}
+                    height={747}
                     className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
                     loading="lazy"
+                    decoding="async"
                   />
                 </div>
                 <div className="p-5 flex-1 flex flex-col">

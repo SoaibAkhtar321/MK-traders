@@ -101,6 +101,8 @@
       // ],
       "vars": {
         "APP_ENV": "production",
+        "NEXT_PUBLIC_SITE_URL": "https://mktraders.cc",
+        "APP_URL": "https://mktraders.cc",
         // Keep production online payments disabled by default so real charges cannot be
         // accidentally enabled or fall back to test keys. Switch to "live" ONLY after
         // live Razorpay secrets (rzp_live_* + RAZORPAY_KEY_SECRET + RAZORPAY_WEBHOOK_SECRET)

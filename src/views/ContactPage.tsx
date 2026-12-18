@@ -185,13 +185,9 @@ export function ContactPage() {
   return (
     <>
       <SeoHead
-        title="Bulk Quotation & Trade Enquiries | MK Traders India"
-        description="Request wholesale pricing or international export quotations from MK Traders for Indian rice, natural honey, spices and masala, and handcrafted brass utensils."
+        title="Contact MK Traders | Wholesale, Export & Retail Desk"
+        description="Contact MK Traders in Rampur, UP for retail support, wholesale quotations, custom bulk packaging, export freight enquiries, and showroom directions."
         path="/contact"
-        breadcrumbs={[
-          { name: 'Home', path: '/' },
-          { name: 'Contact & Trade Desk', path: '/contact' },
-        ]}
       />
 
       {/* Dark Evergreen Hero Banner */}

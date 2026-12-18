@@ -59,6 +59,8 @@ export function PromotionalCollectionsGrid() {
                   src={ASSETS.bannerRiceWide}
                   alt="Basmati rice in bulk sacks"
                   fallbackLabel="Rice Collection"
+                  width={1000}
+                  height={558}
                   className="w-full h-full object-cover hover:scale-[1.04] transition-transform duration-300"
                 />
               </Link>
@@ -70,6 +72,8 @@ export function PromotionalCollectionsGrid() {
                   src={ASSETS.bannerHoneyWide}
                   alt="Natural amber Indian honey pouring into glass jars"
                   fallbackLabel="Honey Collection"
+                  width={1000}
+                  height={558}
                   className="w-full h-full object-cover hover:scale-[1.04] transition-transform duration-300"
                 />
               </Link>

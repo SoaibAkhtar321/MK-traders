@@ -45,6 +45,11 @@ const nextConfig: NextConfig = {
         destination: '/shop',
         permanent: true,
       },
+      {
+        source: '/faqs',
+        destination: '/faq',
+        permanent: true,
+      },
     ];
   },
   async headers() {
@@ -77,6 +82,12 @@ const nextConfig: NextConfig = {
           { key: 'Service-Worker-Allowed', value: '/' },
         ],
       },
+      {
+        source: '/sitemap.xml',
+        headers: [
+          { key: 'Cache-Control', value: 'public, max-age=0, s-maxage=300, stale-while-revalidate=600' },
+        ],
+      },
       { source: '/admin', headers: noStoreHeaders },
       { source: '/admin/:path*', headers: noStoreHeaders },
       { source: '/account', headers: noStoreHeaders },
@@ -91,6 +102,7 @@ const nextConfig: NextConfig = {
       { source: '/reset-password', headers: noStoreHeaders },
       { source: '/verify-email', headers: noStoreHeaders },
       { source: '/auth/:path*', headers: noStoreHeaders },
+      { source: '/search', headers: noStoreHeaders },
     ];
   },
 };

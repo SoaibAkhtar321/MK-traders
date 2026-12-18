@@ -30,15 +30,51 @@ export const viewport: Viewport = {
   themeColor: '#173F32',
 };
 
+const googleVerificationToken = (
+  process.env.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION ||
+  process.env.GOOGLE_SITE_VERIFICATION ||
+  ''
+).trim();
+const bingVerificationToken = (
+  process.env.NEXT_PUBLIC_BING_SITE_VERIFICATION ||
+  process.env.BING_SITE_VERIFICATION ||
+  ''
+).trim();
+
 export const metadata: Metadata = {
   metadataBase: new URL(getSiteUrl()),
   title: {
-    default: 'MK Traders | Indian Multi-Category Retail, Wholesale & Export Marketplace',
+    default: 'MK Traders | Rice, Honey, Spices, Clothing & Wholesale Products',
     template: '%s',
   },
   description:
-    'Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, clothing, copper & brass utensils, and gate hardware for retail, wholesale, and international buyers.',
+    'Shop quality rice, natural honey, spices, clothing, copper and brass utensils, and gate hardware at MK Traders. Explore retail and wholesale products with bulk enquiry and delivery across India.',
   applicationName: 'MK Traders',
+  authors: [{ name: 'MK Traders', url: 'https://mktraders.cc' }],
+  creator: 'MK Traders',
+  publisher: 'MK Traders',
+  category: 'E-Commerce & B2B Wholesale',
+  ...(googleVerificationToken || bingVerificationToken
+    ? {
+        verification: {
+          ...(googleVerificationToken ? { google: googleVerificationToken } : {}),
+          ...(bingVerificationToken
+            ? { other: { 'msvalidate.01': bingVerificationToken } }
+            : {}),
+        },
+      }
+    : {}),
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: {
+      index: true,
+      follow: true,
+      'max-image-preview': 'large',
+      'max-snippet': -1,
+      'max-video-preview': -1,
+    },
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: 'default',
@@ -57,9 +93,9 @@ export const metadata: Metadata = {
     type: 'website',
     siteName: 'MK Traders',
     locale: 'en_IN',
-    title: 'MK Traders | Indian Multi-Category Retail, Wholesale & Export Marketplace',
+    title: 'MK Traders | Rice, Honey, Spices, Clothing & Wholesale Products',
     description:
-      'Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, clothing, copper & brass utensils, and gate hardware for retail, wholesale, and international buyers.',
+      'Shop quality rice, natural honey, spices, clothing, copper and brass utensils, and gate hardware at MK Traders. Explore retail and wholesale products with bulk enquiry and delivery across India.',
     images: [
       {
         url: '/assets/images/hero_mk_traders_export_1795808401964.jpg',
@@ -71,9 +107,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'MK Traders | Indian Multi-Category Retail, Wholesale & Export Marketplace',
+    title: 'MK Traders | Rice, Honey, Spices, Clothing & Wholesale Products',
     description:
-      'Indian trading and export storefront offering premium Basmati rice, natural forest honey, authentic Indian spices and masala, clothing, copper & brass utensils, and gate hardware for retail, wholesale, and international buyers.',
+      'Shop quality rice, natural honey, spices, clothing, copper and brass utensils, and gate hardware at MK Traders. Explore retail and wholesale products with bulk enquiry and delivery across India.',
     images: ['/assets/images/hero_mk_traders_export_1795808401964.jpg'],
   },
 };

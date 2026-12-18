@@ -15,6 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { getCanonicalSiteOrigin } from '../../config/business';
 import { ResilientImage } from '../ResilientImage';
 import { useStore } from '../../context/StoreContext';
 import { patchAdminCategory, uploadImageToR2 } from '../../services/paymentGateway';
@@ -151,9 +152,7 @@ export function AdminCategoriesTab({ adminToken }: AdminCategoriesTabProps) {
     }
   };
 
-  const siteOrigin = (process.env.NEXT_PUBLIC_SITE_URL || 'https://mktraders.in')
-    .trim()
-    .replace(/\/+$/, '');
+  const siteOrigin = getCanonicalSiteOrigin();
 
   return (
     <div className="space-y-5">

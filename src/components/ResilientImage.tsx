@@ -10,6 +10,7 @@ interface ResilientImageProps {
   className?: string;
   fallbackLabel?: string;
   loading?: 'eager' | 'lazy';
+  fetchPriority?: 'high' | 'low' | 'auto';
   width?: number;
   height?: number;
   decoding?: 'async' | 'auto' | 'sync';
@@ -21,8 +22,9 @@ export function ResilientImage({
   className = '',
   fallbackLabel,
   loading = 'lazy',
-  width = 800,
-  height = 800,
+  fetchPriority,
+  width = 1000,
+  height = 747,
   decoding = 'async',
 }: ResilientImageProps) {
   const resolvedSrc = resolveMediaUrl(src);
@@ -52,6 +54,7 @@ export function ResilientImage({
       width={width}
       height={height}
       loading={loading}
+      fetchPriority={fetchPriority}
       decoding={decoding}
       referrerPolicy="no-referrer"
       onError={() => setHasError(true)}

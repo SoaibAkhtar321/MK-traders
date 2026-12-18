@@ -1,8 +1,11 @@
 import type { Metadata } from 'next';
 import {
   BUSINESS_CONFIG,
+  CANONICAL_PRODUCTION_ORIGIN,
   DEFAULT_BUSINESS_SETTINGS,
   buildGoogleMapsPlaceUrl,
+  isNonCanonicalDevHostname,
+  normalizeSiteOrigin,
   resolveShowroomLocation,
 } from '../config/business';
 import { resolveMediaUrl } from './mediaUrl';
@@ -55,19 +58,91 @@ export function sanitizeBusinessValue(value?: string | null): string | undefined
 export function getSiteUrl(): string {
   const candidates = [process.env.NEXT_PUBLIC_SITE_URL, process.env.APP_URL];
   for (const raw of candidates) {
-    const trimmed = (raw || '').trim().replace(/\/+$/, '');
-    if (trimmed && /^https?:\/\//i.test(trimmed) && !isPlaceholderBusinessValue(trimmed)) {
-      return trimmed;
-    }
+    const normalized = normalizeSiteOrigin(raw);
+    if (normalized) return normalized;
   }
-  return 'https://mktraders.in';
+  return CANONICAL_PRODUCTION_ORIGIN;
 }
 
 export function toAbsoluteUrl(pathOrUrl: string): string {
-  if (!pathOrUrl) return getSiteUrl();
-  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  const siteUrl = getSiteUrl();
+  if (!pathOrUrl) return siteUrl;
+  if (/^https?:\/\//i.test(pathOrUrl)) {
+    try {
+      const parsed = new URL(pathOrUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'mktraders.cc' ||
+        host === 'www.mktraders.cc' ||
+        host === 'mktraders.in' ||
+        host === 'www.mktraders.in'
+      ) {
+        return `${siteUrl}${parsed.pathname}${parsed.search}${parsed.hash}`;
+      }
+    } catch {
+      return pathOrUrl;
+    }
+    return pathOrUrl;
+  }
   const normalizedPath = pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`;
-  return `${getSiteUrl()}${normalizedPath}`;
+  return `${siteUrl}${normalizedPath}`;
+}
+
+export function resolveCanonicalUrl(overrideUrl: string | undefined, fallbackPath: string): string {
+  const safeOverride = sanitizeBusinessValue(overrideUrl);
+  if (!safeOverride) {
+    return toAbsoluteUrl(fallbackPath);
+  }
+  if (/^https?:\/\//i.test(safeOverride)) {
+    try {
+      const parsed = new URL(safeOverride);
+      const host = parsed.hostname.toLowerCase();
+      if (isNonCanonicalDevHostname(host)) {
+        return toAbsoluteUrl(fallbackPath);
+      }
+      const cleanPath =
+        parsed.pathname === '/' ? '/' : parsed.pathname.replace(/\/+$/, '') || '/';
+      if (
+        host === 'mktraders.cc' ||
+        host === 'www.mktraders.cc' ||
+        host === 'mktraders.in' ||
+        host === 'www.mktraders.in'
+      ) {
+        return `${getSiteUrl()}${cleanPath}`;
+      }
+      return `https://${parsed.host}${cleanPath}`;
+    } catch {
+      return toAbsoluteUrl(fallbackPath);
+    }
+  }
+  return toAbsoluteUrl(safeOverride);
+}
+
+export const DEFAULT_OG_IMAGE = '/assets/images/hero_mk_traders_export_1795808401964.jpg';
+
+const KNOWN_IMAGE_DIMENSIONS: Record<string, { width: number; height: number }> = {
+  '/assets/images/hero_mk_traders_export_1795808401964.jpg': { width: 1000, height: 558 },
+  '/assets/images/storefront_dual_proprietor_banner_1796926801319.jpg': {
+    width: 1376,
+    height: 768,
+  },
+  '/assets/images/storefront_proprietor_logo_1796863099563.jpg': { width: 1376, height: 768 },
+  '/assets/images/banner_brass_atelier_wide_1795814733563.jpg': { width: 1000, height: 558 },
+  '/assets/images/banner_honey_amber_wide_1795814739240.jpg': { width: 1000, height: 558 },
+  '/assets/images/banner_marketplace_essentials_1795894536395.jpg': { width: 1000, height: 558 },
+  '/assets/images/banner_rice_harvest_wide_1795814740110.jpg': { width: 1000, height: 558 },
+  '/assets/images/banner_spices_editorial_wide_1795814740717.jpg': { width: 1000, height: 558 },
+  '/assets/images/mk_traders_emblem_1796147041374.jpg': { width: 1000, height: 1000 },
+  '/assets/images/brassware_shop_solo_1796863093649.jpg': { width: 896, height: 1200 },
+};
+
+function resolveImageDimensions(pathOrUrl: string): { width?: number; height?: number } {
+  const known = KNOWN_IMAGE_DIMENSIONS[pathOrUrl];
+  if (known) return known;
+  if (pathOrUrl.startsWith('/assets/images/')) {
+    return { width: 1000, height: 747 };
+  }
+  return {};
 }
 
 export function buildPageMetadata({
@@ -78,6 +153,8 @@ export function buildPageMetadata({
   image,
   type = 'website',
   noIndex = false,
+  followOnNoIndex = false,
+  other,
 }: {
   title: string;
   description: string;
@@ -86,10 +163,14 @@ export function buildPageMetadata({
   image?: string;
   type?: 'website' | 'article';
   noIndex?: boolean;
+  followOnNoIndex?: boolean;
+  other?: Record<string, string | number | (string | number)[]>;
 }): Metadata {
-  const safeCanonicalOverride = sanitizeBusinessValue(canonicalUrl);
-  const canonical = safeCanonicalOverride ? toAbsoluteUrl(safeCanonicalOverride) : toAbsoluteUrl(path);
-  const resolvedImage = image ? toAbsoluteUrl(resolveMediaUrl(image)) : undefined;
+  const canonical = resolveCanonicalUrl(canonicalUrl, path);
+  const rawImage = image?.trim() || DEFAULT_OG_IMAGE;
+  const normalizedLocalPath = rawImage.startsWith('/') ? rawImage : '';
+  const dims = normalizedLocalPath ? resolveImageDimensions(normalizedLocalPath) : {};
+  const resolvedImage = toAbsoluteUrl(resolveMediaUrl(rawImage));
 
   return {
     title,
@@ -100,12 +181,23 @@ export function buildPageMetadata({
     robots: noIndex
       ? {
           index: false,
-          follow: false,
+          follow: followOnNoIndex,
           nocache: true,
+          googleBot: {
+            index: false,
+            follow: followOnNoIndex,
+          },
         }
       : {
           index: true,
           follow: true,
+          googleBot: {
+            index: true,
+            follow: true,
+            'max-image-preview': 'large',
+            'max-snippet': -1,
+            'max-video-preview': -1,
+          },
         },
     openGraph: {
       type,
@@ -114,30 +206,29 @@ export function buildPageMetadata({
       description,
       url: canonical,
       locale: 'en_IN',
-      ...(resolvedImage
-        ? {
-            images: [
-              {
-                url: resolvedImage,
-                alt: title,
-              },
-            ],
-          }
-        : {}),
+      images: [
+        {
+          url: resolvedImage,
+          ...(dims.width ? { width: dims.width } : {}),
+          ...(dims.height ? { height: dims.height } : {}),
+          alt: title,
+        },
+      ],
     },
     twitter: {
       card: 'summary_large_image',
       title,
       description,
-      ...(resolvedImage ? { images: [resolvedImage] } : {}),
+      images: [resolvedImage],
     },
+    ...(other && Object.keys(other).length > 0 ? { other } : {}),
   };
 }
 
 /**
- * Generates Organization JSON-LD from live business settings.
- * Strictly omits email, telephone, address, contactPoint, and sameAs whenever values
- * are empty or still placeholders.
+ * Generates Organization / LocalBusiness JSON-LD from live business settings.
+ * Strictly omits email, telephone, address, contactPoint, hours, and sameAs whenever values
+ * are empty, unverified, or placeholders.
  */
 export function buildOrganizationJsonLd(
   settings?: Partial<BusinessSettings>,
@@ -155,8 +246,18 @@ export function buildOrganizationJsonLd(
   const address = sanitizeBusinessValue(
     settings?.address ?? DEFAULT_BUSINESS_SETTINGS.address,
   );
+  const businessHours = sanitizeBusinessValue(
+    settings?.businessHours ?? DEFAULT_BUSINESS_SETTINGS.businessHours,
+  );
   const showroom = resolveShowroomLocation(settings);
   const hasMap = buildGoogleMapsPlaceUrl(showroom.latitude, showroom.longitude);
+
+  const hasStandardMonSatHours =
+    Boolean(businessHours) &&
+    /monday/i.test(businessHours as string) &&
+    /saturday/i.test(businessHours as string) &&
+    /09:30\s*am/i.test(businessHours as string) &&
+    /06:30\s*pm/i.test(businessHours as string);
 
   const sameAs = [
     sanitizeBusinessValue(settings?.socialLinks?.instagram),
@@ -171,7 +272,7 @@ export function buildOrganizationJsonLd(
           ...(salesEmail ? { email: salesEmail } : {}),
           ...(phoneNumber ? { telephone: phoneNumber } : {}),
           contactType: 'sales',
-          areaServed: ['IN', 'US', 'GB', 'AE', 'SG', 'EU'],
+          areaServed: ['IN', 'US', 'GB', 'AE', 'SG', 'AU', 'CA', 'JP', 'KW'],
           availableLanguage: ['English', 'Hindi'],
         }
       : undefined;
@@ -184,10 +285,30 @@ export function buildOrganizationJsonLd(
     ...(gstin ? { taxID: gstin } : {}),
     url: siteUrl,
     logo: toAbsoluteUrl('/assets/images/mk_traders_emblem_1796147041374.jpg'),
+    image: toAbsoluteUrl('/assets/images/storefront_dual_proprietor_banner_1796926801319.jpg'),
     description: BUSINESS_CONFIG.tagline,
     ...(phoneNumber ? { telephone: phoneNumber } : {}),
     ...(salesEmail ? { email: salesEmail } : {}),
     ...(contactPoint ? { contactPoint } : {}),
+    ...(hasStandardMonSatHours
+      ? {
+          openingHoursSpecification: [
+            {
+              '@type': 'OpeningHoursSpecification',
+              dayOfWeek: [
+                'Monday',
+                'Tuesday',
+                'Wednesday',
+                'Thursday',
+                'Friday',
+                'Saturday',
+              ],
+              opens: '09:30',
+              closes: '18:30',
+            },
+          ],
+        }
+      : {}),
     geo: {
       '@type': 'GeoCoordinates',
       latitude: showroom.latitude,
@@ -219,7 +340,10 @@ export function buildWebSiteJsonLd(): Record<string, unknown> {
     url: siteUrl,
     potentialAction: {
       '@type': 'SearchAction',
-      target: `${siteUrl}/search?q={search_term_string}`,
+      target: {
+        '@type': 'EntryPoint',
+        urlTemplate: `${siteUrl}/search?q={search_term_string}`,
+      },
       'query-input': 'required name=search_term_string',
     },
   };
@@ -238,15 +362,44 @@ export function buildBreadcrumbJsonLd(items: BreadcrumbItem[]): Record<string, u
   };
 }
 
+export function buildWebPageJsonLd({
+  name,
+  description,
+  path,
+  pageType = 'WebPage',
+}: {
+  name: string;
+  description: string;
+  path: string;
+  pageType?: 'WebPage' | 'AboutPage' | 'ContactPage' | 'CollectionPage';
+}): Record<string, unknown> {
+  const url = toAbsoluteUrl(path);
+  return {
+    '@context': 'https://schema.org',
+    '@type': pageType,
+    name,
+    description,
+    url,
+    isPartOf: {
+      '@type': 'WebSite',
+      name: BUSINESS_CONFIG.brandName,
+      url: getSiteUrl(),
+    },
+  };
+}
+
 /**
  * Generates strictly truthful Schema.org Product JSON-LD using ONLY real catalog fields
- * and real approved verified-buyer reviews (never invents ratings or reviews).
+ * and real approved verified-buyer reviews (never invents ratings, reviews, or fake prices).
  */
 export function buildProductJsonLd(
   product: Product,
   reviewSummary?: ProductReviewSummary,
 ): Record<string, unknown> {
-  const prices = product.variants.map((v) => v.priceINR).filter((n) => Number.isFinite(n) && n > 0);
+  const pricedVariants = product.variants.filter(
+    (v) => Number.isFinite(v.priceINR) && v.priceINR > 0,
+  );
+  const prices = pricedVariants.map((v) => v.priceINR);
   const lowPrice = prices.length > 0 ? Math.min(...prices) : undefined;
   const highPrice = prices.length > 0 ? Math.max(...prices) : undefined;
   const firstSku = product.variants[0]?.sku || product.id;
@@ -259,32 +412,52 @@ export function buildProductJsonLd(
     toAbsoluteUrl(resolveMediaUrl(src)),
   );
 
-  const safeCanonical = sanitizeBusinessValue(product.canonicalUrl);
-  const productUrl = safeCanonical
-    ? toAbsoluteUrl(safeCanonical)
-    : toAbsoluteUrl(`/product/${product.slug}`);
+  const productUrl = resolveCanonicalUrl(product.canonicalUrl, `/product/${product.slug}`);
+  const allVariantsOutOfStock =
+    product.variants.length > 0 && product.variants.every((v) => v.inStock === false);
 
   const availability =
-    product.availability === 'out_of_stock'
+    product.availability === 'out_of_stock' || allVariantsOutOfStock
       ? 'https://schema.org/OutOfStock'
       : product.availability === 'bulk_enquiry'
       ? 'https://schema.org/PreOrder'
       : 'https://schema.org/InStock';
 
   const offers =
-    lowPrice !== undefined && highPrice !== undefined && product.variants.length > 1
+    lowPrice !== undefined &&
+    highPrice !== undefined &&
+    pricedVariants.length > 1 &&
+    lowPrice !== highPrice
       ? {
           '@type': 'AggregateOffer',
           priceCurrency: 'INR',
           lowPrice,
           highPrice,
-          offerCount: product.variants.length,
+          offerCount: pricedVariants.length,
           availability,
           url: productUrl,
+          offers: pricedVariants.map((variant) => ({
+            '@type': 'Offer',
+            sku: variant.sku || firstSku,
+            priceCurrency: 'INR',
+            price: variant.priceINR,
+            availability:
+              product.availability === 'out_of_stock' || variant.inStock === false
+                ? 'https://schema.org/OutOfStock'
+                : product.availability === 'bulk_enquiry'
+                ? 'https://schema.org/PreOrder'
+                : 'https://schema.org/InStock',
+            url: productUrl,
+            seller: {
+              '@type': 'Organization',
+              name: BUSINESS_CONFIG.brandName,
+            },
+          })),
         }
       : lowPrice !== undefined
       ? {
           '@type': 'Offer',
+          sku: firstSku,
           priceCurrency: 'INR',
           price: lowPrice,
           availability,
@@ -307,7 +480,7 @@ export function buildProductJsonLd(
     name: product.name,
     description: product.seoDescription || product.shortSubtitle || product.description,
     sku: firstSku,
-    image: images,
+    ...(images.length > 0 ? { image: images } : {}),
     brand: {
       '@type': 'Brand',
       name: BUSINESS_CONFIG.brandName,
@@ -349,10 +522,7 @@ export function buildCollectionJsonLd(
   category: CategoryInfo,
   products: Product[],
 ): Record<string, unknown> {
-  const safeCanonical = sanitizeBusinessValue(category.canonicalUrl);
-  const url = safeCanonical
-    ? toAbsoluteUrl(safeCanonical)
-    : toAbsoluteUrl(`/category/${category.slug}`);
+  const url = resolveCanonicalUrl(category.canonicalUrl, `/category/${category.slug}`);
 
   return {
     '@context': 'https://schema.org',
@@ -368,6 +538,30 @@ export function buildCollectionJsonLd(
         position: idx + 1,
         name: product.name,
         url: toAbsoluteUrl(`/product/${product.slug}`),
+      })),
+    },
+  };
+}
+
+export function buildCategoriesCollectionJsonLd(
+  categories: CategoryInfo[],
+): Record<string, unknown> {
+  const url = toAbsoluteUrl('/categories');
+  return {
+    '@context': 'https://schema.org',
+    '@type': 'CollectionPage',
+    name: `All Product Categories | ${BUSINESS_CONFIG.brandName}`,
+    description:
+      'Explore all six MK Traders categories: Rice & Grains, Honey, Spices & Masala, Clothing, Copper & Brass Utensils, and Gate Hardware & Fittings.',
+    url,
+    mainEntity: {
+      '@type': 'ItemList',
+      numberOfItems: categories.length,
+      itemListElement: categories.map((category, idx) => ({
+        '@type': 'ListItem',
+        position: idx + 1,
+        name: category.name,
+        url: toAbsoluteUrl(`/category/${category.slug}`),
       })),
     },
   };

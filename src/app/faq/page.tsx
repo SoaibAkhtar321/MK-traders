@@ -6,14 +6,18 @@ import {
   buildBreadcrumbJsonLd,
   buildFaqJsonLd,
   buildPageMetadata,
+  buildWebPageJsonLd,
 } from '../../lib/seo';
 
 export const revalidate = 3600;
 
+const FAQ_TITLE = 'Frequently Asked Questions (FAQs) | MK Traders';
+const FAQ_DESCRIPTION =
+  'Answers about MK Traders orders, minimum quantities, pricing, online payments, domestic shipping, international export quotes, returns, and policies.';
+
 export const metadata: Metadata = buildPageMetadata({
-  title: 'Frequently Asked Questions (FAQs) | MK Traders',
-  description:
-    'Find clear answers about MK Traders accounts, products, pricing, orders, checkout, payments, domestic and international shipping, returns, cancellations, bulk orders, and privacy.',
+  title: FAQ_TITLE,
+  description: FAQ_DESCRIPTION,
   path: '/faq',
 });
 
@@ -26,6 +30,11 @@ export default function Page() {
     <>
       <JsonLd
         data={[
+          buildWebPageJsonLd({
+            name: FAQ_TITLE,
+            description: FAQ_DESCRIPTION,
+            path: '/faq',
+          }),
           buildFaqJsonLd(faqs),
           buildBreadcrumbJsonLd([
             { name: 'Home', path: '/' },

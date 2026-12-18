@@ -8,7 +8,7 @@ export const BUSINESS_CONFIG = {
   brandName: 'MK Traders',
   legalNamePlaceholder: 'M.K. Traders (Proprietor: Khalid Hasan)',
   tagline: 'Indian Multi-Category Retail & Bulk Marketplace',
-  websiteUrlPlaceholder: 'https://mktraders.in',
+  websiteUrlPlaceholder: 'https://mktraders.cc',
   emailPlaceholder: 'mktrader8057@gmail.com',
   exportEmailPlaceholder: 'mktrader8057@gmail.com',
   phonePlaceholder: '+91 80573 84418',
@@ -82,6 +82,66 @@ export const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
     bank_transfer: true,
   },
 };
+
+export const CANONICAL_PRODUCTION_ORIGIN = 'https://mktraders.cc';
+
+const MK_TRADERS_KNOWN_HOSTS = new Set([
+  'mktraders.cc',
+  'www.mktraders.cc',
+  'mktraders.in',
+  'www.mktraders.in',
+]);
+
+export function isNonCanonicalDevHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return (
+    !host ||
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '[::1]' ||
+    host.endsWith('.workers.dev') ||
+    host.endsWith('.run.app')
+  );
+}
+
+/**
+ * Normalizes a candidate origin/URL into a clean HTTPS origin for metadata, sitemaps, and links.
+ * Rewrites www.mktraders.cc, http://mktraders.cc, and legacy mktraders.in domains to https://mktraders.cc
+ * and rejects workers.dev / run.app / localhost / placeholder hostnames.
+ */
+export function normalizeSiteOrigin(raw?: string | null): string | null {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.includes('example.com') ||
+    lower.includes('mktraders-example') ||
+    lower.includes('placeholder') ||
+    lower.includes('your-domain') ||
+    lower.includes('your-project')
+  ) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (isNonCanonicalDevHostname(host)) {
+      return null;
+    }
+    if (MK_TRADERS_KNOWN_HOSTS.has(host)) {
+      return CANONICAL_PRODUCTION_ORIGIN;
+    }
+    return `https://${parsed.host}`;
+  } catch {
+    return null;
+  }
+}
+
+export function getCanonicalSiteOrigin(): string {
+  return normalizeSiteOrigin(process.env.NEXT_PUBLIC_SITE_URL) || CANONICAL_PRODUCTION_ORIGIN;
+}
 
 export function isPlaceholderCredentialValue(value?: string | null): boolean {
   const trimmed = (value || '').trim();

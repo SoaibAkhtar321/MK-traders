@@ -2,12 +2,47 @@ import type { MetadataRoute } from 'next';
 import { getSiteUrl } from '../lib/seo';
 import { getServerCatalog, getServerCategories } from '../lib/server/catalog';
 
-export const revalidate = 300;
+// Render dynamically at request time so Cloudflare Workers / OpenNext always serves
+// live Supabase products & categories instead of a stale/empty build-time cache snapshot.
+export const dynamic = 'force-dynamic';
+
+const MAX_SITEMAP_URLS = 50_000;
+
+const EXCLUDED_SITEMAP_PREFIXES = [
+  '/admin',
+  '/account',
+  '/cart',
+  '/checkout',
+  '/payment',
+  '/order-confirmation',
+  '/track-order',
+  '/login',
+  '/signup',
+  '/forgot-password',
+  '/reset-password',
+  '/verify-email',
+  '/auth',
+  '/api',
+  '/search',
+  '/products',
+  '/llms.txt',
+  '/llms-full.txt',
+];
+
+function isValidPublicSlug(slug?: string | null): slug is string {
+  if (typeof slug !== 'string') return false;
+  const trimmed = slug.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') return false;
+  return !/[?#\/\\\s\u0000-\u001F\u007F]/.test(trimmed);
+}
 
 function parseValidTimestamp(value?: string): Date | undefined {
   if (!value) return undefined;
   const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+  if (Number.isNaN(parsed.getTime())) return undefined;
+  const year = parsed.getUTCFullYear();
+  if (year < 2020 || year > 2100) return undefined;
+  return parsed;
 }
 
 function getLatestTimestamp(dates: Array<Date | undefined>): Date | undefined {
@@ -21,24 +56,46 @@ function getLatestTimestamp(dates: Array<Date | undefined>): Date | undefined {
   return latest;
 }
 
+function isExcludedSitemapPathname(pathname: string): boolean {
+  const normalized = pathname.toLowerCase();
+  return EXCLUDED_SITEMAP_PREFIXES.some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
+  );
+}
+
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const siteUrl = getSiteUrl();
 
-  let products: Awaited<ReturnType<typeof getServerCatalog>> = [];
-  let categories: Awaited<ReturnType<typeof getServerCategories>> = [];
+  const [catalogResult, categoriesResult] = await Promise.allSettled([
+    getServerCatalog(),
+    getServerCategories(),
+  ]);
 
-  try {
-    [products, categories] = await Promise.all([
-      getServerCatalog(),
-      getServerCategories(),
-    ]);
-  } catch (err) {
-    console.error('[sitemap] catalog fetch failed:', err instanceof Error ? err.message : 'unknown');
-    products = [];
-    categories = [];
+  if (catalogResult.status === 'rejected') {
+    console.error(
+      '[sitemap] catalog fetch rejected:',
+      catalogResult.reason instanceof Error ? catalogResult.reason.message : 'unknown',
+    );
+  }
+  if (categoriesResult.status === 'rejected') {
+    console.error(
+      '[sitemap] categories fetch rejected:',
+      categoriesResult.reason instanceof Error ? categoriesResult.reason.message : 'unknown',
+    );
   }
 
-  const publishedProducts = products.filter((p) => (p.status || 'published') === 'published');
+  const products = catalogResult.status === 'fulfilled' ? catalogResult.value : [];
+  const categories = categoriesResult.status === 'fulfilled' ? categoriesResult.value : [];
+
+  const publishedProducts = products.filter(
+    (p) => (p.status || 'published') === 'published' && isValidPublicSlug(p.slug),
+  );
+
+  const activeCategories = categories.filter(
+    (c) =>
+      isValidPublicSlug(c.slug) &&
+      (c as { isActive?: boolean }).isActive !== false,
+  );
 
   const productTimestampsByCategory = new Map<string, Date>();
   const productRoutes: MetadataRoute.Sitemap = publishedProducts.map((product) => {
@@ -50,20 +107,20 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       }
     }
     return {
-      url: `${siteUrl}/product/${product.slug}`,
+      url: `${siteUrl}/product/${encodeURIComponent(product.slug.trim())}`,
       ...(updated ? { lastModified: updated } : {}),
       changeFrequency: 'weekly',
       priority: 0.8,
     };
   });
 
-  const categoryRoutes: MetadataRoute.Sitemap = categories.map((cat) => {
+  const categoryRoutes: MetadataRoute.Sitemap = activeCategories.map((cat) => {
     const updated = getLatestTimestamp([
       parseValidTimestamp(cat.updatedAt),
       productTimestampsByCategory.get(cat.slug),
     ]);
     return {
-      url: `${siteUrl}/category/${cat.slug}`,
+      url: `${siteUrl}/category/${encodeURIComponent(cat.slug.trim())}`,
       ...(updated ? { lastModified: updated } : {}),
       changeFrequency: 'weekly',
       priority: 0.85,
@@ -72,11 +129,12 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
 
   const latestCatalogUpdate = getLatestTimestamp([
     ...publishedProducts.map((p) => parseValidTimestamp(p.updatedAt)),
-    ...categories.map((c) => parseValidTimestamp(c.updatedAt)),
+    ...activeCategories.map((c) => parseValidTimestamp(c.updatedAt)),
   ]);
 
-  // XML sitemap intentionally excludes non-HTML helper endpoints such as /llms.txt
-  // and omits synthetic `lastModified` timestamps when no real modification timestamp exists.
+  // XML sitemap intentionally excludes non-HTML helper endpoints (/llms.txt), query URLs,
+  // private/auth/cart/checkout/admin routes, and omits synthetic `lastModified` timestamps
+  // when no real modification timestamp exists.
   const staticRoutes: MetadataRoute.Sitemap = [
     {
       url: `${siteUrl}/`,
@@ -107,5 +165,26 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: `${siteUrl}/terms`, changeFrequency: 'yearly', priority: 0.3 },
   ];
 
-  return [...staticRoutes, ...categoryRoutes, ...productRoutes];
+  const deduped = new Map<string, MetadataRoute.Sitemap[number]>();
+  for (const entry of [...staticRoutes, ...categoryRoutes, ...productRoutes]) {
+    if (deduped.size >= MAX_SITEMAP_URLS) break;
+    try {
+      const parsed = new URL(entry.url);
+      if (parsed.search || parsed.hash) continue;
+      const cleanPath =
+        parsed.pathname === '/' ? '/' : parsed.pathname.replace(/\/+$/, '') || '/';
+      if (isExcludedSitemapPathname(cleanPath)) continue;
+      const canonicalUrl = `${siteUrl}${cleanPath}`;
+      if (!deduped.has(canonicalUrl)) {
+        deduped.set(canonicalUrl, {
+          ...entry,
+          url: canonicalUrl,
+        });
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return Array.from(deduped.values());
 }

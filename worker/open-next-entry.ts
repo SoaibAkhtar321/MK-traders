@@ -3,10 +3,11 @@ import openNextWorker, {
   DOQueueHandler,
   DOShardedTagCache,
 } from '../.open-next/worker.js';
+import { resolveCanonicalDomainRedirect } from './lib/canonicalRedirect';
 import workerHandler from './index';
 import type { Env } from './types';
 
-export { BucketCachePurge, DOQueueHandler, DOShardedTagCache };
+export { BucketCachePurge, DOQueueHandler, DOShardedTagCache, resolveCanonicalDomainRedirect };
 
 const cloudflareUnifiedEntry = {
   async fetch(
@@ -14,6 +15,11 @@ const cloudflareUnifiedEntry = {
     env: Env,
     ctx: { waitUntil(promise: Promise<unknown>): void },
   ): Promise<Response> {
+    const canonicalRedirect = resolveCanonicalDomainRedirect(request);
+    if (canonicalRedirect) {
+      return canonicalRedirect;
+    }
+
     const pathname = new URL(request.url).pathname;
     const externalApiUrl = typeof env.API_WORKER_URL === 'string' ? env.API_WORKER_URL.trim() : '';
     if ((pathname === '/api' || pathname.startsWith('/api/')) && !externalApiUrl) {
