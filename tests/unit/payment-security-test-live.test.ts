@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { seedTestProducts } from '../fixtures/isolatedProducts';
 import { hmacSha256Hex } from '../../worker/lib/crypto';
 import {
   detectCashfreeCredentials,
@@ -42,7 +43,7 @@ const VALID_CUSTOMER = {
 
 const SAMPLE_ITEMS = [
   {
-    productId: 'prod-rice-1121',
+    productId: 'test-prod-rice-1121',
     variantId: 'v-rice-1121-25kg',
     quantity: 1,
   },
@@ -51,6 +52,7 @@ const SAMPLE_ITEMS = [
 describe('Payment Environment Detection, PAYMENT_MODE Safety Guard, and Razorpay Verification Hardening', () => {
   beforeEach(() => {
     resetRuntimeState();
+    seedTestProducts();
     vi.restoreAllMocks();
   });
 
