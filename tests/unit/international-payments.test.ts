@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { seedTestProducts } from '../fixtures/isolatedProducts';
 import { BUSINESS_CONFIG, formatMoney, getRegionByCurrency } from '../../src/config/business';
 import {
   convertInrMajorToCurrencyMinor,
@@ -70,7 +71,7 @@ const IN_CUSTOMER = {
 
 const SAMPLE_ITEMS = [
   {
-    productId: 'prod-rice-1121',
+    productId: 'test-prod-rice-1121',
     variantId: 'v-rice-1121-25kg',
     quantity: 2,
   },
@@ -126,6 +127,10 @@ function stripJsonComments(raw: string): string {
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .replace(/^\s*\/\/.*$/gm, '');
 }
+
+beforeEach(() => {
+  seedTestProducts();
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -1010,7 +1015,7 @@ describe('International SWIFT / Bank Transfer proof upload, admin verification &
         customer: US_CUSTOMER,
         items: [
           {
-            productId: 'prod-rice-1121',
+            productId: 'test-prod-rice-1121',
             productSlug: '1121-basmati-rice',
             productName: '1121 Basmati Rice',
             categorySlug: 'rice-grains',
@@ -1279,7 +1284,7 @@ describe('security hardening, mixed-currency analytics & Cloudflare deployment i
       env,
       [
         {
-          productId: 'prod-rice-1121',
+          productId: 'test-prod-rice-1121',
           variantId: 'v-rice-1121-25kg',
           quantity: 2,
           attributesSnapshot: {
