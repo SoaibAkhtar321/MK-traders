@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PRODUCTS, getEffectiveUnitPriceINR } from '../../src/data/products';
+import { getEffectiveUnitPriceINR } from '../../src/data/products';
+import { PRODUCTS, seedTestProducts } from '../fixtures/isolatedProducts';
 import { buildCartItemFromProduct, recalculateCartLine } from '../../src/lib/cartUtils';
 import {
   clearPaymentGatewayClientCaches,
@@ -8,6 +9,7 @@ import {
   fetchProductReviews,
 } from '../../src/services/paymentGateway';
 import { validateAndPriceOrderItems } from '../../worker/modules/orders';
+import { resetRuntimeState } from '../../worker/lib/state';
 import type { WorkerEnv } from '../../worker/types';
 
 function makeDevEnv(): WorkerEnv {
@@ -20,6 +22,8 @@ function makeDevEnv(): WorkerEnv {
 describe('checkout stability, request deduplication, 429 handling & storefront cleanup', () => {
   beforeEach(() => {
     clearPaymentGatewayClientCaches();
+    resetRuntimeState();
+    seedTestProducts();
   });
 
   afterEach(() => {
@@ -63,7 +67,7 @@ describe('checkout stability, request deduplication, 429 handling & storefront c
     );
 
     const payload = {
-      items: [{ productId: 'prod-honey-raw', variantId: 'v-honey-raw-1kg', quantity: 1 }],
+      items: [{ productId: 'test-prod-honey-raw', variantId: 'v-honey-raw-1kg', quantity: 1 }],
       shippingMethod: 'domestic_standard' as const,
       countryCode: 'IN',
       currency: 'INR' as const,
@@ -94,7 +98,7 @@ describe('checkout stability, request deduplication, 429 handling & storefront c
     );
 
     const payload = {
-      items: [{ productId: 'prod-honey-raw', variantId: 'v-honey-raw-5kg', quantity: 1 }],
+      items: [{ productId: 'test-prod-honey-raw', variantId: 'v-honey-raw-5kg', quantity: 1 }],
       shippingMethod: 'domestic_standard' as const,
       countryCode: 'IN',
       currency: 'INR' as const,
@@ -172,7 +176,7 @@ describe('checkout stability, request deduplication, 429 handling & storefront c
     );
 
     const payload = {
-      items: [{ productId: 'prod-honey-raw', variantId: 'v-honey-raw-1kg', quantity: 1 }],
+      items: [{ productId: 'test-prod-honey-raw', variantId: 'v-honey-raw-1kg', quantity: 1 }],
       shippingMethod: 'domestic_standard' as const,
       countryCode: 'IN',
       currency: 'INR' as const,
@@ -245,10 +249,10 @@ describe('checkout stability, request deduplication, 429 handling & storefront c
     await Promise.all([fetchPaymentGatewayConfig(), fetchPaymentGatewayConfig()]);
     await fetchPaymentGatewayConfig();
     await Promise.all([
-      fetchProductReviews('prod-honey-raw'),
-      fetchProductReviews('prod-honey-raw'),
+      fetchProductReviews('test-prod-honey-raw'),
+      fetchProductReviews('test-prod-honey-raw'),
     ]);
-    await fetchProductReviews('prod-honey-raw');
+    await fetchProductReviews('test-prod-honey-raw');
 
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
@@ -266,7 +270,7 @@ describe('checkout stability, request deduplication, 429 handling & storefront c
       }
     }
 
-    const honey = PRODUCTS.find((p) => p.id === 'prod-honey-raw')!;
+    const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-raw')!;
     const variant = honey.variants[0];
     const line = buildCartItemFromProduct(honey, variant, 2);
     expect(line.quantity).toBe(2);
@@ -276,7 +280,7 @@ describe('checkout stability, request deduplication, 429 handling & storefront c
   });
 
   it('normalizes domestic_express to neutral domestic delivery with no invented shipping rates', async () => {
-    const honey = PRODUCTS.find((p) => p.id === 'prod-honey-raw')!;
+    const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-raw')!;
     const variant = honey.variants[0];
     const res = await validateAndPriceOrderItems(
       makeDevEnv(),
