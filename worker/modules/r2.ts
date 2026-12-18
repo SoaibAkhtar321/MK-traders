@@ -458,18 +458,23 @@ export async function handleR2Routes(
 
     const normalizedMime = mimeType === 'image/jpg' ? 'image/jpeg' : mimeType;
     const objectKey = `${folder}/${slug}/${Date.now()}-${randomHex(6)}.${ext}`;
-    await env.MEDIA_BUCKET.put(objectKey, fileBytes, {
-      httpMetadata: {
-        contentType: normalizedMime,
-        cacheControl: 'public, max-age=31536000, immutable',
-      },
-      customMetadata: {
-        folder,
-        originalName,
-        uploadedAt: new Date().toISOString(),
-        ...(productId ? { productId } : {}),
-      },
-    });
+    try {
+      await env.MEDIA_BUCKET.put(objectKey, fileBytes, {
+        httpMetadata: {
+          contentType: normalizedMime,
+          cacheControl: 'public, max-age=31536000, immutable',
+        },
+        customMetadata: {
+          folder,
+          originalName,
+          uploadedAt: new Date().toISOString(),
+          ...(productId ? { productId } : {}),
+        },
+      });
+    } catch {
+      console.error('[media-upload] R2 put failed');
+      return jsonError('Media storage is temporarily unavailable.', 502, 'R2_UPLOAD_FAILED');
+    }
 
     const publicUrl = buildPublicMediaUrl(objectKey, env);
     const metadataRecord = {
@@ -483,16 +488,37 @@ export async function handleR2Routes(
       created_at: new Date().toISOString(),
     };
 
+    if (isSupabaseConfigured(env)) {
+      const metadataRes = await supabaseAdminFetch(env, 'product_media?on_conflict=object_key', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify(metadataRecord),
+      });
+      if (!metadataRes || !metadataRes.ok) {
+        console.error('[media-upload] Product media metadata persistence failed', metadataRes?.status ?? 'unreachable');
+        try {
+          // The key is freshly generated for this request; never delete a pre-existing object.
+          await env.MEDIA_BUCKET.delete(objectKey);
+        } catch {
+          console.error('[media-upload] Compensating R2 delete failed for new object');
+          return jsonError('Media upload could not be saved or safely cleaned up. Please contact support.', 502, 'MEDIA_METADATA_CLEANUP_FAILED');
+        }
+        return jsonError('Media upload could not be saved. Please try again.', 502, 'MEDIA_METADATA_PERSIST_FAILED');
+      }
+    } else if (isStrictRuntimeEnv(env)) {
+      try {
+        await env.MEDIA_BUCKET.delete(objectKey);
+      } catch {
+        console.error('[media-upload] Missing database and R2 compensation failed');
+        return jsonError('Media persistence unavailable; cleanup failed.', 503, 'MEDIA_METADATA_CLEANUP_FAILED');
+      }
+      return jsonError('Media database is unavailable.', 503, 'MEDIA_DATABASE_UNAVAILABLE');
+    }
+
     runtimeState.mediaMetadata.unshift(metadataRecord);
     if (runtimeState.mediaMetadata.length > 200) {
       runtimeState.mediaMetadata = runtimeState.mediaMetadata.slice(0, 200);
     }
-
-    await supabaseAdminFetch(env, 'product_media', {
-      method: 'POST',
-      headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify(metadataRecord),
-    });
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,

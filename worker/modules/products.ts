@@ -19,6 +19,7 @@ import {
   sanitizeSlug,
 } from '../lib/http';
 import { buildPostgrestOrIlikeFilter } from '../lib/postgrest';
+import { catalogCursorPostgrestFilter, decodeCatalogCursor, encodeCatalogCursor, PUBLIC_CATALOG_PAGE_SIZE, PUBLIC_CATALOG_MAX_PAGE_SIZE } from '../lib/catalogCursor';
 import {
   inspectSupabaseError,
   isSupabaseConfigured,
@@ -381,6 +382,13 @@ function normalizeSupabaseProductRow(
   };
 }
 
+/** Bundled homepage, category and promotional art is not verified product media. */
+function isBundledPromotionalImage(src: string): boolean {
+  if (!src.startsWith('/assets/images/')) return false;
+  const file = src.slice('/assets/images/'.length).toLowerCase();
+  return ['hero_', 'category_', 'banner_', 'product_'].some((prefix) => file.startsWith(prefix));
+}
+
 function validateProductPayload(body: Record<string, unknown>): string | null {
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   if (!name || name.length > 180) {
@@ -428,11 +436,16 @@ function validateProductPayload(body: Record<string, unknown>): string | null {
       return 'Availability must be In Stock, Out of Stock, or Made to Order.';
     }
   }
-  if (!Array.isArray(body.images) || body.images.length === 0) {
-    return 'Please add at least one product image.';
+  const requiresImages = (body.status ?? 'published') === 'published';
+  if (body.images !== undefined && !Array.isArray(body.images)) {
+    return 'Product images must be an array.';
+  }
+  const requestedImages = Array.isArray(body.images) ? body.images : [];
+  if (requiresImages && requestedImages.length === 0) {
+    return 'Please add a product image before publishing.';
   }
   let validImageCount = 0;
-  for (const img of body.images) {
+  for (const img of requestedImages) {
     const src =
       typeof (img as Record<string, unknown>)?.src === 'string'
         ? String((img as Record<string, unknown>).src).trim()
@@ -441,10 +454,13 @@ function validateProductPayload(body: Record<string, unknown>): string | null {
     if (!isSafeHttpOrMediaUrl(src)) {
       return 'Product image URLs must use https://, http://, or approved relative paths.';
     }
+    if (requiresImages && isBundledPromotionalImage(src)) {
+      return 'Use a verified product photograph, not a bundled category or promotional image.';
+    }
     validImageCount += 1;
   }
-  if (validImageCount === 0) {
-    return 'Please add at least one valid product image.';
+  if (requiresImages && validImageCount === 0) {
+    return 'Please add at least one valid product image before publishing.';
   }
   if (validImageCount > MAX_PRODUCT_IMAGES) {
     return `You can upload up to ${MAX_PRODUCT_IMAGES} images per product.`;
@@ -533,63 +549,95 @@ export async function handleProductRoutes(
   env: Env,
   pathname: string,
 ): Promise<Response | null> {
-  // 1. Public Storefront Catalog (Supabase is the sole source of truth in production)
+  // 1. Public Storefront Catalog (bounded keyset pagination; Supabase is authoritative in production)
   if (pathname === '/api/products' && request.method === 'GET') {
     const url = new URL(request.url);
     const category = (url.searchParams.get('category') || '').trim();
     const q = (url.searchParams.get('q') || '').trim().slice(0, 100).toLowerCase();
+    const requestedSize = Number(url.searchParams.get('limit') || PUBLIC_CATALOG_PAGE_SIZE);
+    if (!Number.isInteger(requestedSize) || requestedSize < 1 || requestedSize > PUBLIC_CATALOG_MAX_PAGE_SIZE) {
+      return jsonError('Catalogue page size must be between 1 and 100.', 400, 'INVALID_PAGE_SIZE');
+    }
+    let cursor: ReturnType<typeof decodeCatalogCursor>;
+    try {
+      cursor = decodeCatalogCursor(url.searchParams.get('cursor'));
+    } catch {
+      return jsonError('Invalid catalogue page cursor.', 400, 'INVALID_CATALOG_CURSOR');
+    }
 
     if (isSupabaseConfigured(env)) {
       const filters = ['status=eq.published'];
       if (category && VALID_CATEGORIES.has(category)) {
         filters.push(`category_slug=eq.${encodeURIComponent(category)}`);
       }
-      if (q) {
-        const orFilter = buildPostgrestOrIlikeFilter(['name', 'slug'], q);
-        if (orFilter) filters.push(orFilter);
+      const search = q ? buildPostgrestOrIlikeFilter(['name', 'slug'], q) : null;
+      const position = cursor ? catalogCursorPostgrestFilter(cursor) : null;
+      if (search && position) {
+        filters.push(`and=(${search.slice(3)},${position.slice(3)})`);
+      } else if (search || position) {
+        filters.push((search || position)!);
       }
 
       const supaRes = await supabaseAdminFetch(
         env,
-        `products?${filters.join('&')}&select=*,product_images(*)&order=updated_at.desc&limit=500`,
+        `products?${filters.join('&')}&select=*,product_images(*)&order=updated_at.desc,id.asc&limit=${requestedSize + 1}`,
         { method: 'GET' },
       );
       if (supaRes && supaRes.ok) {
-        const rows = (await supaRes.json()) as Record<string, unknown>[];
-        const normalized = rows.filter((row) => !isRemovedSampleProduct({ id: row.id, slug: row.slug }))
+        const rows = (await supaRes.json().catch(() => null)) as Record<string, unknown>[] | null;
+        if (!Array.isArray(rows)) {
+          return jsonError('Malformed catalogue data.', 503, 'CATALOG_UNAVAILABLE');
+        }
+        const pageRows = rows.slice(0, requestedSize);
+        const normalized = pageRows
+          .filter((row) => !isRemovedSampleProduct({ id: row.id, slug: row.slug }))
           .map((row) => normalizeSupabaseProductRow(row, { sortPrimaryFirst: true }));
-        return jsonResponse({ products: normalized, source: 'supabase' });
+        const hasMore = rows.length > requestedSize;
+        const last = pageRows[pageRows.length - 1];
+        const nextCursor = hasMore && last && typeof last.updated_at === 'string' && typeof last.id === 'string'
+          ? encodeCatalogCursor({ updatedAt: last.updated_at, id: last.id })
+          : null;
+        if (hasMore && !nextCursor) {
+          return jsonError('Catalogue pagination data is incomplete.', 503, 'CATALOG_UNAVAILABLE');
+        }
+        return jsonResponse({
+          products: normalized,
+          source: 'supabase',
+          pagination: { limit: requestedSize, hasMore, nextCursor },
+        });
       }
-
       if (isProductionEnv(env)) {
-        return jsonError(
-          'Catalog database is temporarily unreachable.',
-          503,
-          'CATALOG_UNAVAILABLE',
-        );
+        return jsonError('Catalog database is temporarily unreachable.', 503, 'CATALOG_UNAVAILABLE');
       }
     } else if (isProductionEnv(env)) {
-      return jsonError(
-        'Live Supabase catalog is required in production.',
-        503,
-        'CATALOG_DB_NOT_CONFIGURED',
-      );
+      return jsonError('Live Supabase catalog is required in production.', 503, 'CATALOG_DB_NOT_CONFIGURED');
     }
 
-    // Local development fallback only
+    // Local development only. No retired seed products are present in this pool.
     let pool = getDevRuntimeCatalogPool().filter((p) => !p.status || p.status === 'published');
-    if (category && VALID_CATEGORIES.has(category)) {
-      pool = pool.filter((p) => String(p.category) === category);
-    }
-    if (q) {
-      pool = pool.filter(
-        (p) =>
-          String(p.name || '').toLowerCase().includes(q) ||
-          String(p.slug || '').toLowerCase().includes(q) ||
-          String(p.categoryName || '').toLowerCase().includes(q),
-      );
-    }
-    return jsonResponse({ products: pool, source: 'dev-seed' });
+    if (category && VALID_CATEGORIES.has(category)) pool = pool.filter((p) => String(p.category) === category);
+    if (q) pool = pool.filter((p) =>
+      String(p.name || '').toLowerCase().includes(q) ||
+      String(p.slug || '').toLowerCase().includes(q) ||
+      String(p.categoryName || '').toLowerCase().includes(q),
+    );
+    const ordered = [...pool].sort((a, b) =>
+      String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) || String(a.id).localeCompare(String(b.id)),
+    );
+    const remaining = cursor ? ordered.filter((p) =>
+      String(p.updatedAt || '1970-01-01T00:00:00.000Z') < cursor.updatedAt ||
+      (String(p.updatedAt || '1970-01-01T00:00:00.000Z') === cursor.updatedAt && String(p.id) > cursor.id),
+    ) : ordered;
+    const selected = remaining.slice(0, requestedSize);
+    const last = selected[selected.length - 1];
+    const hasMore = remaining.length > selected.length;
+    return jsonResponse({
+      products: selected, source: 'dev-seed',
+      pagination: {
+        limit: requestedSize, hasMore,
+        nextCursor: hasMore && last ? encodeCatalogCursor({ updatedAt: String(last.updatedAt || '1970-01-01T00:00:00.000Z'), id: String(last.id) }) : null,
+      },
+    });
   }
 
   // 2. Admin List Products (Server-side Pagination + Search + Filters)
@@ -632,6 +680,11 @@ export async function handleProductRoutes(
         headers: { Prefer: 'count=exact' },
       });
 
+      if (!supaRes || !supaRes.ok) {
+        if (isProductionEnv(env)) {
+          return jsonError('Admin catalogue is temporarily unavailable.', 503, 'CATALOG_UNAVAILABLE');
+        }
+      }
       if (supaRes && supaRes.ok) {
         const rows = (await supaRes.json()) as Record<string, unknown>[];
         const total = parseContentRangeTotal(supaRes.headers.get('content-range'), rows.length);
@@ -699,6 +752,35 @@ export async function handleProductRoutes(
 
     if (ids.length === 0) {
       return jsonError('Select at least one product ID.', 400, 'EMPTY_IDS');
+    }
+
+    // Preflight all selected rows before changing any status to published.
+    // Do not allow bulk publication to bypass the single-product image requirement.
+    if (status === 'published') {
+      for (const id of ids) {
+        let candidate: Record<string, unknown> | null = null;
+        if (isSupabaseConfigured(env)) {
+          const found = await supabaseAdminFetch(
+            env, `products?id=eq.${encodeURIComponent(id)}&select=*,product_images(*)&limit=1`,
+            { method: 'GET' },
+          );
+          if (!found || !found.ok) {
+            return jsonError('Cannot verify products before publication.', 503, 'CATALOG_UNAVAILABLE');
+          }
+          const rows = await found.json().catch(() => null) as Record<string, unknown>[] | null;
+          if (!Array.isArray(rows)) {
+            return jsonError('Cannot verify products before publication.', 503, 'CATALOG_UNAVAILABLE');
+          }
+          if (rows[0]) candidate = normalizeSupabaseProductRow(rows[0], { sortPrimaryFirst: false });
+        } else {
+          candidate = runtimeState.products.find((p) => String(p.id) === id) || null;
+        }
+        if (!candidate) return jsonError('Cannot publish a missing product.', 404, 'PRODUCT_NOT_FOUND');
+        const validation = validateProductPayload({ ...candidate, status: 'published' });
+        if (validation) {
+          return jsonError(`Cannot publish product ${id}: ${validation}`, 400, 'INVALID_PRODUCT');
+        }
+      }
     }
 
     const now = new Date().toISOString();
@@ -772,6 +854,7 @@ export async function handleProductRoutes(
     }
 
     const validRecords: Record<string, unknown>[] = [];
+    const validRecordRows: number[] = [];
     const errors: Array<{ row: number; message: string }> = [];
 
     rows.forEach((row, index) => {
@@ -828,10 +911,15 @@ export async function handleProductRoutes(
 
       const id = (row.id || '').trim().slice(0, 80) || `csv-${Date.now()}-${index}`;
       const slug = sanitizeSlug(row.slug || name) || `product-${Date.now()}-${index}`;
+      if (isRemovedSampleProduct({ id, slug })) {
+        errors.push({ row: rowNum, message: 'Retired sample product IDs cannot be reimported.' });
+        return;
+      }
       const packLabel = (row.variant_label || row.pack_label || 'Standard Pack').trim().slice(0, 60);
       const sellingUnit = (row.selling_unit || packLabel).trim().slice(0, 40);
       const safeSku = sku || `MKT-${slug.slice(0, 8).toUpperCase()}-${index + 1}`;
 
+      validRecordRows.push(rowNum);
       validRecords.push({
         id,
         slug,
@@ -915,29 +1003,29 @@ export async function handleProductRoutes(
     }
 
     let importedCount = 0;
-    for (const record of validRecords) {
-      const idx = runtimeState.products.findIndex((p) => String(p.id) === String(record.id));
-      if (idx >= 0) runtimeState.products[idx] = record;
-      else runtimeState.products.unshift(record);
-
+    for (const [recordIndex, record] of validRecords.entries()) {
+      const imgs = normalizeProductImages(record.images, String(record.name || ''), env);
       if (isSupabaseConfigured(env)) {
         const upsertRes = await supabaseAdminFetch(env, 'products?on_conflict=id', {
           method: 'POST',
           headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
           body: JSON.stringify(buildSupabaseProductColumns(record)),
         });
-        if (upsertRes && upsertRes.ok) {
-          const imgs = normalizeProductImages(record.images, String(record.name || ''), env);
-          if (imgs.length > 0) {
-            await syncProductImages(env, String(record.id), imgs);
-          }
+        if (!upsertRes || !upsertRes.ok) {
+          errors.push({ row: validRecordRows[recordIndex], message: 'Database rejected product; record not imported.' });
+          continue;
+        }
+        const imageSync = await syncProductImages(env, String(record.id), imgs);
+        if (!imageSync.ok) {
+          errors.push({ row: validRecordRows[recordIndex], message: 'Product saved, but image sync failed. Review this record.' });
+          continue;
         }
       } else {
-        const imgs = normalizeProductImages(record.images, String(record.name || ''), env);
-        if (imgs.length > 0) {
-          runtimeState.productImages.set(String(record.id), imgs);
-        }
+        runtimeState.productImages.set(String(record.id), imgs);
       }
+      const idx = runtimeState.products.findIndex((p) => String(p.id) === String(record.id));
+      if (idx >= 0) runtimeState.products[idx] = record;
+      else runtimeState.products.unshift(record);
       importedCount += 1;
     }
 
@@ -951,7 +1039,8 @@ export async function handleProductRoutes(
     });
 
     return jsonResponse({
-      ok: true,
+      ok: errors.length === 0,
+      partialSuccess: importedCount > 0 && errors.length > 0,
       dryRun: false,
       importedCount,
       errorCount: errors.length,
@@ -981,13 +1070,16 @@ export async function handleProductRoutes(
         : `prod-${Date.now()}`;
     const slug =
       sanitizeSlug(String(parsed.data.slug || parsed.data.name || id)) || `product-${Date.now()}`;
+    if (isRemovedSampleProduct({ id, slug })) {
+      return jsonError('This retired sample product ID cannot be reused.', 409, 'RETIRED_PRODUCT_ID');
+    }
     const normalizedImages = normalizeProductImages(
       parsed.data.images,
       String(parsed.data.name || ''),
       env,
     );
-    if (normalizedImages.length === 0) {
-      return jsonError('At least one product image is required.', 400, 'INVALID_PRODUCT');
+    if ((parsed.data.status ?? 'published') === 'published' && normalizedImages.length === 0) {
+      return jsonError('At least one product image is required before publishing.', 400, 'INVALID_PRODUCT');
     }
 
     const category = String(parsed.data.category || 'rice');
@@ -1007,11 +1099,6 @@ export async function handleProductRoutes(
 
     const existingIdx = runtimeState.products.findIndex((p) => String(p.id) === id);
     const previous = existingIdx >= 0 ? runtimeState.products[existingIdx] : null;
-    if (existingIdx >= 0) {
-      runtimeState.products[existingIdx] = record;
-    } else {
-      runtimeState.products.unshift(record);
-    }
 
     if (isSupabaseConfigured(env)) {
       const upsertRes = await supabaseAdminFetch(env, 'products?on_conflict=id', {
@@ -1037,6 +1124,9 @@ export async function handleProductRoutes(
     if (!imgSync.ok) {
       return jsonError(imgSync.error, 502, 'PRODUCT_IMAGES_SYNC_FAILED');
     }
+    // Reflect only successfully saved records in development Worker memory.
+    if (existingIdx >= 0) runtimeState.products[existingIdx] = record;
+    else runtimeState.products.unshift(record);
 
     await recordAuditLog(env, {
       actorUserId: guard.actor.id,
@@ -1205,13 +1295,16 @@ export async function handleProductRoutes(
 
       const slug =
         sanitizeSlug(String(parsed.data.slug || parsed.data.name || productId)) || productId;
+      if (isRemovedSampleProduct({ id: productId, slug })) {
+        return jsonError('This retired sample product ID cannot be reused.', 409, 'RETIRED_PRODUCT_ID');
+      }
       const normalizedImages = normalizeProductImages(
         parsed.data.images,
         String(parsed.data.name || ''),
         env,
       );
-      if (normalizedImages.length === 0) {
-        return jsonError('At least one product image is required.', 400, 'INVALID_PRODUCT');
+      if ((parsed.data.status ?? 'published') === 'published' && normalizedImages.length === 0) {
+        return jsonError('At least one product image is required before publishing.', 400, 'INVALID_PRODUCT');
       }
 
       const category = String(parsed.data.category || 'rice');
@@ -1228,12 +1321,6 @@ export async function handleProductRoutes(
         faqEntries: sanitizeFaqEntries(parsed.data.faqEntries),
         updatedAt: new Date().toISOString(),
       };
-
-      if (idx >= 0) {
-        runtimeState.products[idx] = record;
-      } else {
-        runtimeState.products.unshift(record);
-      }
 
       if (isSupabaseConfigured(env)) {
         const upsertRes = await supabaseAdminFetch(env, 'products?on_conflict=id', {
@@ -1259,6 +1346,8 @@ export async function handleProductRoutes(
       if (!imgSync.ok) {
         return jsonError(imgSync.error, 502, 'PRODUCT_IMAGES_SYNC_FAILED');
       }
+      if (idx >= 0) runtimeState.products[idx] = record;
+      else runtimeState.products.unshift(record);
 
       const nextR2Keys = new Set(extractProductR2Keys(normalizedImages, env));
       const orphanedR2Keys = Array.from(previousR2Keys).filter((k) => !nextR2Keys.has(k));

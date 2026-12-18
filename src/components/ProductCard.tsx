@@ -20,6 +20,23 @@ export function ProductCard({ product }: ProductCardProps) {
 
   const activeVariant = product.variants[selectedVariantIdx] || product.variants[0];
   const primaryImage = product.images.find((img) => img.isPrimary) || product.images[0];
+  // An invalid catalogue record must not crash the entire product grid or display a fake price.
+  if (!activeVariant) {
+    return (
+      <article className="bg-white rounded-lg border border-[#E2DACB] overflow-hidden">
+        <Link href={`/product/${product.slug}`} className="block">
+          <div className="aspect-[4/3.35] bg-[#F3EFE6]">
+            <ResilientImage src={primaryImage?.src || ''} alt={primaryImage?.alt || product.name}
+              fallbackLabel={product.name} className="w-full h-full object-cover" />
+          </div>
+          <div className="p-3">
+            <p className="font-semibold text-[#141914]">{product.name}</p>
+            <p className="text-xs text-[#6B4C1A]">Pricing details unavailable — contact us for a quote.</p>
+          </div>
+        </Link>
+      </article>
+    );
+  }
   const liked = isProductLiked(product.id);
   const isOutOfStock = product.availability === 'out_of_stock' || !activeVariant.inStock;
   const canBuyNow = product.enableBuyNow !== false && !isOutOfStock;

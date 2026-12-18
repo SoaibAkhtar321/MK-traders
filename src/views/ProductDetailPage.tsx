@@ -154,7 +154,7 @@ export function ProductDetailPage({
   }, [profile?.email, restockEmail]);
 
   useEffect(() => {
-    if (product) {
+    if (product && Array.isArray(product.variants) && product.variants.length > 0) {
       const matchedVariant =
         (requestedVariantId && product.variants.find((v) => v.id === requestedVariantId)) ||
         product.variants[0];
@@ -236,6 +236,16 @@ export function ProductDetailPage({
         >
           View All Products
         </Link>
+      </section>
+    );
+  }
+
+  if (!Array.isArray(product.variants) || product.variants.length === 0) {
+    return (
+      <section className="max-w-4xl mx-auto px-4 py-16" role="status">
+        <h1 className="text-2xl font-semibold text-[#141914]">{product.name}</h1>
+        <p className="mt-3 text-[#454D43]">This product is temporarily unavailable for ordering because pricing details are incomplete.</p>
+        <Link href="/contact" className="inline-block mt-4 text-[#173F32] underline">Contact MK Traders for an enquiry</Link>
       </section>
     );
   }

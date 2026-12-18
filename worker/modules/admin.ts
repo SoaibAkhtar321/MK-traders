@@ -2,7 +2,7 @@ import { BUSINESS_CONFIG } from '../../src/config/business';
 import { PRODUCTS } from '../../src/data/products';
 import { isRemovedSampleProduct } from '../../src/data/removedSampleProducts';
 import { parseCsvText } from '../lib/csv';
-import { assertProductionPersistence } from '../lib/env';
+import { assertProductionPersistence, isProductionEnv } from '../lib/env';
 import {
   buildPaginationMeta,
   isSafeHttpOrMediaUrl,
@@ -354,6 +354,9 @@ export async function handleAdminRoutes(
         'products?select=id,name,category_slug,status,availability,stock_quantity,low_stock_threshold,payload,updated_at&order=updated_at.desc&limit=1000',
         { method: 'GET' },
       );
+      if ((!supaRes || !supaRes.ok) && isProductionEnv(env)) {
+        return jsonError('Inventory database is temporarily unavailable.', 503, 'INVENTORY_UNAVAILABLE');
+      }
       if (supaRes && supaRes.ok) {
         source = 'supabase';
         const rows = (await supaRes.json()) as Record<string, unknown>[];

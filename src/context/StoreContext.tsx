@@ -351,37 +351,86 @@ export function StoreProvider({
   const [likedProductIds, setLikedProductIds] = useState<string[]>([]);
   const [recentlyViewedIds, setRecentlyViewedIds] = useState<string[]>([]);
 
+  // Only the most recent refresh may publish a catalogue response.
+  const catalogRefreshGeneration = useRef(0);
+  const catalogRefreshAbort = useRef<AbortController | null>(null);
   const refreshCatalog = useCallback(async () => {
+    const generation = ++catalogRefreshGeneration.current;
+    catalogRefreshAbort.current?.abort();
+    const controller = new AbortController();
+    catalogRefreshAbort.current = controller;
     setCatalogLoading(true);
     setCatalogError(null);
+    const collected = new Map<string, Product>();
+    const visitedCursors = new Set<string>();
+    let cursor: string | null = null;
+    let completed = false;
+    let loadedSource: 'supabase' | 'dev-seed' = 'dev-seed';
+
     try {
-      const res = await fetch('/api/products', { cache: 'no-store' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setCatalogError(
-          typeof data?.error === 'string'
-            ? data.error
-            : 'Unable to load live catalog right now.',
-        );
-        return;
+      for (let page = 0; page < 1000; page += 1) {
+        if (controller.signal.aborted || generation !== catalogRefreshGeneration.current) return;
+        const query = new URLSearchParams({ limit: '100' });
+        if (cursor) query.set('cursor', cursor);
+        let response: Response | null = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            response = await fetch(`/api/products?${query.toString()}`, {
+              cache: 'no-store', signal: controller.signal,
+            });
+            if (response.ok || (response.status < 500 && response.status !== 429)) break;
+          } catch (error) {
+            if (controller.signal.aborted) return;
+            if (attempt === 2) throw error;
+          }
+          if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
+        }
+        if (!response) throw new Error('Catalogue request was not completed.');
+        const data = await response.json().catch(() => null) as {
+          products?: Product[];
+          source?: string;
+          pagination?: { hasMore?: boolean; nextCursor?: string | null };
+          error?: string;
+        } | null;
+        if (!response.ok || !Array.isArray(data?.products)) {
+          throw new Error(data?.error || 'Unable to load live catalogue.');
+        }
+        for (const product of data.products) {
+          if (product && typeof product.id === 'string' && !isRemovedSampleProduct(product)) {
+            collected.set(product.id, {
+              ...product,
+              status: product.status || 'published',
+              enableBuyNow: product.enableBuyNow ?? true,
+              enableBulkEnquiry: product.enableBulkEnquiry ?? true,
+            });
+          }
+        }
+        if (controller.signal.aborted || generation !== catalogRefreshGeneration.current) return;
+        // Keep the previous authoritative catalogue visible until all pages succeed.
+        // Intermediate partial pages would temporarily mark valid cart items unavailable.
+        loadedSource = data.source === 'supabase' ? 'supabase' : 'dev-seed';
+        const next = data.pagination?.nextCursor;
+        if (!data.pagination?.hasMore) { completed = true; break; }
+        if (typeof next !== 'string' || !next || visitedCursors.has(next)) {
+          throw new Error('Catalogue pagination stopped making progress.');
+        }
+        visitedCursors.add(next);
+        cursor = next;
       }
-      if (Array.isArray(data?.products)) {
-        const src = data?.source === 'supabase' ? 'supabase' : 'dev-seed';
-        setCatalogSource(src);
-        // A successful empty catalogue is valid and must evict old browser listings.
-        setProducts(
-          (data.products as Product[]).filter((p) => !isRemovedSampleProduct(p)).map((p) => ({
-            ...p,
-            status: p.status || 'published',
-            enableBuyNow: p.enableBuyNow ?? true,
-            enableBulkEnquiry: p.enableBulkEnquiry ?? true,
-          })),
-        );
+      if (!completed) throw new Error('Catalogue exceeds the safe pagination limit.');
+      if (!controller.signal.aborted && generation === catalogRefreshGeneration.current) {
+        setCatalogSource(loadedSource);
+        setProducts(Array.from(collected.values()));
       }
-    } catch {
-      setCatalogError('Network error while refreshing product catalog.');
+    } catch (error) {
+      if (!controller.signal.aborted && generation === catalogRefreshGeneration.current) {
+        setCatalogError(error instanceof Error ? error.message : 'Network error while refreshing catalogue.');
+      }
     } finally {
-      setCatalogLoading(false);
+      if (generation === catalogRefreshGeneration.current) {
+        setCatalogLoading(false);
+        catalogRefreshAbort.current = null;
+      }
     }
   }, []);
 
@@ -490,6 +539,10 @@ export function StoreProvider({
   useEffect(() => {
     if (!hasHydrated) return;
     void refreshCatalog();
+    return () => {
+      catalogRefreshGeneration.current += 1;
+      catalogRefreshAbort.current?.abort();
+    };
   }, [hasHydrated, refreshCatalog]);
 
   const { isAuthenticated, accessToken, profile } = useAuth();

@@ -477,7 +477,7 @@ export const SimpleProductForm: React.FC<SimpleProductFormProps> = ({
     };
   };
 
-  const validateForm = (): FieldErrors => {
+  const validateForm = (targetStatus: StatusChoice): FieldErrors => {
     const errors: FieldErrors = {};
 
     if (!name.trim()) {
@@ -491,8 +491,8 @@ export const SimpleProductForm: React.FC<SimpleProductFormProps> = ({
     }
 
     const normalizedImages = normalizeSlotsToGalleryImages(slots, name.trim());
-    if (normalizedImages.length === 0) {
-      errors.images = 'Please add at least 1 product photo in the Main Product Image slot.';
+    if (targetStatus === 'published' && normalizedImages.length === 0) {
+      errors.images = 'Add at least one genuine product photo before publishing. You can save a draft without photos.';
     } else if (normalizedImages.length > MAX_PRODUCT_IMAGES) {
       errors.images = MAX_IMAGES_HELPER_TEXT;
     }
@@ -526,7 +526,7 @@ export const SimpleProductForm: React.FC<SimpleProductFormProps> = ({
   const handleSubmitWithStatus = async (targetStatus: StatusChoice) => {
     if (saving || uploadingSlot !== null) return;
 
-    const errors = validateForm();
+    const errors = validateForm(targetStatus);
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       scrollToFirstError(errors);
@@ -1145,7 +1145,7 @@ export const SimpleProductForm: React.FC<SimpleProductFormProps> = ({
                   {status === 'draft' && <Check className="w-4 h-4 text-[#173F32]" />}
                 </div>
                 <p className="text-xs text-[#454D43] mt-1">
-                  Saved privately in your admin panel. Customers will not see it yet.
+                  Saved privately in your admin panel. Photos are optional for drafts; publishing requires at least one real product photo.
                 </p>
               </button>
             </div>

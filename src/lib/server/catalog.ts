@@ -160,16 +160,20 @@ function hydrateSupabaseProduct(row: Record<string, unknown>): Product | null {
     }
     images = mapped;
   } else if (payloadImages.length > 0) {
-    const firstPrimaryIdx = payloadImages.findIndex((i) => Boolean(i?.isPrimary));
+    // Filter first: the original array's primary index may refer to an invalid image.
+    const validLegacy = payloadImages.filter((img) =>
+      img && typeof img.src === 'string' && img.src.trim().length > 0,
+    );
+    const firstPrimaryIdx = validLegacy.findIndex((img) => Boolean(img.isPrimary));
     const primaryIdx = firstPrimaryIdx >= 0 ? firstPrimaryIdx : 0;
-    const normalizedLegacy = payloadImages.filter((img) => typeof img?.src === 'string' && img.src.trim().length > 0).map((img, idx) => ({
+    const normalizedLegacy = validLegacy.map((img, idx) => ({
       ...img,
       sortOrder: typeof img.sortOrder === 'number' ? img.sortOrder : idx,
       isPrimary: idx === primaryIdx,
     }));
     if (primaryIdx > 0) {
-      const [prim] = normalizedLegacy.splice(primaryIdx, 1);
-      normalizedLegacy.unshift(prim);
+      const [primary] = normalizedLegacy.splice(primaryIdx, 1);
+      if (primary) normalizedLegacy.unshift(primary);
     }
     images = normalizedLegacy;
   } else {

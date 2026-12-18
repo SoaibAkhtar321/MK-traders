@@ -198,10 +198,12 @@ export function DesktopSearchBar() {
                                 </p>
                               </div>
                               <div className="text-right shrink-0">
-                                <p className="text-xs font-bold text-[#173F32] tabular-nums">
-                                  {formatPrice(v.priceINR)}
-                                </p>
-                                <p className="text-[10.5px] text-[#262D25]">/ {v.sellingUnit}</p>
+                                {v ? (
+                                  <>
+                                    <p className="text-xs font-bold text-[#173F32] tabular-nums">{formatPrice(v.priceINR)}</p>
+                                    <p className="text-[10.5px] text-[#262D25]">/ {v.sellingUnit}</p>
+                                  </>
+                                ) : <p className="text-[10.5px] text-[#6B4C1A]">Enquire for pricing</p>}
                               </div>
                             </Link>
                           </li>

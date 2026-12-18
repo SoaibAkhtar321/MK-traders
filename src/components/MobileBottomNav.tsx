@@ -271,10 +271,9 @@ export function MobileBottomNav({
                                       {product.name}
                                     </p>
                                     <p className="text-xs font-bold text-[#173F32] tabular-nums mt-0.5">
-                                      {formatPrice(v.priceINR)}{' '}
-                                      <span className="font-normal text-[10.5px] text-[#262D25]">
-                                        / {v.sellingUnit}
-                                      </span>
+                                      {v ? <>{formatPrice(v.priceINR)}{' '}
+                                        <span className="font-normal text-[10.5px] text-[#262D25]">/ {v.sellingUnit}</span>
+                                      </> : 'Enquire for pricing'}
                                     </p>
                                   </div>
                                   <ArrowRight className="w-4 h-4 text-[#6B4C1A] shrink-0" />
