@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PRODUCTS } from '../../src/data/products';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PRODUCTS, seedTestProducts } from '../fixtures/isolatedProducts';
 import { hmacSha256Hex } from '../../worker/lib/crypto';
 import { resetRuntimeState, runtimeState } from '../../worker/lib/state';
 import {
@@ -32,6 +32,10 @@ const VALID_CUSTOMER = {
   countryCode: 'IN',
 };
 
+beforeEach(() => {
+  seedTestProducts();
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
   resetRuntimeState();
@@ -59,13 +63,13 @@ describe('authoritative order pricing and request hashing', () => {
     // Default catalog products allow quantity 1 cleanly
     const singleQty = await validateAndPriceOrderItems(
       env,
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 1 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 1 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN' },
     );
     expect(singleQty.ok).toBe(true);
 
     // Explicit admin-configured MOQ > 1 in Supabase is still strictly enforced
-    const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121')!;
+    const baseProduct = PRODUCTS.find((p) => p.id === 'test-prod-rice-1121')!;
     const moqProduct = {
       ...baseProduct,
       variants: baseProduct.variants.map((v) =>
@@ -80,7 +84,7 @@ describe('authoritative order pricing and request hashing', () => {
       new Response(
         JSON.stringify([
           {
-            id: 'prod-rice-1121',
+            id: 'test-prod-rice-1121',
             status: 'published',
             availability: 'in_stock',
             stock_quantity: 50,
@@ -92,7 +96,7 @@ describe('authoritative order pricing and request hashing', () => {
     );
     const belowMoq = await validateAndPriceOrderItems(
       dbEnv,
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN' },
     );
     expect(belowMoq.ok).toBe(false);
@@ -104,7 +108,7 @@ describe('authoritative order pricing and request hashing', () => {
     // 5 x ₹2850 = 14250 INR (no volume discount tiers, neutral shipping null, 5% GST)
     const res = await validateAndPriceOrderItems(
       env,
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 5 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 5 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN' },
     );
     expect(res.ok).toBe(true);
@@ -126,7 +130,7 @@ describe('authoritative order pricing and request hashing', () => {
     const prodNoDb = makeEnv({ APP_ENV: 'production' });
     const resNoDb = await validateAndPriceOrderItems(
       prodNoDb,
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN' },
     );
     expect(resNoDb.ok).toBe(false);
@@ -150,7 +154,7 @@ describe('authoritative order pricing and request hashing', () => {
 
     const resDbDown = await validateAndPriceOrderItems(
       prodWithDb,
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN' },
     );
     expect(resDbDown.ok).toBe(false);
@@ -172,7 +176,7 @@ describe('authoritative order pricing and request hashing', () => {
       RAZORPAY_KEY_ID: 'rzp_live_key',
       RAZORPAY_KEY_SECRET: 'rzp_live_secret',
     });
-    const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121')!;
+    const baseProduct = PRODUCTS.find((p) => p.id === 'test-prod-rice-1121')!;
     const dbOverriddenProduct = {
       ...baseProduct,
       variants: baseProduct.variants.map((v) =>
@@ -189,7 +193,7 @@ describe('authoritative order pricing and request hashing', () => {
     );
     const missingInDb = await validateAndPriceOrderItems(
       prodWithDb,
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN' },
     );
     expect(missingInDb.ok).toBe(false);
@@ -217,7 +221,7 @@ describe('authoritative order pricing and request hashing', () => {
         return new Response(
           JSON.stringify([
             {
-              id: 'prod-rice-1121',
+              id: 'test-prod-rice-1121',
               status: 'published',
               availability: 'in_stock',
               stock_quantity: 20,
@@ -277,7 +281,7 @@ describe('authoritative order pricing and request hashing', () => {
         customer: VALID_CUSTOMER,
         items: [
           {
-            productId: 'prod-rice-1121',
+            productId: 'test-prod-rice-1121',
             variantId: 'v-rice-1121-25kg',
             quantity: 2,
             // Malicious client-supplied price must be completely ignored
@@ -344,7 +348,7 @@ describe('authoritative order pricing and request hashing', () => {
         acceptedTerms: true,
         turnstileToken: 'valid-turnstile-token',
         customer: VALID_CUSTOMER,
-        items: [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+        items: [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       }),
     });
 
@@ -359,7 +363,7 @@ describe('authoritative order pricing and request hashing', () => {
     const devEnv = makeEnv({ APP_ENV: 'development' });
     const devPromo = await validateAndPriceOrderItems(
       devEnv,
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'AE', promoCode: 'DEMO10' },
     );
     expect(devPromo.ok).toBe(true);
@@ -371,13 +375,13 @@ describe('authoritative order pricing and request hashing', () => {
       expect(devPromo.discountINR).toBe(0);
     }
 
-    const baseProduct = PRODUCTS.find((p) => p.id === 'prod-rice-1121')!;
+    const baseProduct = PRODUCTS.find((p) => p.id === 'test-prod-rice-1121')!;
     const mockDbCatalog = () =>
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
         new Response(
           JSON.stringify([
             {
-              id: 'prod-rice-1121',
+              id: 'test-prod-rice-1121',
               status: 'published',
               availability: 'in_stock',
               stock_quantity: 50,
@@ -396,7 +400,7 @@ describe('authoritative order pricing and request hashing', () => {
     });
     const prodPromo = await validateAndPriceOrderItems(
       prodEnv,
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN', promoCode: 'DEMO10' },
     );
     expect(prodPromo.ok).toBe(true);
@@ -413,7 +417,7 @@ describe('authoritative order pricing and request hashing', () => {
         SUPABASE_URL: 'https://test.supabase.co',
         SUPABASE_SERVICE_ROLE_KEY: 'srv-key-test',
       }),
-      [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+      [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       { shippingMethod: 'domestic_standard', countryCode: 'IN', promoCode: 'WELCOME5' },
     );
     expect(prodOptIn.ok).toBe(true);
@@ -484,7 +488,7 @@ describe('payment gateway config, bank transfer gating, and webhook security', (
         shippingMethod: 'domestic_standard',
         acceptedTerms: true,
         customer: VALID_CUSTOMER,
-        items: [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+        items: [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
       }),
     });
 
