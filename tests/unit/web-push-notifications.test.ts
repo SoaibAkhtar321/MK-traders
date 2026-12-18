@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { seedTestProducts } from '../fixtures/isolatedProducts';
 import {
   detectWebPushSupport,
   enablePushForCurrentDevice,
@@ -963,6 +964,7 @@ describe('Web Push notifications hardening & lifecycle tests', () => {
   });
 
   it('preserves guest-order privacy and succeeds even when push delivery fails on guest checkout', async () => {
+    seedTestProducts();
     const env = makePushEnv();
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Push network error'));
 
@@ -985,7 +987,7 @@ describe('Web Push notifications hardening & lifecycle tests', () => {
             postalCode: '110001',
             countryCode: 'IN',
           },
-          items: [{ productId: 'prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
+          items: [{ productId: 'test-prod-rice-1121', variantId: 'v-rice-1121-25kg', quantity: 2 }],
         }),
       }),
       env,
