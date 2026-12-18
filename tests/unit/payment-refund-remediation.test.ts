@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PRODUCTS } from '../../src/data/products';
+import { PRODUCTS } from '../fixtures/isolatedProducts';
 import { hmacSha256Hex } from '../../worker/lib/crypto';
 import { resetRuntimeState, runtimeState } from '../../worker/lib/state';
 import { handleOrderRoutes } from '../../worker/modules/orders';
@@ -369,7 +369,7 @@ describe('payment, refund, return-restock, webhook deferral, and settings remedi
       providerCurrency: 'INR',
       providerAmountSubunits: 100000,
       customer: SAMPLE_CUSTOMER,
-      items: [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 2 }],
+      items: [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', quantity: 2 }],
       createdAt: new Date().toISOString(),
     };
     const dbRefunds: Array<Record<string, unknown>> = [];
@@ -457,9 +457,9 @@ describe('payment, refund, return-restock, webhook deferral, and settings remedi
   });
 
   it('supports idempotent partial item-level return inspection and rejects double/over-qty restocks', async () => {
-    const honey = PRODUCTS.find((p) => p.id === 'prod-honey-forest')!;
+    const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-forest')!;
     runtimeState.products.push({ ...honey, stockQuantity: 10 });
-    runtimeState.stockLedger.set('prod-honey-forest', {
+    runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 7,
       reserved: 0,
       sold: 3,
@@ -474,7 +474,7 @@ describe('payment, refund, return-restock, webhook deferral, and settings remedi
       customer: SAMPLE_CUSTOMER,
       items: [
         {
-          productId: 'prod-honey-forest',
+          productId: 'test-prod-honey-forest',
           variantId: 'v-hny-for-25kg',
           quantity: 3,
           unitPriceINR: 500,
@@ -528,7 +528,7 @@ describe('payment, refund, return-restock, webhook deferral, and settings remedi
         body: JSON.stringify({
           condition: 'restockable',
           reason: 'Batch 1 QC',
-          items: [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', restockedQty: 1, damagedQty: 1 }],
+          items: [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', restockedQty: 1, damagedQty: 1 }],
         }),
       }),
       supaEnv,
@@ -557,7 +557,7 @@ describe('payment, refund, return-restock, webhook deferral, and settings remedi
         body: JSON.stringify({
           condition: 'restockable',
           reason: 'Over restock attempt',
-          items: [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', restockedQty: 2, damagedQty: 0 }],
+          items: [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', restockedQty: 2, damagedQty: 0 }],
         }),
       }),
       supaEnv,
@@ -576,7 +576,7 @@ describe('payment, refund, return-restock, webhook deferral, and settings remedi
         body: JSON.stringify({
           condition: 'restockable',
           reason: 'Batch 2 QC complete',
-          items: [{ productId: 'prod-honey-forest', variantId: 'v-hny-for-25kg', restockedQty: 1, damagedQty: 0 }],
+          items: [{ productId: 'test-prod-honey-forest', variantId: 'v-hny-for-25kg', restockedQty: 1, damagedQty: 0 }],
         }),
       }),
       supaEnv,
