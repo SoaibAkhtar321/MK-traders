@@ -156,7 +156,7 @@ describe('order idempotency (local worker runtime)', () => {
     const env = makeDevEnv();
     const key = `idem_retry_after_fail_${Date.now()}`;
     const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-forest')!;
-    runtimeState.products.push({ ...honey, stockQuantity: 0 });
+    Object.assign(runtimeState.products.find((p) => p.id === honey.id)!, { stockQuantity: 0 });
     runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 0,
       reserved: 0,
@@ -176,7 +176,7 @@ describe('order idempotency (local worker runtime)', () => {
     expect(runtimeState.orders.length).toBe(0);
 
     // Restock product and retry with the exact same Idempotency-Key
-    runtimeState.products[0].stockQuantity = 5;
+    runtimeState.products.find((p) => p.id === honey.id)!.stockQuantity = 5;
     runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 5,
       reserved: 0,
@@ -200,7 +200,7 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
   it('allows only 1 winner when concurrent buyers purchase the final remaining unit', async () => {
     const env = makeDevEnv();
     const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-forest')!;
-    runtimeState.products.push({ ...honey, stockQuantity: 1 });
+    Object.assign(runtimeState.products.find((p) => p.id === honey.id)!, { stockQuantity: 1 });
     runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 1,
       reserved: 0,
@@ -300,7 +300,7 @@ describe('inventory concurrency, reservations, cancellation vs refund restock ru
     });
 
     const honey = PRODUCTS.find((p) => p.id === 'test-prod-honey-forest')!;
-    runtimeState.products.push({ ...honey, stockQuantity: 10 });
+    Object.assign(runtimeState.products.find((p) => p.id === honey.id)!, { stockQuantity: 10 });
     runtimeState.stockLedger.set('test-prod-honey-forest', {
       available: 10,
       reserved: 0,
